@@ -253,6 +253,15 @@ def test_a_dropped_try_leaves_its_notes_on_main(team):
     assert "try/ann/dead-end" not in board, board
 
 
+def test_a_drop_from_an_old_branch_keeps_a_teammates_newer_note(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0", "notes/shared.md": "old\n"}), "./x", "land")
+    stale = attempt(team, "bob", "stale", {"solution/score.txt": "1.2", "notes/stale.md": "bob's own\n"})
+    run(attempt(team, "ann", "two", {"solution/score.txt": "3.0", "notes/shared.md": "new\n"}), "./x", "land")
+    run(stale, "./x", "drop", "no")
+    assert on_main(team, "notes/shared.md") == "new\n"
+    assert on_main(team, "notes/stale.md") == "bob's own\n"
+
+
 def test_the_idea_line_can_be_replaced_after_a_rejection(team):
     run(attempt(team, "ann", "first", {"solution/score.txt": "2.0"}), "./x", "land")
     wt = attempt(team, "bob", "knob", {"solution/score.txt": "1.5"})

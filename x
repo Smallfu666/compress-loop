@@ -238,12 +238,23 @@ def push_main(wt, judged):
     die(f"push to main failed:\n{p.stderr.strip()}")
 
 
+def own_notes(wt, sha):
+    """The notes the try wrote, minus any that main changed since: a stale branch must not undo a teammate's note."""
+    base = git("merge-base", "HEAD", sha, cwd=wt)
+
+    def changed(ref, kinds):
+        return set(git("diff", "--no-renames", "--name-only", f"--diff-filter={kinds}", base, ref, "--", "notes/",
+                       cwd=wt).splitlines())
+    return sorted(changed(sha, "AM") - changed("HEAD", "AMD"))
+
+
 def push_record(wt, rec, notes_from=None):
     for _ in range(10):
         git("fetch", "-q", "origin", cwd=wt)
         git("reset", "-q", "--hard", "origin/main", cwd=wt)
         if notes_from:
-            git("checkout", notes_from, "--", "notes/", cwd=wt, check=False)
+            for path in own_notes(wt, notes_from):
+                git("checkout", notes_from, "--", path, cwd=wt)
         base = git("rev-parse", "HEAD", cwd=wt)
         msg = write_record(wt, rec, f"{rec['verdict']} {rec['slug']}: {rec['reason']}")
         git("commit", "-q", "-m", msg, cwd=wt)
@@ -367,6 +378,8 @@ def run_solution_tests(root):
         print(out[-3000:], file=sys.stderr)
         die(f"the tests that concern solution/ could not run (pytest rc={p.returncode}); not a score", 3)
     failed = re.findall(r"^(?:FAILED|ERROR) (\S+)", out, re.M)
+    if p.returncode == 1 and not failed:
+        failed = ["a test pytest did not name"]
     passed = re.search(r"(\d+) passed", out)
     return {"passed": int(passed.group(1)) if passed else 0, "failed": failed, "output": out}
 
