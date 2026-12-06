@@ -127,17 +127,38 @@ def cmd_new(a):
     print(f"claimed {branch}\nwork in: {wt}")
 
 
+def short(ref):
+    p = git("rev-parse", "--short", ref, check=False)
+    return p.stdout.strip() if p.returncode == 0 else "?"
+
+
+def full(ref):
+    p = git("rev-parse", ref, check=False)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
 def cmd_eval(a):
+    git("fetch", "-q", "--prune", "origin")
     if git("diff", "--name-only", "origin/main", "--", "task", check=False).stdout.strip():
         print("x: task/ differs from origin/main; merge main or undo your edit. `land` will use main's copy.", file=sys.stderr)
     runs = ROOT / ".runs"
     runs.mkdir(exist_ok=True)
     out = runs / f"{now():%Y%m%dT%H%M%S}-{git('rev-parse', '--short', 'HEAD')}.json"
-    b = best(records(), task_hash("origin/main"))
+    task = task_hash("origin/main")
+    b = best(records(), task)
     r = evaluate(ROOT, "dev", out)
     print(f"dev    {fmt(r)}")
+    print(f"scored HEAD {short('HEAD')} (solution {short('HEAD:solution')}) on task {task[:10]}")
     if b:
-        print(f"main   {b['dev']['score']:.4f}  ({b['id']})")
+        print(f"main   gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})  at {short('origin/main')}")
+        if b.get("solution") and b["solution"] == full("HEAD:solution"):
+            print("x: this solution/ is already the best on main; a land of it changes nothing.", file=sys.stderr)
+    else:
+        print(f"main   no landed record on this task version yet  at {short('origin/main')}")
+    dirty = git("status", "--porcelain", "--untracked-files=all", check=False).stdout.splitlines()
+    if dirty:
+        print(f"x: uncommitted changes ({len(dirty)} files); land will refuse this tree, so this number is not landable",
+              file=sys.stderr)
 
 
 def write_record(wt, rec, message):
@@ -316,7 +337,7 @@ def cmd_judge(a):
             sys.exit(4)
         print(f"tests  {tests['passed']} passed")
     repair = bool(main_tests and main_tests["failed"])
-    rec["solution"] = git("rev-parse", "HEAD:solution")
+    rec["solution"] = full("HEAD:solution")
     with tempfile.TemporaryDirectory() as d:
         for split in ("dev", "gate"):
             rec[split] = evaluate(ROOT, split, pathlib.Path(d) / f"{split}.json")

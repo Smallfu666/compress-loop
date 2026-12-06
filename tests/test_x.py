@@ -119,3 +119,21 @@ def test_claims_drop_and_direct_push(team):
     run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
     run(team / "ann", "git", "commit", "-q", "--allow-empty", "-m", "direct")
     assert "only moves through" in run(team / "ann", "git", "push", "origin", "main", ok=False)
+
+
+def test_eval_fetches_and_names_the_commit(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    run(attempt(team, "bob", "two", {"solution/score.txt": "2.5"}), "./x", "land")
+    out = run(team / "ann", "./x", "eval")
+    main = run(team / "ann", "git", "rev-parse", "--short", "origin/main").strip()
+    head = run(team / "ann", "git", "rev-parse", "--short", "HEAD").strip()
+    assert f"at {main}" in out and "2.5000" in out, out
+    assert f"HEAD {head}" in out, out
+
+
+def test_eval_warns_about_a_dirty_tree(team):
+    wt = attempt(team, "ann", "one", {"solution/score.txt": "1.5"})
+    assert "uncommitted" not in run(wt, "./x", "eval")
+    (wt / "solution/score.txt").write_text("1.7")
+    out = run(wt, "./x", "eval")
+    assert "uncommitted" in out and "land will refuse" in out, out

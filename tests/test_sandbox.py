@@ -1,6 +1,8 @@
 """The evaluator runs each half in a sandbox: its own copy of solution/, an empty HOME, no way out."""
+import json
 import os
 import pathlib
+import subprocess
 import sys
 
 import numpy as np
@@ -143,11 +145,81 @@ def decode(b):
 
 def test_every_file_but_py_is_data(tmp_path):
     code = "def encode(kv):\n    return b'x'\ndef decode(b):\n    return None\n"
-    d = sol(tmp_path, code, {"__pycache__/kv.bin": b"x" * 1000, "table.py": "X = 1\n"})
+    d = sol(tmp_path, code, {"table.bin": b"x" * 1000, "table.py": "X = 1\n"})
     assert judge.solution_bytes(d) == (len(code) + len("X = 1\n"), 1000)
+
+
+def test_bytecode_caches_are_not_counted(tmp_path):
+    code = "def encode(kv):\n    return b'x'\ndef decode(b):\n    return None\n"
+    d = sol(tmp_path, code, {"__pycache__/kv.bin": b"x" * 1000})
+    assert judge.solution_bytes(d) == (len(code), 0)
 
 
 def test_the_code_size_limit_still_applies(tmp_path):
     d = sol(tmp_path, "x = 1\n" + "#" * 200_001 + "\n")
     with pytest.raises(ValueError, match="solution code is"):
         judge.judge([], d, None)
+
+
+LISTING = '''
+import json, pathlib
+def encode(kv):
+    d = pathlib.Path(__file__).resolve().parent
+    return json.dumps(sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file())).encode()
+def decode(b):
+    return None
+'''
+
+
+def git_solution(tmp_path, files, ignore="__pycache__/\n*.key\n"):
+    repo = tmp_path / "repo"
+    d = repo / "solution"
+    d.mkdir(parents=True)
+    for name, data in files.items():
+        p = d / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    (repo / ".gitignore").write_text(ignore)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", ".gitignore", "solution/codec.py"], check=True)
+    return d
+
+
+def test_git_ignored_files_are_neither_counted_nor_shipped(tmp_path):
+    code = LISTING.encode()
+    d = git_solution(tmp_path, {"codec.py": code, "table.bin": b"x" * 1000,
+                                "__pycache__/kv.pyc": b"y" * 500, "stash.key": b"z" * 700})
+    assert judge.solution_bytes(d) == (len(code), 1000)
+    work = tmp_path / "enc"
+    work.mkdir()
+    np.save(work / "in.npy", KV)
+    judge.run_half("encode", d, work / "in.npy", work / "blob", work)
+    assert json.loads((work / "blob").read_text()) == ["codec.py", "table.bin"]
+
+
+def test_the_codec_cannot_read_what_is_not_counted(tmp_path):
+    code = '''
+import pathlib
+def encode(kv):
+    return (pathlib.Path(__file__).resolve().parent / "stash.key").read_bytes()
+def decode(b):
+    return None
+'''
+    d = git_solution(tmp_path, {"codec.py": code.encode(), "stash.key": b"free data"})
+    with pytest.raises(ValueError, match="encode failed"):
+        judge.roundtrip(KV, d)
+
+
+def test_the_codec_sees_the_thread_limits(tmp_path, monkeypatch):
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.setenv(var, "3")
+    code = '''
+import os
+def encode(kv):
+    raise RuntimeError(" ".join(f"{k}={os.environ.get(k)}" for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")))
+def decode(b):
+    return None
+'''
+    with pytest.raises(ValueError) as e:
+        judge.roundtrip(KV, sol(tmp_path, code))
+    assert "OMP_NUM_THREADS=3 MKL_NUM_THREADS=3" in str(e.value)

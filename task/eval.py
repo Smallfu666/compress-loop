@@ -13,19 +13,54 @@ import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
 CONF = json.loads((HERE / "task.json").read_text())
+THREAD_LIMITS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                 "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS")
+
+
+def counted(sol):
+    """The files of `sol` that are counted and shipped: exactly what a commit of it would carry.
+
+    Bytecode caches and anything else git ignores are out, so dev and gate count the same files and a codec
+    cannot read a table it does not pay for.
+    """
+    sol = pathlib.Path(sol)
+    try:
+        p = subprocess.run(["git", "-C", str(sol), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                           capture_output=True, text=True)
+        names = [n for n in p.stdout.split("\0") if n] if p.returncode == 0 else None
+    except OSError:
+        names = None
+    if names is None:
+        names = [str(q.relative_to(sol)) for q in sol.rglob("*") if "__pycache__" not in q.parts]
+    out = []
+    for name in sorted(names):
+        path = sol / name
+        if path.is_symlink():
+            raise ValueError(f"symlink in solution/: {name}")
+        if path.is_file():
+            out.append(name)
+    return out
 
 
 def solution_bytes(sol):
     code = data = 0
-    for p in sol.rglob("*"):
-        if p.is_symlink():
-            raise ValueError(f"symlink in solution/: {p.name}")
-        if p.is_file():
-            if p.suffix == ".py":
-                code += p.stat().st_size
-            else:
-                data += p.stat().st_size
+    for name in counted(sol):
+        n = (pathlib.Path(sol) / name).stat().st_size
+        if pathlib.Path(name).suffix == ".py":
+            code += n
+        else:
+            data += n
     return code, data
+
+
+def ship(sol, dst):
+    """Copy the counted files, and only those, into the sandbox."""
+    dst = pathlib.Path(dst)
+    dst.mkdir(parents=True)
+    for name in counted(sol):
+        target = dst / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pathlib.Path(sol) / name, target)
 
 
 def run_half(mode, sol, src, dst, cwd):
@@ -33,11 +68,12 @@ def run_half(mode, sol, src, dst, cwd):
     t0 = time.monotonic()
     limit = CONF["max_seconds_per_item"]
     cwd = pathlib.Path(cwd)
-    shutil.copytree(sol, cwd / "sol", ignore=shutil.ignore_patterns("__pycache__"))
+    ship(sol, cwd / "sol")
     home = cwd / "home"
     (home / ".cache").mkdir(parents=True)
     (cwd / "tmp").mkdir()
-    env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES") if k in os.environ}
+    env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", *THREAD_LIMITS)
+           if k in os.environ}
     env.update(HOME=str(home), TMPDIR=str(cwd / "tmp"), XDG_CACHE_HOME=str(home / ".cache"),
                XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
                HF_HOME=str(home / ".cache/huggingface"), HF_HUB_CACHE=str(home / ".cache/huggingface/hub"),

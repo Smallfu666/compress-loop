@@ -14,11 +14,14 @@ Replaced on 12/11 when the real problem is announced (skill `task-day`).
 - **Any shape, not only this one:** the tests marked `solution` in `tests/` roundtrip the same 5-d array at other
   layer, head, token and channel counts — down to `[1, 2, 1, 1, 1]` and up to the task's channel width — and `./x land`
   runs them on the merged tree before scoring. A codec that only works at `[28, 2, 8, 256, 128]` cannot land.
-- **What counts as size:** every non-`.py` file in `solution/`. `.py` files count only toward the 200 kB cap.
+- **What counts as size:** only files a commit of `solution/` would carry. Files git ignores (`__pycache__/`,
+  `.venv/`, `*.key`, …) are not counted and are not copied into the sandbox either, so `dev` and `gate` count the
+  same files and a codec cannot read a table it does not pay for. `.py` files count only toward the 200 kB cap.
 - **How it is run:** encode and decode are separate processes, each in a sandbox: its own fresh copy of `solution/`,
   an empty HOME and TMPDIR, reads only from the interpreter and that copy, writes only in its working directory, no
   sockets and no new processes. Decode starts with only the blob; the input file is deleted before it starts. Threads
-  and torch are allowed inside the codec.
+  and torch are allowed inside the codec, and it inherits the thread limits of the shell that ran `./x`
+  (`OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `NUMEXPR_NUM_THREADS`).
 - **What the sandbox is worth:** it stops an eager agent, not native code written to evade it.
 - **Splits:** `dev` is yours to tune on, and `./x eval --items` prints its per-text values. `gate` is scored only by
   `./x land` and reports totals, not single texts.
