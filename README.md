@@ -1,0 +1,75 @@
+# compress-loop
+
+三個人、各自的 agent，在同一個 repo 裡試壓縮想法。一個想法一條 branch；`./x land` 用 **main 自己的 evaluator** 評分
+「合併後的結果」，只有比現在最好的還高 `min_gain` 才真的合併。現在放的是練習題（KV cache 壓縮），12/11 公告真題
+那天由人換掉（skill `task-day`）。
+
+## 從 plain clone 開始
+
+1. 一個人建共用 repo（bare repo 或 private GitHub repo 都行），把 `main` 推上去。`./x` 需要一個叫 `origin` 的
+   remote；沒有它 `./x board`、`eval`、`land` 都會失敗。
+2. 每個人 `git clone` 下來，然後：
+   ```bash
+   ./x setup --who <你的短名>   # 2-12 個小寫字母或數字：設 git hooks、uv sync 建環境
+   ./x check                    # tests + secrets scan，要全綠才開始
+   ```
+3. 需要 `uv`（`uv --version` 要有輸出）。版本由 commit 進 repo 的 `uv.lock` 決定，不要自己升 dependency。
+
+## 每天會用的指令
+
+| 指令 | 做什麼 |
+|---|---|
+| `./x board` | 現在最好幾分、誰在做什麼、每個過去的結果與死路 |
+| `./x new <slug> "<一句話想法>"` | 佔一個想法：push `try/<你>/<slug>`、產生 worktree |
+| `./x eval` | 在 dev split 打分，不限次數 |
+| `./x land` | 用 main 的 evaluator 判 dev + gate，更好才合併 |
+| `./x drop "<為什麼失敗>"` | 關掉這個 try，把原因留給大家 |
+| `./x gpu -- <cmd>` | 用你自己的帳號在 nano4 上跑一個 job（`./x gpu --help`）|
+| `./x gpu --resume <jobid>` | 等一個還沒結束的 job，然後收結果 |
+| `X_EVAL_ON=nano4 ./x eval` | 在 nano4 上跑 evaluator |
+
+`./x land` 被拒是 exit 4；evaluator 自己壞掉是 exit 3（那不是分數）。同一個 commit 被拒過不能原樣再判，要先 commit
+真正的改動。
+
+## 三個人怎麼不互相踩
+
+- 一個 try = 一條 `try/<誰>/<slug>` + 一個 worktree，`./x new` 會建好；slug 全隊唯一。
+- `./x board` 列出 open tries，閒置超過 6 小時標 STALE，可以用新 slug 接手。
+- `land` 判的是「合併進 main 之後」的樹，所以兩個人同時 land 不會互相蓋掉：一個先上，另一個在新 main 上重判。
+- `results/` 只由 script 寫，不要手動 commit；`solution/`、`notes/` 以外的路徑 `land` 一律拒絕。
+- 不要在 main 的 clone 裡改東西（那是 judge 的樹），不要碰別人的 branch 或 worktree。
+
+## nano4：自己的帳號、自己的上限
+
+```bash
+mkdir -p ~/.config/compress-loop
+cp tools/nano4/nano4.env.example ~/.config/compress-loop/nano4.env
+chmod 600 ~/.config/compress-loop/nano4.env
+```
+
+填自己的 `NANO4_ACCOUNT`、`CAP_SU` / `PER_DAY_SU` / `PER_JOB_SU`、`NAME_PREFIX`。這個檔永遠不進 repo。`./x gpu`
+先用 worst case 算 SU，超過你自己的 cap 就 exit 9、不會 submit。要 MFA 的登入由人自己做，只試一次。
+
+## 讓 Claude 跑整晚
+
+- 在 try 的 worktree 裡開 Claude Code；它會讀 `CLAUDE.md`（指向 `AGENTS.md`）和 `.claude/skills/`。
+- 一句話就夠：「讀 skill `loop`，把這個 try 做到能 land 或 drop，過程寫 `notes/<slug>.md`，結束前 land 或 drop，
+  不要留背景程序」。它自己挑想法、先算 ceiling、跑 `./x eval`。
+- 一個 agent 一個 try；要並行就開兩三個 worktree，放在不同的軸上。
+- 早上先看 `./x board`（landed / rejected / dropped 與理由）再看 `notes/`。
+
+## 只有人做的事
+
+- nano4 登入（MFA）、自己的帳號與預算。
+- 換題目或改 metric（`task/`、`min_gain`）：照 skill `task-day`，push 時要 `X_HUMAN=1`。
+- 加 dependency、加預算、對外發佈、最後的 submission。
+- 撤銷一次 landing：`git revert -m 1 <landing commit>`，再 `X_HUMAN=1 git push origin main`。
+
+## 老實話
+
+- `tools/nano4/gpu.sh` 只在 fake cluster 上測過（`tests/test_nano4.py` 用 stub 的 ssh / sbatch / sacct），
+  **從來沒有在真的 nano4 上跑過**。第一次先 `--dry-run`，再一個 1 GPU、10 分鐘的小 job。
+- 它要 Linux 的 GNU 工具（`sha256sum`、`base64 -w0`、`split`、`timeout`、`awk`、`tar`、`gzip`）；macOS 的 BSD
+  版本不行，Windows 請用 WSL。
+- `solution/` 的 encode / decode 是兩個獨立 process，各有自己的 `solution/` 副本、空的 HOME、沒有 socket、不能開
+  新 process。這擋得住順手亂讀的 agent，**不是**安全邊界：native code 想繞還是繞得過。
