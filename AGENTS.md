@@ -12,7 +12,8 @@ your reasoning, `results/` holds the judge's records.
 
 ## The loop, in order
 
-1. `./x board` — the best landed score, the open tries, every past result and dead end. Read it before starting.
+1. `./x board` — the best landed score, the open tries, the latest results and dead ends (`-n` for more). Read it
+   before starting.
 2. `./x new <slug> "<one sentence: what changes, and why the score should move>"` — claims the idea, pushes
    `try/<who>/<slug>` and makes your worktree. Work there, not in the clone.
 3. Change `solution/`; write `notes/<slug>.md`.

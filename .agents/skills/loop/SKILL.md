@@ -11,7 +11,7 @@ description: >
 
 ## 1. Start from the board
 
-- `./x board` first: best gate score, open tries, every past result and dead end. Two agents improving one baseline
+- `./x board` first: best gate score, open tries, the latest results and dead ends. Two agents improving one baseline
   once let the second merge drop the first gain (R_researcher §5.2); the unique slug and the merged re-score prevent it.
 - Read the past `idea:` lines and the notes of tries on your axis: a dead end already written down costs a minute,
   rediscovering it costs a day. Then `./x new <slug> "<what changes and why the score should move>"`.
@@ -21,8 +21,8 @@ description: >
 
 - Write the best score the idea can possibly reach, with the arithmetic, and the score you expect. P3's first lesson:
   an uncomputed ceiling once cost ~530 SU; at this scale it costs an afternoon.
-- The score has a hard floor, `raw / (packed + data + code)` (`task/TASK.md`): fewest bits per value the transform can
-  produce, metadata cost (scales, header, tables), your own code's cost. If the expected gain is under `min_gain`, stop.
+- The score has a hard floor, `raw / (packed + non-.py bytes in solution/)` (`task/TASK.md`): fewest bits per value the
+  transform can produce plus metadata (scales, header, tables). Code is capped, not scored. Below `min_gain`, stop.
 - Write what would make you drop it now. If nothing would, you are not testing a hypothesis.
 
 ## 3. Cheapest test first
@@ -63,7 +63,7 @@ tensors where the author had estimated 0.7 GB. Review the delta — P2 warns sel
 
 - Stop adding a fourth parameter. Three failures on one axis is evidence about the axis, not about the knob.
 - Re-read the three drop reasons and write the joint fact: what do they rule out? R_researcher measured that entropy
-  coding over int8 bought only 4-8% (16% over FP8) — three coder failures mean the gain is elsewhere.
+  coding over int8 bought only 4-8% — three coder failures mean the gain is elsewhere.
 - Check the failures are real; a measurement bug looks exactly like a dead idea (§3). Re-run one with the score and the
   path printed.
 - Then take one of: another axis, a different-model check (§6), or a decision from the person. Do not quietly continue

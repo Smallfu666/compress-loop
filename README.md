@@ -6,6 +6,9 @@
 
 ## 從 plain clone 開始
 
+需要 `uv`（`uv --version` 要有輸出）。版本由 commit 進 repo 的 `uv.lock` 決定，不要自己升 dependency；第一次
+`./x setup` 會照 lock 下載 torch 等 dependency（幾百 MB），要網路。
+
 1. 一個人建共用 repo（bare repo 或 private GitHub repo 都行），把 `main` 推上去。`./x` 需要一個叫 `origin` 的
    remote；沒有它 `./x board`、`eval`、`land` 都會失敗。
 2. 每個人 `git clone` 下來，然後：
@@ -13,13 +16,12 @@
    ./x setup --who <你的短名>   # 2-12 個小寫字母或數字：設 git hooks、uv sync 建環境
    ./x check                    # tests + secrets scan，要全綠才開始
    ```
-3. 需要 `uv`（`uv --version` 要有輸出）。版本由 commit 進 repo 的 `uv.lock` 決定，不要自己升 dependency。
 
 ## 每天會用的指令
 
 | 指令 | 做什麼 |
 |---|---|
-| `./x board` | 現在最好幾分、誰在做什麼、每個過去的結果與死路 |
+| `./x board` | 現在最好幾分、誰在做什麼、最近的結果與死路（`-n` 調數量） |
 | `./x new <slug> "<一句話想法>"` | 佔一個想法：push `try/<你>/<slug>`、產生 worktree |
 | `./x eval` | 在 dev split 打分，不限次數 |
 | `./x land` | 用 main 的 evaluator 判 dev + gate，更好才合併 |
@@ -47,8 +49,9 @@ cp tools/nano4/nano4.env.example ~/.config/compress-loop/nano4.env
 chmod 600 ~/.config/compress-loop/nano4.env
 ```
 
-填自己的 `NANO4_ACCOUNT`、`CAP_SU` / `PER_DAY_SU` / `PER_JOB_SU`、`NAME_PREFIX`。這個檔永遠不進 repo。`./x gpu`
-先用 worst case 算 SU，超過你自己的 cap 就 exit 9、不會 submit。要 MFA 的登入由人自己做，只試一次。
+填自己的 `NANO4_ACCOUNT`、`CAP_SU` / `PER_DAY_SU` / `PER_JOB_SU` / `PERIOD_START`（從什麼時候開始算）、
+`NAME_PREFIX`。這個檔永遠不進 repo。`./x gpu` 先用 worst case 算 SU，超過你自己的 cap 就 exit 9、不會 submit。
+要 MFA 的登入由人自己做，只試一次。
 
 ## 讓 Claude 跑整晚
 
