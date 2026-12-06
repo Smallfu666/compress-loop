@@ -229,10 +229,12 @@ def push_main(wt, judged):
     die(f"push to main failed:\n{p.stderr.strip()}")
 
 
-def push_record(wt, rec):
+def push_record(wt, rec, notes_from=None):
     for _ in range(10):
         git("fetch", "-q", "origin", cwd=wt)
         git("reset", "-q", "--hard", "origin/main", cwd=wt)
+        if notes_from:
+            git("checkout", notes_from, "--", "notes/", cwd=wt, check=False)
         base = git("rev-parse", "HEAD", cwd=wt)
         msg = write_record(wt, rec, f"{rec['verdict']} {rec['slug']}: {rec['reason']}")
         git("commit", "-q", "-m", msg, cwd=wt)
@@ -247,7 +249,7 @@ def base_record(branch, sha, main, cwd):
     t = now()
     return dict(id=f"{t:%Y%m%dT%H%M%SZ}-{owner}-{slug}", time=t.isoformat(timespec="seconds"), who=owner, slug=slug,
                 branch=branch, sha=sha, main=main, task=task_hash(main, cwd),
-                idea=ideas[-1].removeprefix("idea: ") if ideas else "")
+                idea=ideas[0].removeprefix("idea: ") if ideas else "")
 
 
 class MainWorktree:
@@ -457,7 +459,7 @@ def cmd_drop(a):
     with MainWorktree() as wt:
         rec = base_record(branch, sha, git("rev-parse", "HEAD", cwd=wt), wt)
         rec.update(verdict="dropped", reason=a.reason)
-        push_record(wt, rec)
+        push_record(wt, rec, notes_from=sha)
     print(f"dropped {rec['slug']}: {a.reason}")
 
 
@@ -476,11 +478,14 @@ def cmd_board(a):
         hours = (now().timestamp() - int(ts)) / 3600
         idea = git("log", "--format=%s", "--grep=^idea: ", f"origin/main..origin/{name}").splitlines()
         stale = "  STALE, free to take over under a new slug" if hours > STALE_HOURS else ""
-        print(f"  {name}  {hours:.1f}h idle  {idea[-1].removeprefix('idea: ') if idea else ''}{stale}")
+        print(f"  {name}  {hours:.1f}h idle  {idea[0].removeprefix('idea: ') if idea else ''}{stale}")
     print("\nresults, newest first:")
+    notes = set(git("ls-tree", "-r", "--name-only", "origin/main", "notes/").splitlines())
     for r in reversed(recs[-a.n:]):
         old = "" if r["task"] == task else "  [older task version, not comparable]"
         print(f"  {r['time'][5:16]}  {r['verdict']:<8} {r['slug']} ({r['who']}): {r['reason']}{old}\n{'':16}idea: {r['idea']}")
+        if f"notes/{r['slug']}.md" in notes:
+            print(f"{'':16}notes/{r['slug']}.md")
 
 
 def cmd_check(a):

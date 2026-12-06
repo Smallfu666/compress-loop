@@ -25,7 +25,8 @@ your reasoning, `results/` holds the judge's records.
    `min_gain` below the best, and the result says `repair`. A commit that was rejected cannot be judged again
    unchanged: commit a real change first.
 6. `./x drop "<the fact that killed the idea>"` — closes a try. Expect to drop more than you land; a dead end written
-   down saves the next agent a day.
+   down saves the next agent a day. The reason goes to `results/` and your `notes/` to main, so the board shows both
+   without your branch.
 
 `./x check` (tests + secrets scan) before you commit. `./x setup --who <name>` is once per clone.
 

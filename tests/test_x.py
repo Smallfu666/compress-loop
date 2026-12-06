@@ -238,3 +238,26 @@ def test_eval_scores_one_text_or_a_codec_elsewhere(team):
     (elsewhere / "score.txt").write_text("3.0")
     assert "score 3.0000" in run(wt, "./x", "eval", "--solution", str(elsewhere))
     assert "no codec.py" in run(wt, "./x", "eval", "--solution", str(team), ok=False)
+
+
+def test_a_dropped_try_leaves_its_notes_on_main(team):
+    wt = attempt(team, "ann", "dead-end", {"solution/score.txt": "1.2",
+                                           "notes/dead-end.md": "the arithmetic says no\n"})
+    run(wt, "./x", "drop", "2 bits costs 400x the limit")
+    assert on_main(team, "notes/dead-end.md") == "the arithmetic says no\n"
+    board = run(team / "bob", "./x", "board")
+    assert "2 bits costs 400x the limit" in board and "notes/dead-end.md" in board, board
+    assert "try/ann/dead-end" not in board, board
+
+
+def test_the_idea_line_can_be_replaced_after_a_rejection(team):
+    run(attempt(team, "ann", "first", {"solution/score.txt": "2.0"}), "./x", "land")
+    wt = attempt(team, "bob", "knob", {"solution/score.txt": "1.5"})
+    run(wt, "./x", "land", ok=False)
+    assert "idea of knob" in run(team / "ann", "./x", "board")
+    run(wt, "git", "commit", "-q", "--allow-empty", "-m", "idea: knob 8 -> 12 with the same layout")
+    run(wt, "git", "push", "-q", "origin", "HEAD")
+    open_line = [ln for ln in run(team / "ann", "./x", "board").splitlines() if "try/bob/knob" in ln]
+    assert open_line and "knob 8 -> 12 with the same layout" in open_line[0], open_line
+    run(wt, "./x", "land", ok=False)
+    assert [r for r in records(team) if r["slug"] == "knob"][-1]["idea"] == "knob 8 -> 12 with the same layout"

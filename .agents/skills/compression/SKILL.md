@@ -10,7 +10,7 @@ description: >
 # Compression: where the gain is
 
 Every number is marked with its setting. **[here]** = measured on this repo, practice task, `dev` split, CPU, commit
-6db1325: Qwen3-0.6B, 256-token prefix, 6 texts. **[R]** = measured in an earlier project with its own codecs, Qwen3-8B and
+594ea65: Qwen3-0.6B, 256-token prefix, 6 texts. **[R]** = measured in an earlier project with its own codecs, Qwen3-8B and
 Llama-3.1-8B, 512-token prefix — not re-run here. **[idea]** = untested suggestion, not a fact.
 
 ## 1. The score, as arithmetic
@@ -23,14 +23,15 @@ free — but 200 kB against ~83 MB of packed bytes is 0.2%, not the lever it loo
 ## 2. The baseline, and what it leaves
 
 **[here]** `solution/codec.py` is int8 with one float16 scale per (layer, key/value, head, channel), then zlib level 6,
-a 20-byte header. It scores **2.1220**, mean dNLL 0.00069, worst 0.008, 83,017,156 packed bytes, encode 0.44 s,
+a 20-byte header. At 594ea65 it scores **2.1220**, mean dNLL 0.00070, worst 0.00800, and packs **83,017,173 bytes, the
+total over the six dev texts** (13.84 MB each, 7.54 bits per value; one text is ~13.8 MB, not 83 MB), encode 0.44 s,
 decode 0.36 s. Int8 with no coder is exactly 2.0, so zlib bought 6% — close to the earlier finding:
 **[R]** entropy coding over int8 saved only 4-8%. The gain is in the transform and the quantiser, not the coder.
 
 **[idea]** Things that change the bits per value or their distribution, cheapest first: per-token or per-block scales
 instead of per-channel; a few outlier channels per head kept at 8 bits while the rest go to 4; a delta along the token
-axis for values (smoother than keys); a rotation or Hadamard transform to shrink outliers before quantising; 2-bit with
-a group scale, which is where the 4× lives.
+axis for values (smoother than keys); a rotation or Hadamard transform to shrink outliers before quantising. A group
+scale instead of a per-channel one saves metadata (§3), not bits: the width is what costs quality (§5).
 
 ## 3. Metadata is part of the size
 
@@ -61,9 +62,25 @@ and `lzma`/`bz2` from the standard library are free to try before writing a code
 
 ## 5. Quality: what the score does not see
 
-- **[R]** Clean decode against BF16: |dNLL| ≤ 0.006 for every format they tried except 2-bit KIVI, at 0.028 (Qwen) and
-  0.051 (Llama). This task's limits are 0.01 mean and 0.05 worst, so 2 bits is where the quality budget starts to bind,
-  and it binds differently per model.
+- **[here]** What a width costs here: the baseline codec with only its width changed (one fp16 scale per channel,
+  values as int8 symbols, then zlib; dev, 6 texts, 594ea65):
+
+  | bits | bits/value | score | mean dNLL | worst | valid |
+  |---|---|---|---|---|---|
+  | 8 | 7.540 | 2.1220 | +0.00070 | 0.008 | yes |
+  | 4 | 3.635 | 4.40 | +0.01320 | 0.042 | no, mean limit 0.01 |
+  | 3 | 2.435 | 6.57 | +0.17817 | 0.286 | no |
+  | 2 | 1.010 | 15.85 | +3.96546 | 4.969 | no |
+
+  The 4/3/2-bit rows are invalid, so their score column is only the ratio their size would give. So 2 bits is not
+  "where the budget starts to bind": it is ~400× the mean limit, and 4 bits on every channel is already 1.3× over.
+  **[R]**'s 2-bit KIVI at 0.028 is a much better 2-bit scheme than a per-channel scale and still 3× this limit. What can
+  land is 8 bits, or 4 bits with the damage moved off the channels that carry attention — the 12/07 rehearsal landed
+  5.80 that way (4 bits on most channels, 3 on the smallest, token 0 exact) at gate mean 0.00926.
+- **[here]** dev and gate differ by about as much as the quality limit, so a try near the limit can fail at the gate.
+  Across the five landings of the 12/07 rehearsal the dev→gate shift in the mean was −0.002, −0.002, −0.003, +0.008,
+  +0.006 (σ ≈ 0.005 against a 0.01 limit), and one codec read 0.00216 on dev and 0.00926 on gate. Aim for half the limit
+  on dev, and read the worst text too (`./x eval --items`).
 - **[R]** Much of the first chunk's damage on Qwen came from token 0. **[idea]** Keep token 0 (or the first few tokens)
   exact and compress the rest; that costs one token out of 256.
 - **[R]** Two models disagreed strongly on the same codec damage: do not tune a codec on one text or one model if the

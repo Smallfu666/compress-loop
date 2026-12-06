@@ -23,15 +23,16 @@
 |---|---|
 | `./x board` | 現在最好幾分、誰在做什麼、最近的結果與死路（`-n` 調數量） |
 | `./x new <slug> "<一句話想法>"` | 佔一個想法：push `try/<你>/<slug>`、產生 worktree |
-| `./x eval` | 在 dev split 打分，不限次數 |
-| `./x land` | 用 main 的 evaluator 判 dev + gate，更好才合併 |
-| `./x drop "<為什麼失敗>"` | 關掉這個 try，把原因留給大家 |
+| `./x eval` | 在 dev split 打分，不限次數（`--items` 逐篇、`--one <篇>` 只判一篇、`--solution <dir>` 判別的目錄）|
+| `./x land` | 先在合併後的樹上跑 `solution` 的 tests，再用 main 的 evaluator 判 dev + gate，更好才合併 |
+| `./x drop "<為什麼失敗>"` | 關掉這個 try：原因進 `results/`，`notes/` 一起進 main |
 | `./x gpu -- <cmd>` | 用你自己的帳號在 nano4 上跑一個 job（`./x gpu --help`）|
 | `./x gpu --resume <jobid>` | 等一個還沒結束的 job，然後收結果 |
 | `X_EVAL_ON=nano4 ./x eval` | 在 nano4 上跑 evaluator |
 
 `./x land` 被拒是 exit 4；evaluator 自己壞掉是 exit 3（那不是分數）。同一個 commit 被拒過不能原樣再判，要先 commit
-真正的改動。
+真正的改動。如果 main 自己沒過 `solution` 的 tests 而你的 try 過了，那是一次**修復**：valid 而且 gate 不比最好低超過
+`min_gain` 就可以合併，result 裡寫 `repair`。
 
 ## 三個人怎麼不互相踩
 
@@ -71,10 +72,12 @@ chmod 600 ~/.config/compress-loop/nano4.env
 
 ## 老實話
 
-- `tools/nano4/gpu.sh` 在真的 nano4 上只跑過一次（12/07，1 張 H200，用現成的 apptainer image 跑練習題評分，55 秒、約 1 SU）。
-  多 GPU、中途斷線後的 `--resume`、自己建的 venv 都只在 fake cluster 上測過或沒測過。你自己的帳號第一次用，先 `--dry-run`，
-  再跑一個 1 GPU、10 分鐘內的小 job。
+- `tools/nano4/gpu.sh` 在真的 nano4 上跑過兩次（12/07，1 張 H200，55 秒與 45 秒）；第二次是 `X_EVAL_ON=nano4 ./x eval`，
+  分數和 CPU 上的一樣。還沒在真的機器上試過：`--resume`、多張 GPU、自己建的 venv、用 nano4 評分的 `land`。你自己的帳號
+  第一次用，先 `--dry-run`，再跑一個 1 GPU、10 分鐘內的小 job。
 - 它要 Linux 的 GNU 工具（`sha256sum`、`base64 -w0`、`split`、`timeout`、`awk`、`tar`、`gzip`）；macOS 的 BSD
   版本不行，Windows 請用 WSL。
 - `solution/` 的 encode / decode 是兩個獨立 process，各有自己的 `solution/` 副本、空的 HOME、沒有 socket、不能開
   新 process。這擋得住順手亂讀的 agent，**不是**安全邊界：native code 想繞還是繞得過。
+- dev 和 gate 的差跟品質上限差不多大（練習時五次 landing 的平均 dNLL 差 −0.003 到 +0.008，上限 0.01），所以 dev 貼著
+  上限的 try 在 gate 上可能就不過。dev 抓上限的一半，`./x eval --items` 看最差的那一篇。

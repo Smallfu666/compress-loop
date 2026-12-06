@@ -16,6 +16,9 @@ description: >
 - Read the past `idea:` lines and the notes of tries on your axis: a dead end already written down costs a minute,
   rediscovering it costs a day. Then `./x new <slug> "<what changes and why the score should move>"`.
 - One change per try: two changes in one branch make a rejection unreadable, because you cannot tell which one lost.
+- The board shows the newest commit subject starting with `idea: ` on your branch. When the design changes materially
+  after a rejection, replace it: `git commit --allow-empty -m "idea: <one sentence>"`. A rejected try needs a real
+  commit before it can be judged again anyway.
 
 ## 2. Before coding: the ceiling and the expected gain
 
@@ -23,6 +26,9 @@ description: >
 - The score has a hard floor, `raw / (packed + non-.py bytes in solution/)` (`task/TASK.md`): fewest bits per value the
   transform can produce plus metadata (scales, header, tables). Code is capped, not scored. Below `min_gain`, stop.
 - Write what would make you drop it now. If nothing would, you are not testing a hypothesis.
+- Quality: aim for a dev mean dNLL at most half the limit. dev and gate differ by about as much as the limit itself
+  (five landings in the 12/07 rehearsal moved the mean by −0.003 to +0.008 against a 0.01 limit), so a try measured at
+  0.009 on dev is a coin flip at the gate, not a pass.
 
 ## 3. Cheapest test first
 
@@ -53,7 +59,8 @@ description: >
   contradicts the ceiling; when the next step needs a file only a person may change (ask, then drop); when two
   failures point at the same fact.
 - `./x drop "<the fact that killed the idea>"`: "2-bit KIVI costs 0.028 dNLL here, the limit is 0.01" beats "did not
-  work". The board is the only place a dead end survives.
+  work". Drop writes the reason into `results/` and merges your `notes/` into main, so `./x board` shows both — the
+  one-line fact and the file with the argument — without anyone fetching your branch.
 - A loop that only lands is a loop that is not trying.
 
 ## 5. notes/<slug>.md
