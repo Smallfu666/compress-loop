@@ -67,24 +67,28 @@ def best(recs, task):
     return landed[-1] if landed else None
 
 
+def common_root():
+    return pathlib.Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+
+
 def venv_env():
     """Every worktree uses the main clone's .venv; a try cannot change the dependencies anyway."""
-    common = pathlib.Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent
-    return {"UV_PROJECT_ENVIRONMENT": str(common / ".venv"), **os.environ}
+    return {"UV_PROJECT_ENVIRONMENT": str(common_root() / ".venv"), **os.environ}
 
 
-def evaluate(root, split, out):
-    """Run the evaluator in `root` on `root`/solution. X_EVAL_ON=nano4 runs the committed HEAD of `root` on the cluster."""
+def evaluate(root, split, out, solution="solution", extra=()):
+    """Run the evaluator in `root` on `solution`. X_EVAL_ON=nano4 runs the committed HEAD of `root` on the cluster."""
     out = pathlib.Path(out).resolve()
-    cmd = ["task/eval.py", "--solution", "solution", "--split", split, "--out"]
+    cmd = ["task/eval.py", "--solution", solution, "--split", split, "--out"]
     if os.environ.get("X_EVAL_ON") == "nano4":
         gpu = shlex.split(os.environ.get("X_GPU_ARGS", "--gpus 1 --time 00:30:00"))
         with tempfile.TemporaryDirectory() as d:
-            p = subprocess.run(["bash", "tools/nano4/gpu.sh", *gpu, "--pull", d, "--", "python", *cmd, "out/result.json"], cwd=root)
+            p = subprocess.run(["bash", "tools/nano4/gpu.sh", *gpu, "--pull", d, "--", "python", *cmd,
+                                "out/result.json", *extra], cwd=root)
             if p.returncode == 0:
                 shutil.copy(pathlib.Path(d) / "result.json", out)
     else:
-        p = subprocess.run(["uv", "run", "--frozen", "python", *cmd, str(out)], cwd=root, env=venv_env())
+        p = subprocess.run(["uv", "run", "--frozen", "python", *cmd, str(out), *extra], cwd=root, env=venv_env())
     if p.returncode or not out.exists():
         die(f"the evaluator itself failed on split {split} (rc={p.returncode}); this is not a score", 3)
     return json.loads(out.read_text())
@@ -172,8 +176,23 @@ def cmd_eval(a):
     out = runs / f"{now():%Y%m%dT%H%M%S}-{git('rev-parse', '--short', 'HEAD')}.json"
     task = task_hash("origin/main")
     b = best(records(), task)
-    r = evaluate(ROOT, "dev", out)
+    extra = ["--item", a.one] if a.one else []
+    solution = "solution"
+    if a.solution:
+        solution = str(pathlib.Path(a.solution).resolve())
+        if not (pathlib.Path(solution) / "codec.py").is_file():
+            die(f"{a.solution} has no codec.py")
+    if os.environ.get("X_EVAL_ON") == "nano4":
+        if a.one or a.solution:
+            die("--one and --solution are local only: nano4 gets a fresh copy of HEAD and its own solution/")
+    else:
+        cache = common_root() / ".runs/refcache"
+        extra += ["--refcache", str(cache)]
+    r = evaluate(ROOT, "dev", out, solution, extra)
     print(f"dev    {fmt(r, task_conf(ROOT))}")
+    if a.one:
+        name = ((r.get("metrics") or {}).get("items_detail") or [{}])[0].get("text", a.one)
+        print(f"one text: {name}; this ratio is that text's, not the board's score")
     if a.items:
         print_items(r, "dev")
     print(f"scored HEAD {short('HEAD')} (solution {short('HEAD:solution')}) on task {task[:10]}")
@@ -489,6 +508,8 @@ def main():
     p.add_argument("idea", help="one sentence: what changes and why the score should move")
     p = sub.add_parser("eval", help="score this worktree on the dev split; no limit on use")
     p.add_argument("--items", action="store_true", help="a per-text table for dev")
+    p.add_argument("--one", metavar="TEXT", help="score one dev text only, by index or file stem")
+    p.add_argument("--solution", metavar="DIR", help="score a codec outside solution/ (a sweep lives here)")
     p = sub.add_parser("land", help="judge the merged result on dev + gate with main's evaluator; lands only if better")
     p.add_argument("--items", action="store_true", help="a per-text table for dev; gate stays totals")
     p = sub.add_parser("drop", help="close a try and tell everyone why it failed")

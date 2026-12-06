@@ -1,5 +1,6 @@
 """Frozen judge. Writes {score, valid, reasons, metrics, seconds}. Exit code 0 means "judged", also when invalid."""
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -152,7 +153,67 @@ def to_bf16_grid(kv):
     return torch.from_numpy(kv).to(torch.bfloat16).to(torch.float32).numpy()
 
 
-def judge(texts, sol, model, names=None):
+class Refs(dict):
+    """Reference NLLs of the uncompressed caches, kept between dev runs.
+
+    Dev only: the gate is scored without it, so a stale or doctored entry can mislead the person tuning,
+    never a landing.
+    """
+
+    def __init__(self, where=None, key=""):
+        super().__init__()
+        self.file = pathlib.Path(where) / f"{key}.json" if where else None
+        if self.file and self.file.exists():
+            try:
+                self.update({str(k): float(v) for k, v in json.loads(self.file.read_text()).items()})
+            except (ValueError, TypeError, AttributeError):
+                self.clear()
+
+    def of(self, name, compute):
+        if name not in self:
+            self[name] = float(compute())
+        return self[name]
+
+    def save(self):
+        if not self.file:
+            return
+        try:
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self, indent=0, sort_keys=True) + "\n")
+            tmp.replace(self.file)
+        except OSError:
+            pass
+
+
+def cache_key(split):
+    """What the reference NLL depends on: the model, the split's texts, and this judge."""
+    h = hashlib.sha256()
+    h.update(json.dumps([CONF["model"], CONF["revision"], CONF["prefix_tokens"], CONF["continuation_tokens"],
+                         split]).encode())
+    h.update((HERE / "task.json").read_bytes())
+    h.update((HERE / "eval.py").read_bytes())
+    for p in sorted((HERE / "data" / split).glob("*.txt")):
+        h.update(p.name.encode() + b"\0" + hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()[:32]
+
+
+def select(paths, item):
+    """The one text to judge, by 0-based index or by file stem."""
+    if item is None:
+        return paths
+    if item.isdigit():
+        i = int(item)
+        if not 0 <= i < len(paths):
+            raise SystemExit(f"--item {item}: there are {len(paths)} texts here, so 0..{len(paths) - 1}")
+        return [paths[i]]
+    hit = [p for p in paths if p.stem == item]
+    if not hit:
+        raise SystemExit(f"--item {item}: no such text; they are {', '.join(p.stem for p in paths)}")
+    return hit
+
+
+def judge(texts, sol, model, names=None, refs=None):
     code, data = solution_bytes(sol)
     if code > CONF["max_code_bytes"]:
         raise ValueError(f"solution code is {code} bytes, limit {CONF['max_code_bytes']}")
@@ -164,7 +225,11 @@ def judge(texts, sol, model, names=None):
         out, size, e, d = roundtrip(kv, sol)
         raw += kv.size * 2
         packed += size
-        ref, got = model.nll(ids, kv), model.nll(ids, out)
+        if refs is not None and names:
+            ref = refs.of(names[i], lambda: model.nll(ids, kv))
+        else:
+            ref = model.nll(ids, kv)
+        got = model.nll(ids, out)
         if not (np.isfinite(ref) and np.isfinite(got) and np.isfinite(got - ref)):
             raise ValueError(f"NLL is not finite (reference {ref}, decoded {got})")
         dnll.append(got - ref)
@@ -192,18 +257,27 @@ def main():
     ap.add_argument("--solution", required=True, type=pathlib.Path)
     ap.add_argument("--split", required=True, choices=["dev", "gate"])
     ap.add_argument("--out", required=True, type=pathlib.Path)
+    ap.add_argument("--item", help="one text only, by index or file stem (dev only)")
+    ap.add_argument("--refcache", type=pathlib.Path, help="keep the reference NLL here (dev only)")
     a = ap.parse_args()
+    if a.split != "dev" and (a.item is not None or a.refcache is not None):
+        raise SystemExit("--item and --refcache are dev only: the gate is scored whole and without a cache")
+    if a.refcache is not None and a.solution.resolve() in a.refcache.resolve().parents:
+        raise SystemExit("--refcache must be outside the solution directory")
     t0 = time.monotonic()
-    paths = sorted((HERE / "data" / a.split).glob("*.txt"))
+    paths = select(sorted((HERE / "data" / a.split).glob("*.txt")), a.item)
     texts = [p.read_text() for p in paths]
     if not texts:
         raise RuntimeError(f"no texts for split {a.split}")
+    refs = Refs(a.refcache, cache_key(a.split)) if a.refcache is not None else None
     model = Model()
     try:
         score, metrics, reasons = judge(texts, a.solution.resolve(), model,
-                                        names=[p.stem for p in paths] if a.split == "dev" else None)
+                                        names=[p.stem for p in paths] if a.split == "dev" else None, refs=refs)
     except ValueError as e:
         score, metrics, reasons = None, {}, [str(e)]
+    if refs is not None:
+        refs.save()
     if reasons and score is not None:
         metrics["score_if_valid"] = round(score, 5)
         score = None

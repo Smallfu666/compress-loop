@@ -1,5 +1,6 @@
 """The judge must accept a faithful codec and refuse broken ones. Uses the real model, about 1 minute on CPU."""
 import pathlib
+import subprocess
 import sys
 
 import numpy as np
@@ -72,3 +73,77 @@ def decode(b):
 """
     with pytest.raises(ValueError, match="NLL is not finite"):
         judge.judge(texts, solution(tmp_path, body), model)
+
+
+class FakeModel:
+    """Enough of Model to exercise judge() without loading one: nll() counts its calls."""
+    dev = "cpu"
+
+    def __init__(self):
+        self.calls = 0
+
+    def tokens(self, text):
+        return text
+
+    def prefix_kv(self, ids):
+        return np.random.RandomState(len(ids)).rand(1, 2, 1, 2, 4).astype(np.float32)
+
+    def nll(self, ids, kv):
+        self.calls += 1
+        return float(np.abs(kv).mean())
+
+
+def test_the_reference_nll_is_kept_between_dev_runs(tmp_path):
+    sol = solution(tmp_path, "def encode(kv):\n    return _b(kv)\n" + LOAD)
+    texts, names, cache = ["t0", "t1"], ["a", "b"], tmp_path / "cache"
+    m = FakeModel()
+    refs = judge.Refs(cache, "k")
+    assert not judge.judge(texts, sol, m, names=names, refs=refs)[2]
+    assert m.calls == 4 and len(refs) == 2
+    refs.save()
+    m = FakeModel()
+    judge.judge(texts, sol, m, names=names, refs=judge.Refs(cache, "k"))
+    assert m.calls == 2, "the two reference NLLs should come from the cache"
+    m = FakeModel()
+    judge.judge(texts, sol, m, names=names, refs=judge.Refs(cache, "another task version"))
+    assert m.calls == 4, "a different key must not reuse anything"
+
+
+def test_dev_reports_per_text_values_and_gate_does_not(tmp_path):
+    sol = solution(tmp_path, "def encode(kv):\n    return _b(kv)\n" + LOAD)
+    m = FakeModel()
+    dev = judge.judge(["t0", "t1"], sol, m, names=["a_austen", "b_shelley"])[1]
+    assert [it["text"] for it in dev["items_detail"]] == ["a_austen", "b_shelley"], dev
+    assert set(dev["items_detail"][0]) >= {"text", "dnll", "packed", "encode_s", "decode_s"}
+    assert "items_detail" not in judge.judge(["t0", "t1"], sol, m)[1]
+
+
+def test_one_text_is_selected_by_index_or_name():
+    paths = [pathlib.Path("a_austen.txt"), pathlib.Path("b_shelley.txt")]
+    assert judge.select(paths, "1") == [paths[1]]
+    assert judge.select(paths, "b_shelley") == [paths[1]]
+    assert judge.select(paths, None) == paths
+    with pytest.raises(SystemExit):
+        judge.select(paths, "2")
+    with pytest.raises(SystemExit):
+        judge.select(paths, "no_such_text")
+
+
+@pytest.mark.parametrize("extra,why", [
+    (["--item", "0"], "dev only"),
+    (["--refcache", "PLACEHOLDER"], "dev only"),
+])
+def test_the_gate_is_scored_whole_and_without_a_cache(tmp_path, extra, why):
+    p = subprocess.run([sys.executable, str(ROOT / "task/eval.py"), "--solution", str(ROOT / "solution"),
+                        "--split", "gate", "--out", str(tmp_path / "r.json"),
+                        *[str(tmp_path / "cache") if x == "PLACEHOLDER" else x for x in extra]],
+                       capture_output=True, text=True)
+    assert p.returncode != 0 and why in p.stderr + p.stdout, p.stdout + p.stderr
+    assert not (tmp_path / "r.json").exists()
+
+
+def test_a_reference_cache_inside_the_solution_is_refused(tmp_path):
+    p = subprocess.run([sys.executable, str(ROOT / "task/eval.py"), "--solution", str(ROOT / "solution"),
+                        "--split", "dev", "--out", str(tmp_path / "r.json"),
+                        "--refcache", str(ROOT / "solution/cache")], capture_output=True, text=True)
+    assert p.returncode != 0 and "outside the solution" in p.stderr + p.stdout, p.stdout + p.stderr

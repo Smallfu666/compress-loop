@@ -28,6 +28,18 @@ description: >
 
 - Cost order here: arithmetic on one tensor < one text through the codec < `./x eval` (6 dev texts, CPU model) <
   `X_EVAL_ON=nano4 ./x eval` < `./x land`. Never pay for a level before the cheaper one passed.
+- The two cheap levels are in the tool: `./x eval --one <index|stem>` scores one dev text, and the reference NLL of
+  the dev texts is kept between runs in the main clone's `.runs/refcache/`, keyed by the task version and the model
+  (dev only; `land` never reads it, so nothing it holds can reach a landing). A sweep over one parameter is then a
+  shell loop outside `solution/` — no new code in the repo:
+  ```bash
+  mkdir -p /tmp/sweep && for k in 8 12 16; do
+    sed "s/^K = .*/K = $k/" solution/codec.py > /tmp/sweep/codec.py
+    ./x eval --solution /tmp/sweep --items
+  done
+  ```
+  Each variant is a full dev run; compare the total line, and use `--one` only to reject a variant before paying for
+  all six texts.
 - A smoke must take every path the real run takes. In one earlier project four of five GPU smokes failed after the CPU tests
   were green — missing checkpoint, missing export, infinite recursion, wrong constant.
 - Test the measurement before the idea: a parser checked only on synthetic input once produced wrong verdicts.

@@ -13,6 +13,7 @@ FAKE_EVAL = """
 import argparse, json, os, pathlib, subprocess
 ap = argparse.ArgumentParser()
 for o in ("--solution", "--split", "--out"): ap.add_argument(o)
+ap.add_argument("--item"); ap.add_argument("--refcache")
 a = ap.parse_args()
 s = pathlib.Path(a.solution)
 score = float((s / "score.txt").read_text())
@@ -28,7 +29,7 @@ if invalid:
     metrics["score_if_valid"] = score
 if a.split == "dev":
     metrics["items_detail"] = [dict(text=f"t{i}", dnll=0.001 * i, packed=200 + i, encode_s=0.1, decode_s=0.1)
-                               for i in range(3)]
+                               for i in range(1 if a.item is not None else 3)]
 res = dict(score=None if invalid or score <= 0 else score, valid=not (invalid or score <= 0),
            reasons=["mean dNLL 0.02 > 0.01"] if invalid else ([] if score > 0 else ["bad"]), metrics=metrics)
 pathlib.Path(a.out).write_text(json.dumps(res))
@@ -224,3 +225,16 @@ def test_a_try_whose_solution_is_already_the_best_says_so(team):
     out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
     assert "already the best on main" in out and "ann" in out, out
     assert not count.exists(), count.read_text()
+
+
+def test_eval_scores_one_text_or_a_codec_elsewhere(team):
+    wt = attempt(team, "ann", "one", {"solution/score.txt": "2.0"})
+    out = run(wt, "./x", "eval", "--one", "1")
+    assert "one text: t0" in out and "not the board's score" in out, out
+    assert "t1" not in out.split("main")[0], out
+    elsewhere = team / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "codec.py").write_text("def encode(kv):\n    return b''\n")
+    (elsewhere / "score.txt").write_text("3.0")
+    assert "score 3.0000" in run(wt, "./x", "eval", "--solution", str(elsewhere))
+    assert "no codec.py" in run(wt, "./x", "eval", "--solution", str(team), ok=False)
