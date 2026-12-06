@@ -60,3 +60,15 @@ def test_data_files_count_as_size(model, texts, tmp_path):
 def test_bad_codecs_are_refused(tmp_path, body, why):
     with pytest.raises(ValueError, match=why):
         judge.roundtrip(np.ones((2, 2, 1, 4, 8), np.float32), solution(tmp_path, body))
+
+
+def test_a_non_finite_nll_is_invalid(model, texts, tmp_path):
+    body = """
+import struct
+def encode(kv):
+    return struct.pack("<5I", *kv.shape)
+def decode(b):
+    return np.full(struct.unpack("<5I", b), 1e38, np.float32)
+"""
+    with pytest.raises(ValueError, match="NLL is not finite"):
+        judge.judge(texts, solution(tmp_path, body), model)

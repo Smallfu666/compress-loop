@@ -188,6 +188,7 @@ def test_failed_job_keeps_the_remote_directory_without_naming_it(cluster):
 
 def test_the_real_sbatch_error_is_shown(cluster):
     gpu, tmp = cluster
-    p = gpu("--", "true", FAKE_SBATCH_FAIL="sbatch: error: Batch job submission failed: Invalid account")
+    p = gpu("--", "true", FAKE_SBATCH_FAIL="sbatch: error: Invalid account or partition combination (acct-x)")
     assert p.returncode == 5
     assert "Invalid account" in p.stdout + p.stderr
+    assert "acct-x" not in p.stdout + p.stderr

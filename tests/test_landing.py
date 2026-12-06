@@ -106,14 +106,18 @@ def test_a_push_race_is_judged_again(team):
     run(team / "ann", "git", "push", "-q", "origin", "HEAD:refs/heads/race")
     once = team / "once"
     (hub / "hooks").mkdir(exist_ok=True)
+    run(hub, "git", "config", "core.hooksPath", str(hub / "hooks"))
     hook = hub / "hooks/pre-receive"
     hook.write_text(f"""#!/bin/sh
-if [ ! -e {once} ]; then
-  touch {once}
-  git -C {hub} update-ref refs/heads/main {race}
-  echo "pre-receive: simulated concurrent land" >&2
-  exit 1
-fi
+while read -r old new ref; do
+  if [ "$ref" = refs/heads/main ] && [ ! -e {once} ]; then
+    touch {once}
+    unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    git -C {hub} update-ref refs/heads/main {race}
+    echo "pre-receive: simulated concurrent land" >&2
+    exit 1
+  fi
+done
 exit 0
 """)
     hook.chmod(0o755)

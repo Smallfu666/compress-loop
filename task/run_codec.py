@@ -66,7 +66,8 @@ try:
         open(dst, "wb").write(blob)
     else:
         np.save(dst, np.asarray(codec.decode(open(src, "rb").read()), dtype=np.float32))
-except PermissionError as e:
-    sys.exit(f"sandbox refused {e}")
+except BaseException:
+    if not bad:
+        raise
 if bad:
     sys.exit(f"sandbox refused {bad[0]}")
