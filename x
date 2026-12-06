@@ -195,10 +195,10 @@ def cmd_eval(a):
         print(f"one text: {name}; this ratio is that text's, not the board's score")
     if a.items:
         print_items(r, "dev")
-    print(f"scored HEAD {short('HEAD')} (solution {short('HEAD:solution')}) on task {task[:10]}")
+    print(f"scored HEAD {short('HEAD')} (solution {solution if a.solution else short('HEAD:solution')}) on task {task[:10]}")
     if b:
         print(f"main   gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})  at {short('origin/main')}")
-        if b.get("solution") and b["solution"] == full("HEAD:solution"):
+        if not a.solution and b.get("solution") == full("HEAD:solution") == full("origin/main:solution"):
             print("x: this solution/ is already the best on main; a land of it changes nothing.", file=sys.stderr)
     else:
         print(f"main   no landed record on this task version yet  at {short('origin/main')}")

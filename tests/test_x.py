@@ -10,7 +10,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FAKE_EVAL = """
-import argparse, json, os, pathlib, subprocess
+import argparse, json, os, pathlib, subprocess, sys
 ap = argparse.ArgumentParser()
 for o in ("--solution", "--split", "--out"): ap.add_argument(o)
 ap.add_argument("--item"); ap.add_argument("--refcache")
@@ -19,6 +19,8 @@ s = pathlib.Path(a.solution)
 score = float((s / "score.txt").read_text())
 if os.environ.get("X_TEST_COUNT"):
     open(os.environ["X_TEST_COUNT"], "a").write(a.split + "\\n")
+if os.environ.get("X_TEST_ARGV"):
+    open(os.environ["X_TEST_ARGV"], "a").write(" ".join(sys.argv[1:]) + "\\n")
 hook = s / "race.sh"
 if hook.exists() and a.split == "gate":
     subprocess.run(["bash", str(hook.resolve())], check=True)
@@ -104,7 +106,8 @@ def test_land_reject_and_small_gain(team):
     assert verdicts(team) == dict(first="landed", worse="rejected", tiny="rejected", broken="rejected")
 
 
-@pytest.mark.parametrize("path", ["task/eval.py", "task/task.json", "x", "results/fake.json", "tools/leak_scan.py"])
+@pytest.mark.parametrize("path", ["task/eval.py", "task/task.json", "x", "results/fake.json", "tools/leak_scan.py",
+                                 "tests/test_contract.py", "tests/conftest.py", "pyproject.toml"])
 def test_a_try_cannot_touch_the_judge(team, path):
     wt = attempt(team, "ann", "cheat", {"solution/score.txt": "9.0", path: "{}"})
     if path == "x":
@@ -261,3 +264,25 @@ def test_the_idea_line_can_be_replaced_after_a_rejection(team):
     assert open_line and "knob 8 -> 12 with the same layout" in open_line[0], open_line
     run(wt, "./x", "land", ok=False)
     assert [r for r in records(team) if r["slug"] == "knob"][-1]["idea"] == "knob 8 -> 12 with the same layout"
+
+
+def test_the_judge_never_reads_the_reference_cache(team):
+    argv = team / "argv"
+    wt = attempt(team, "ann", "one", {"solution/score.txt": "2.0"})
+    run(wt, "./x", "eval", X_TEST_ARGV=str(argv))
+    assert "--refcache" in argv.read_text(), argv.read_text()
+    argv.unlink()
+    run(wt, "./x", "land", X_TEST_ARGV=str(argv))
+    assert argv.exists() and "--refcache" not in argv.read_text(), argv.read_text()
+
+
+def test_a_race_that_changed_the_task_is_scored_again(team):
+    count = team / "count"
+    new_task = '{"min_gain": 0.01, "note": "x"}'
+    change = (f"[ -e {team}/once-task ] || {{ touch {team}/once-task; cd {team}/ann && git fetch -q && "
+              f"git reset -q --hard origin/main && printf '%s\\n' '{new_task}' > task/task.json && "
+              f"git add task/task.json && git commit -qm task && X_HUMAN=1 git push -q origin main; }}")
+    wt = attempt(team, "bob", "slow", {"solution/score.txt": "2.0", "solution/race.sh": change})
+    out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
+    assert "LANDED" in out and "reused" not in out, out
+    assert count.read_text().split() == ["dev", "gate", "dev", "gate"], count.read_text()

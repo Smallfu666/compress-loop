@@ -13,6 +13,7 @@ FAKE_EVAL = """
 import argparse, json, pathlib
 ap = argparse.ArgumentParser()
 for o in ("--solution", "--split", "--out"): ap.add_argument(o)
+ap.add_argument("--item"); ap.add_argument("--refcache")
 a = ap.parse_args()
 s = float(pathlib.Path(a.solution, "score.txt").read_text())
 pathlib.Path(a.out).write_text(json.dumps(dict(score=s, valid=s > 0, reasons=[] if s > 0 else ["bad"], metrics={})))
@@ -160,3 +161,35 @@ def test_a_repair_does_not_need_min_gain_but_needs_a_solution_change(team):
     out = run(wt, "./x", "land", ok=False)
     assert "nothing in solution/ changed" in out, out
     assert on_main(team, "solution/score.txt") == "2.0"
+
+
+def test_repair_needs_a_marked_test_to_fail_on_main(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    (team / "ann/tests/test_other.py").write_text("def test_other():\n    assert False\n")
+    run(team / "ann", "git", "add", "tests/test_other.py")
+    run(team / "ann", "git", "commit", "-qm", "an unmarked test main fails")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    wt = attempt(team, "bob", "worse", {"solution/score.txt": "1.99"})
+    out = run(wt, "./x", "land", ok=False)
+    assert "REJECTED" in out and "needs +1.0%" in out and "repair" not in out, out
+
+
+def test_a_try_that_does_not_fix_main_is_refused_and_the_test_is_named(team):
+    break_main(team)
+    wt = attempt(team, "bob", "no-fix", {"solution/score.txt": "9.0"})
+    out = run(wt, "./x", "land", ok=False)
+    assert "REJECTED" in out and "test_the_codec_works_on_a_small_cache" in out, out
+    assert not (team / "hub.git/solution/broken.txt").exists()
+
+
+def test_restoring_the_best_solution_is_a_repair_not_a_no_op(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    break_main(team)
+    wt = attempt(team, "bob", "restore", delete=["solution/broken.txt"])
+    assert "already the best on main" not in run(wt, "./x", "eval")
+    out = run(wt, "./x", "land")
+    assert "LANDED" in out and "repair" in out.lower(), out
+    assert not (team / "hub.git/solution/broken.txt").exists()
+    assert [r for r in records(team) if r["slug"] == "restore"][0]["verdict"] == "repair"

@@ -223,3 +223,20 @@ def decode(b):
     with pytest.raises(ValueError) as e:
         judge.roundtrip(KV, sol(tmp_path, code))
     assert "OMP_NUM_THREADS=3 MKL_NUM_THREADS=3" in str(e.value)
+
+
+def test_a_codec_cannot_write_the_reference_cache(tmp_path):
+    cache = tmp_path / "refcache"
+    cache.mkdir()
+    (cache / "key.json").write_text('{"a_austen": 0.0}')
+    code = f'''
+import numpy as np
+def encode(kv):
+    open({str(cache / "key.json")!r}, "w").write('{{"a_austen": 9.9}}')
+    return b"x"
+def decode(b):
+    return None
+'''
+    with pytest.raises(ValueError, match="sandbox refused write"):
+        judge.roundtrip(KV, sol(tmp_path, code))
+    assert (cache / "key.json").read_text() == '{"a_austen": 0.0}'
