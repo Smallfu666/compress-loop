@@ -113,5 +113,9 @@ def test_claims_drop_and_direct_push(team):
     run(wt, "./x", "drop", "entropy is already at the bound")
     board = run(team / "bob", "./x", "board")
     assert "entropy is already at the bound" in board and "try/ann/idea-one" not in board
+    # drop pushed the record, so ann's main is behind: catch up, or git rejects the push as
+    # non-fast-forward before the hook is reached and this test proves nothing about the hook.
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
     run(team / "ann", "git", "commit", "-q", "--allow-empty", "-m", "direct")
     assert "only moves through" in run(team / "ann", "git", "push", "origin", "main", ok=False)
