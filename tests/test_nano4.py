@@ -192,3 +192,11 @@ def test_the_real_sbatch_error_is_shown(cluster):
     assert p.returncode == 5
     assert "Invalid account" in p.stdout + p.stderr
     assert "acct-x" not in p.stdout + p.stderr
+
+
+def test_dry_run_hides_the_node_list(cluster):
+    gpu, tmp = cluster
+    with open(tmp / "nano4.env", "a") as f:
+        f.write("NANO4_EXCLUDE=node-a,node-b\n")
+    p = gpu("--time", "00:08:00", "--dry-run", "--", "true")
+    assert p.returncode == 0 and "--exclude=<your list>" in p.stdout and "node-" not in p.stdout + p.stderr

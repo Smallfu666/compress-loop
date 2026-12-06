@@ -66,7 +66,8 @@ q=$(printf ' %q' "$@")
 "${SSH[@]}" "test -f $(printf %q "$REMOTE_DIR")/$(printf %q "$SCRIPT")" </dev/null \
   || die "remote script not found: $REMOTE_DIR/$SCRIPT (SCRIPT is relative to REMOTE_DIR)" 6
 if [ "${DRY_RUN:-0}" = 1 ]; then
-  echo "nano4_submit: DRY RUN OK, would run in $REMOTE_DIR: sbatch --parsable --account=<from stdin>$q $SCRIPT"
+  shown=$(sed -E 's/--exclude=[^ ]+/--exclude=<your list>/' <<<"$q")
+  echo "nano4_submit: DRY RUN OK, would run in $REMOTE_DIR: sbatch --parsable --account=<from stdin>$shown $SCRIPT"
   exit 0
 fi
 remote="read -r A; cd $(printf %q "$REMOTE_DIR") && sbatch --parsable --account=\"\$A\"$q $(printf %q "$SCRIPT")"

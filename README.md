@@ -71,8 +71,9 @@ chmod 600 ~/.config/compress-loop/nano4.env
 
 ## 老實話
 
-- `tools/nano4/gpu.sh` 只在 fake cluster 上測過（`tests/test_nano4.py` 用 stub 的 ssh / sbatch / sacct），
-  **從來沒有在真的 nano4 上跑過**。第一次先 `--dry-run`，再一個 1 GPU、10 分鐘的小 job。
+- `tools/nano4/gpu.sh` 在真的 nano4 上只跑過一次（12/07，1 張 H200，用現成的 apptainer image 跑練習題評分，55 秒、約 1 SU）。
+  多 GPU、中途斷線後的 `--resume`、自己建的 venv 都只在 fake cluster 上測過或沒測過。你自己的帳號第一次用，先 `--dry-run`，
+  再跑一個 1 GPU、10 分鐘內的小 job。
 - 它要 Linux 的 GNU 工具（`sha256sum`、`base64 -w0`、`split`、`timeout`、`awk`、`tar`、`gzip`）；macOS 的 BSD
   版本不行，Windows 請用 WSL。
 - `solution/` 的 encode / decode 是兩個獨立 process，各有自己的 `solution/` 副本、空的 HOME、沒有 socket、不能開
