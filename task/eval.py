@@ -20,7 +20,7 @@ def solution_bytes(sol):
     for p in sol.rglob("*"):
         if p.is_symlink():
             raise ValueError(f"symlink in solution/: {p.name}")
-        if p.is_file() and "__pycache__" not in p.parts:
+        if p.is_file():
             if p.suffix == ".py":
                 code += p.stat().st_size
             else:
@@ -29,12 +29,21 @@ def solution_bytes(sol):
 
 
 def run_half(mode, sol, src, dst, cwd):
+    """One half in a sandbox: its own copy of solution/, an empty HOME and TMPDIR, writes only in cwd."""
     t0 = time.monotonic()
     limit = CONF["max_seconds_per_item"]
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES") if k in os.environ}
-    env["TMPDIR"] = str(cwd)
+    cwd = pathlib.Path(cwd)
+    shutil.copytree(sol, cwd / "sol", ignore=shutil.ignore_patterns("__pycache__"))
+    home = cwd / "home"
+    (home / ".cache").mkdir(parents=True)
+    (cwd / "tmp").mkdir()
+    env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES") if k in os.environ}
+    env.update(HOME=str(home), TMPDIR=str(cwd / "tmp"), XDG_CACHE_HOME=str(home / ".cache"),
+               XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
+               HF_HOME=str(home / ".cache/huggingface"), HF_HUB_CACHE=str(home / ".cache/huggingface/hub"),
+               PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
     try:
-        p = subprocess.run([sys.executable, str(HERE / "run_codec.py"), mode, str(sol), str(src), str(dst)],
+        p = subprocess.run([sys.executable, str(HERE / "run_codec.py"), mode, str(cwd / "sol"), str(src), str(dst)],
                            cwd=cwd, env=env, capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
         raise ValueError(f"{mode} took longer than {limit} s")
@@ -119,7 +128,10 @@ def judge(texts, sol, model):
         out, size, e, d = roundtrip(kv, sol)
         raw += kv.size * 2
         packed += size
-        dnll.append(model.nll(ids, out) - model.nll(ids, kv))
+        ref, got = model.nll(ids, kv), model.nll(ids, out)
+        if not (np.isfinite(ref) and np.isfinite(got) and np.isfinite(got - ref)):
+            raise ValueError(f"NLL is not finite (reference {ref}, decoded {got})")
+        dnll.append(got - ref)
         te.append(e)
         td.append(d)
     metrics = dict(mean_dnll=round(float(np.mean(dnll)), 5), worst_dnll=round(max(dnll), 5), packed_bytes=packed,
@@ -129,7 +141,10 @@ def judge(texts, sol, model):
         reasons.append(f"mean dNLL {metrics['mean_dnll']} > {CONF['max_dnll']}")
     if metrics["worst_dnll"] > CONF["max_item_dnll"]:
         reasons.append(f"worst dNLL {metrics['worst_dnll']} > {CONF['max_item_dnll']}")
-    return raw / max(packed + data, 1), metrics, reasons
+    score = raw / max(packed + data, 1)
+    if not np.isfinite(score):
+        raise ValueError(f"score is not finite: {score}")
+    return score, metrics, reasons
 
 
 def main():
@@ -150,7 +165,7 @@ def main():
     res = dict(score=score, valid=not reasons, reasons=reasons, metrics=metrics, items=len(texts), split=a.split,
                device=model.dev, seconds=round(time.monotonic() - t0, 1))
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    a.out.write_text(json.dumps(res, indent=1) + "\n")
+    a.out.write_text(json.dumps(res, indent=1, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

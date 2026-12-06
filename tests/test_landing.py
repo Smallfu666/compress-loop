@@ -1,0 +1,167 @@
+"""Landing rules: task version, push races, cancelled lands, no repeated scoring, undoing a landing."""
+import json
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FAKE_EVAL = """
+import argparse, json, pathlib, time
+ap = argparse.ArgumentParser()
+for o in ("--solution", "--split", "--out"): ap.add_argument(o)
+a = ap.parse_args()
+s = pathlib.Path(a.solution)
+mode = s / "mode.txt"
+if mode.exists() and mode.read_text().strip().startswith("sleep"):
+    time.sleep(float(mode.read_text().split()[1]))
+score = float((s / "score.txt").read_text())
+pathlib.Path(a.out).write_text(json.dumps(dict(score=score, valid=score > 0, reasons=[] if score > 0 else ["bad"], metrics={})))
+"""
+
+
+def run(cwd, *cmd, ok=True, **env):
+    p = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, env={**os.environ, **env})
+    assert (p.returncode == 0) == ok, p.stdout + p.stderr
+    return p.stdout + p.stderr
+
+
+@pytest.fixture
+def team(tmp_path, monkeypatch):
+    for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t").items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(pathlib.Path(sys.prefix)))
+    run(tmp_path, "git", "init", "-q", "--bare", "-b", "main", "hub.git")
+    a = tmp_path / "ann"
+    run(tmp_path, "git", "clone", "-q", "hub.git", "ann")
+    for f in ("x", "pyproject.toml", "uv.lock", ".gitignore"):
+        shutil.copy(ROOT / f, a / f)
+    shutil.copytree(ROOT / ".githooks", a / ".githooks")
+    shutil.copytree(ROOT / "tools", a / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+    for d in ("task", "solution", "results"):
+        (a / d).mkdir()
+    (a / "results/.gitkeep").touch()
+    (a / "task/eval.py").write_text(FAKE_EVAL)
+    (a / "task/task.json").write_text('{"min_gain": 0.01}')
+    (a / "task/TASK.md").write_text("practice task\n")
+    (a / "solution/score.txt").write_text("1.0")
+    run(a, "git", "checkout", "-q", "-B", "main")
+    run(a, "git", "config", "core.hooksPath", ".githooks")
+    run(a, "git", "add", ".")
+    run(a, "git", "commit", "-q", "-m", "init")
+    run(a, "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    run(tmp_path, "git", "clone", "-q", "hub.git", "bob")
+    for w in ("ann", "bob"):
+        run(tmp_path / w, "git", "config", "compressloop.who", w)
+        run(tmp_path / w, "git", "config", "core.hooksPath", ".githooks")
+    return tmp_path
+
+
+def attempt(team, who, slug, files):
+    run(team / who, "./x", "new", slug, f"idea of {slug}")
+    wt = team / f"{who}-wt" / slug
+    for name, text in files.items():
+        (wt / name).parent.mkdir(exist_ok=True)
+        (wt / name).write_text(text)
+    run(wt, "git", "add", ".")
+    run(wt, "git", "commit", "-q", "-m", slug)
+    return wt
+
+
+def on_main(team, path):
+    return run(team / "hub.git", "git", "show", f"main:{path}")
+
+
+def records(team):
+    names = run(team / "hub.git", "git", "ls-tree", "--name-only", "main", "results/").split()
+    return [json.loads(on_main(team, n)) for n in names if n.endswith(".json")]
+
+
+def test_a_task_doc_change_keeps_the_baseline(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    (team / "ann/task/TASK.md").write_text("typo fixed\n")
+    run(team / "ann", "git", "commit", "-qam", "doc")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(attempt(team, "bob", "worse", {"solution/score.txt": "1.5"}), "./x", "land", ok=False)
+    assert "REJECTED" in out, out
+    assert on_main(team, "solution/score.txt") == "2.0"
+
+
+def test_a_push_race_is_judged_again(team):
+    hub = team / "hub.git"
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    (team / "ann/solution/extra.txt").write_text("concurrent\n")
+    run(team / "ann", "git", "add", "solution/extra.txt")
+    run(team / "ann", "git", "commit", "-qm", "concurrent land")
+    race = run(team / "ann", "git", "rev-parse", "HEAD").strip()
+    run(team / "ann", "git", "push", "-q", "origin", "HEAD:refs/heads/race")
+    once = team / "once"
+    (hub / "hooks").mkdir(exist_ok=True)
+    hook = hub / "hooks/pre-receive"
+    hook.write_text(f"""#!/bin/sh
+if [ ! -e {once} ]; then
+  touch {once}
+  git -C {hub} update-ref refs/heads/main {race}
+  echo "pre-receive: simulated concurrent land" >&2
+  exit 1
+fi
+exit 0
+""")
+    hook.chmod(0o755)
+    out = run(attempt(team, "bob", "slow", {"solution/score.txt": "2.0"}), "./x", "land")
+    assert "main moved" in out and "LANDED" in out, out
+    assert on_main(team, "solution/score.txt") == "2.0"
+
+
+def test_a_cancelled_land_lands_nothing(team):
+    wt = attempt(team, "ann", "slow", {"solution/score.txt": "2.0", "solution/mode.txt": "sleep 6"})
+    p = subprocess.Popen(["./x", "land"], cwd=wt, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         env=os.environ.copy())
+    time.sleep(3)
+    p.send_signal(signal.SIGTERM)
+    out = p.communicate(timeout=90)[0]
+    time.sleep(14)
+    assert on_main(team, "solution/score.txt") == "1.0", out
+    assert "x-land-" not in run(team / "ann", "git", "worktree", "list")
+
+
+def test_land_prunes_worktrees_of_dead_lands(team):
+    p = subprocess.Popen(["true"])
+    p.wait()
+    left = pathlib.Path(tempfile.mkdtemp(prefix=f"x-land-{p.pid}-"))
+    run(team / "ann", "git", "worktree", "add", "-q", "--detach", str(left / "wt"), "origin/main")
+    assert "x-land-" in run(team / "ann", "git", "worktree", "list")
+    run(attempt(team, "ann", "tiny", {"solution/score.txt": "0.5"}), "./x", "land")
+    assert "x-land-" not in run(team / "ann", "git", "worktree", "list")
+    assert not left.exists()
+
+
+def test_a_rejected_sha_is_not_judged_again(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    wt = attempt(team, "bob", "worse", {"solution/score.txt": "0.5"})
+    assert "REJECTED" in run(wt, "./x", "land", ok=False)
+    out = run(wt, "./x", "land", ok=False)
+    assert "already rejected" in out and "commit a change first" in out, out
+    assert len([r for r in records(team) if r["verdict"] == "rejected"]) == 1
+
+
+def test_a_person_can_revert_a_landing(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    run(attempt(team, "ann", "two", {"solution/score.txt": "2.1"}), "./x", "land")
+    landing = run(team / "hub.git", "git", "log", "--first-parent", "-1", "--format=%H", "main").strip()
+    run(team / "bob", "git", "fetch", "-q")
+    run(team / "bob", "git", "reset", "-q", "--hard", "origin/main")
+    run(team / "bob", "git", "revert", "--no-edit", "-m", "1", landing)
+    run(team / "bob", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    assert on_main(team, "solution/score.txt") == "2.0"
+    assert "2.0000" in run(team / "bob", "./x", "board")
+    assert "LANDED" in run(attempt(team, "bob", "three", {"solution/score.txt": "2.05"}), "./x", "land")

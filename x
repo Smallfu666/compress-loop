@@ -2,12 +2,14 @@
 """The one entry point. `./x help` lists the commands."""
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EDITABLE = ("solution/", "notes/")
 STALE_HOURS = 6
 RACE = 10
+PARENT = os.getppid()
 
 
 def die(msg, code=1):
@@ -40,7 +43,10 @@ def who():
 
 
 def task_hash(ref, cwd=ROOT):
-    return git("rev-parse", f"{ref}:task", cwd=cwd)
+    """The task version: the tracked files under task/ except prose, as path and blob id."""
+    rows = [r for r in git("ls-tree", "-r", ref, "task/", cwd=cwd).splitlines()
+            if not r.rsplit("\t", 1)[-1].endswith(".md")]
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
 def task_conf(root):
@@ -136,16 +142,20 @@ def cmd_eval(a):
 def write_record(wt, rec, message):
     path = wt / "results" / f"{rec['id']}.json"
     path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    path.write_text(json.dumps(rec, indent=1, sort_keys=True, allow_nan=False) + "\n")
     git("add", str(path.relative_to(wt)), cwd=wt)
     return message
 
 
-def push_main(wt):
+def push_main(wt, judged):
+    """True on a push, False when main moved since `judged` (a race, whatever git printed), else die."""
+    if os.getppid() != PARENT:
+        die("the process that started this judge is gone; nothing was pushed", 6)
     p = git("push", "-q", "origin", "HEAD:main", cwd=wt, check=False, env={"X_LAND": "1"})
     if p.returncode == 0:
         return True
-    if re.search(r"non-fast-forward|fetch first|cannot lock ref", p.stderr):
+    git("fetch", "-q", "origin", cwd=wt)
+    if git("rev-parse", "origin/main", cwd=wt) != judged:
         return False
     die(f"push to main failed:\n{p.stderr.strip()}")
 
@@ -154,9 +164,10 @@ def push_record(wt, rec):
     for _ in range(10):
         git("fetch", "-q", "origin", cwd=wt)
         git("reset", "-q", "--hard", "origin/main", cwd=wt)
+        base = git("rev-parse", "HEAD", cwd=wt)
         msg = write_record(wt, rec, f"{rec['verdict']} {rec['slug']}: {rec['reason']}")
         git("commit", "-q", "-m", msg, cwd=wt)
-        if push_main(wt):
+        if push_main(wt, base):
             return
     die("could not push the record to main after 10 tries")
 
@@ -175,7 +186,7 @@ class MainWorktree:
 
     def __enter__(self):
         git("fetch", "-q", "--prune", "origin")
-        self.tmp = tempfile.mkdtemp(prefix="x-land-")
+        self.tmp = tempfile.mkdtemp(prefix=f"x-land-{os.getpid()}-")
         self.path = pathlib.Path(self.tmp) / "wt"
         git("worktree", "add", "-q", "--detach", str(self.path), "origin/main")
         return self.path
@@ -183,6 +194,48 @@ class MainWorktree:
     def __exit__(self, *_):
         git("worktree", "remove", "--force", str(self.path), check=False)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def prune_land_worktrees():
+    """Remove worktrees of a land that died: ours by name, and only when the owning process is gone."""
+    tmp = pathlib.Path(tempfile.gettempdir())
+    for line in git("worktree", "list", "--porcelain", check=False).stdout.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        path = pathlib.Path(line[9:])
+        m = re.fullmatch(r"x-land-(\d+)-.+", path.parent.name)
+        if path.name != "wt" or not m or path.parent.parent != tmp or alive(int(m.group(1))):
+            continue
+        git("worktree", "remove", "--force", str(path), check=False)
+        shutil.rmtree(path.parent, ignore_errors=True)
+
+
+def _stop(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def run_judge(wt, branch, sha):
+    """Run the judge in its own session so a signal here takes its whole tree down with it."""
+    p = subprocess.Popen([sys.executable, str(wt / "x"), "_judge", branch, sha], cwd=wt, start_new_session=True)
+    try:
+        return p.wait()
+    except BaseException:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+        raise
 
 
 def current_try():
@@ -195,10 +248,13 @@ def current_try():
 
 
 def cmd_land(a):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _stop)
     branch, sha = current_try()
+    prune_land_worktrees()
     for _ in range(5):
         with MainWorktree() as wt:
-            rc = subprocess.run([sys.executable, str(wt / "x"), "_judge", branch, sha], cwd=wt).returncode
+            rc = run_judge(wt, branch, sha)
         if rc != RACE:
             sys.exit(rc)
         print("x: main moved while judging; judging again on the new main")
@@ -209,7 +265,12 @@ def cmd_judge(a):
     """Runs from main's checkout. Merges the candidate, scores the merged tree, then lands or rejects it."""
     main = git("rev-parse", "HEAD")
     rec = base_record(a.branch, a.sha, main, ROOT)
-    b = best(records(main), rec["task"])
+    recs = records(main)
+    same = [r for r in recs if r.get("sha") == a.sha and r.get("task") == rec["task"]
+            and r["verdict"] == "rejected"]
+    if same:
+        die(f"{a.sha[:12]} was already rejected on this task version ({same[-1]['reason']}); commit a change first")
+    b = best(recs, rec["task"])
     if git("merge", "-q", "--no-ff", "-m", f"land {rec['slug']}", a.sha, check=False).returncode:
         die("merge conflict with main: merge origin/main into your branch, rerun ./x eval, then ./x land")
     changed = git("diff", "--no-renames", "--name-only", main, "HEAD").splitlines()
@@ -244,7 +305,7 @@ def cmd_judge(a):
         sys.exit(4)
     msg = write_record(ROOT, rec, f"land {rec['slug']}: {rec['reason']}")
     git("commit", "-q", "--amend", "-m", msg)
-    if not push_main(ROOT):
+    if not push_main(ROOT, main):
         sys.exit(RACE)
     print(f"LANDED {rec['reason']}")
 

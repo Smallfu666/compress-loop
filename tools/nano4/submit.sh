@@ -41,10 +41,13 @@ allow=$(cat "$STATE_DIR/allow_resubmit_$name" 2>/dev/null || echo 0)
 req=$(python3 -I "$HERE/su_ledger.py" request --gpus "$gpus" --time "$tlim" --array "$array" --partition "$part")
 req_su=$(python3 -I -c 'import json,sys;print(json.load(sys.stdin)["request_su"])' <<<"$req")
 
-acct=$("${SSH[@]}" "sacct -X -n -P -S $PERIOD_START -o JobID,JobName%60,State,Partition,ElapsedRaw,TimelimitRaw,ReqTRES%120,AllocTRES%120,Submit" </dev/null) \
+acct=$("${SSH[@]}" "echo N4BEGIN; sacct -X -n -P -S $PERIOD_START -o JobID,JobName%60,State,Partition,ElapsedRaw,TimelimitRaw,ReqTRES%120,AllocTRES%120,Submit" </dev/null) \
   || die "sacct over ssh failed (no retry; see the nano4 skill, Access)" 4
-led=$(python3 -I "$HERE/su_ledger.py" ledger --prefix "$NAME_PREFIX" <<<"$acct")
-read -r committed today <<<"$(python3 -I -c 'import json,sys;d=json.load(sys.stdin);print(d["committed_su"],d["today_committed_su"])' <<<"$led")"
+acct=$(printf '%s\n' "$acct" | awk 'f; /^N4BEGIN$/{f=1}')
+led=$(python3 -I "$HERE/su_ledger.py" ledger --prefix "$NAME_PREFIX" --today "$(date +%F)" \
+        --submits "$STATE_DIR/submits.jsonl" --period "$PERIOD_START" <<<"$acct")
+read -r committed today bad <<<"$(python3 -I -c 'import json,sys;d=json.load(sys.stdin);print(d["committed_su"],d["today_committed_su"],len(d["bad"]))' <<<"$led")"
+[ "$bad" = 0 ] || die "sacct printed $bad line(s) this wrapper cannot read; refusing (check PERIOD_START and the sacct format)" 4
 
 verdict=$(python3 -I - "$req_su" "$committed" "$today" "$CAP_SU" "$PER_JOB_SU" "$PER_DAY_SU" <<'EOF'
 import sys
@@ -67,8 +70,12 @@ if [ "${DRY_RUN:-0}" = 1 ]; then
   exit 0
 fi
 remote="read -r A; cd $(printf %q "$REMOTE_DIR") && sbatch --parsable --account=\"\$A\"$q $(printf %q "$SCRIPT")"
-jobid=$("${SSH[@]}" "$remote" <<<"$NANO4_ACCOUNT") || die "sbatch failed: ${jobid:-no output}" 5
-jobid=$(tail -n 1 <<<"$jobid"); jobid=${jobid%%;*}
+errf=$(mktemp); trap 'rm -f "$errf"' EXIT
+out=""
+if ! out=$("${SSH[@]}" "$remote" 2>"$errf" <<<"$NANO4_ACCOUNT"); then
+  die "sbatch failed: $(tail -n 3 "$errf" | tr '\n' ' ' | sed 's/  */ /g')" 5
+fi
+jobid=$(tail -n 1 <<<"$out"); jobid=${jobid%%;*}
 [[ $jobid =~ ^[0-9]+$ ]] || die "unexpected sbatch output: $jobid" 5
 printf '{"ts":"%s","jobid":%s,"name":"%s","gpus":%s,"time":"%s","array":"%s","partition":"%s","request_su":%s}\n' \
   "$(date -Is)" "$jobid" "$name" "$gpus" "$tlim" "$array" "$part" "$req_su" >>"$STATE_DIR/submits.jsonl"

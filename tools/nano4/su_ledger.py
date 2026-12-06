@@ -7,6 +7,7 @@ Run with python3 -I. Standard library only.
 import argparse
 import datetime as dt
 import json
+import pathlib
 import re
 import sys
 
@@ -71,11 +72,37 @@ def limit_min(raw):
     return int(raw) if raw.isdigit() else UNKNOWN_LIMIT_MIN
 
 
-def ledger(lines, prefix, today):
-    out = dict(spent_su=0.0, committed_su=0.0, today_committed_su=0.0, jobs=0, pending=0, running=0)
+def submits(path, period, seen):
+    """Local submits since PERIOD_START that sacct does not show yet: the cap must count them too."""
+    if not path or not period:
+        return
+    try:
+        lines = pathlib.Path(path).read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        jid = str(e.get("jobid", ""))
+        if not jid or e.get("ts", "")[:10] < period[:10] or any(s == jid or s.startswith(jid + "_") for s in seen):
+            continue
+        yield e
+
+
+def ledger(lines, prefix, today, submits_path="", period=""):
+    out = dict(spent_su=0.0, committed_su=0.0, today_committed_su=0.0, jobs=0, pending=0, running=0,
+               pending_submits=0)
+    bad, seen = [], set()
     for line in lines:
         f = line.rstrip("\n").split("|")
-        if len(f) < 9 or not f[1].startswith(prefix):
+        if len(f) < 9:
+            if line.strip():
+                bad.append(line.rstrip())
+            continue
+        seen.add(f[0])
+        if not f[1].startswith(prefix):
             continue
         jobid, _, state, part, elapsed, tl, req, alloc, submit = f[:9]
         g, r, n = gpus_of(alloc, req), rate(part), jobid_count(jobid)
@@ -97,9 +124,18 @@ def ledger(lines, prefix, today):
         out["committed_su"] += committed
         if submit[:10] == today:
             out["today_committed_su"] += committed
+    for e in submits(submits_path, period, seen):
+        try:
+            worst = float(e.get("gpus", 1)) * time_minutes(str(e.get("time", ""))) / 60.0 * rate(e.get("partition", ""))
+        except (TypeError, ValueError):
+            continue
+        out["committed_su"] += worst
+        out["pending_submits"] += 1
+        if str(e.get("ts", ""))[:10] == today:
+            out["today_committed_su"] += worst
     for k in ("spent_su", "committed_su", "today_committed_su"):
         out[k] = round(out[k], 2)
-    return out
+    return out, bad
 
 
 def main():
@@ -108,6 +144,8 @@ def main():
     lg = sub.add_parser("ledger")
     lg.add_argument("--prefix", required=True)
     lg.add_argument("--today", default=dt.date.today().isoformat())
+    lg.add_argument("--submits", default="")
+    lg.add_argument("--period", default="")
     rq = sub.add_parser("request")
     rq.add_argument("--gpus", type=int, required=True)
     rq.add_argument("--time", required=True)
@@ -115,7 +153,8 @@ def main():
     rq.add_argument("--partition", default="dev")
     a = ap.parse_args()
     if a.cmd == "ledger":
-        print(json.dumps(ledger(sys.stdin, a.prefix, a.today)))
+        out, bad = ledger(sys.stdin, a.prefix, a.today, a.submits, a.period)
+        print(json.dumps(dict(out, bad=bad)))
     else:
         n = array_count(a.array) if a.array else 1
         su = a.gpus * time_minutes(a.time) / 60.0 * rate(a.partition) * n
