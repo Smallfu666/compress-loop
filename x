@@ -95,8 +95,34 @@ def slug_branch(branch):
     return m.groups() if m else die(f"not a try/<who>/<slug> branch: {branch}")
 
 
-def fmt(r):
-    return "INVALID: " + "; ".join(r["reasons"]) if not r["valid"] else f"{r['score']:.4f}  {json.dumps(r['metrics'])}"
+def fmt(r, conf):
+    """One line: the score, the bytes, and every quality limit next to what was measured."""
+    m = r.get("metrics") or {}
+    parts = []
+    if m.get("packed_bytes") is not None:
+        parts.append(f"packed {m['packed_bytes']:,} B")
+    for label, key, limit in (("mean dNLL", "mean_dnll", "max_dnll"), ("worst dNLL", "worst_dnll", "max_item_dnll")):
+        if m.get(key) is not None:
+            parts.append(f"{label} {m[key]:.5f}/{conf.get(limit, '?')}")
+    if m.get("max_encode_s") is not None:
+        parts.append(f"enc {m['max_encode_s']} s  dec {m['max_decode_s']} s")
+    if r["valid"]:
+        return "  ".join([f"score {r['score']:.4f}" if r.get("score") is not None else "valid"] + parts)
+    score = m.get("score_if_valid", r.get("score"))
+    if score is not None:
+        parts.append(f"(score {score:.4f} if it were valid, not a score)")
+    return "  ".join(["INVALID"] + parts + ["reasons: " + "; ".join(r["reasons"])])
+
+
+def print_items(r, split):
+    """The per-text table, dev only: gate reports totals."""
+    rows = (r.get("metrics") or {}).get("items_detail") or []
+    if not rows:
+        print(f"x: no per-text values for {split}", file=sys.stderr)
+        return
+    print(f"  {'#':>2}  {'text':<16}{'packed B':>12}{'dNLL':>10}{'enc s':>7}{'dec s':>7}")
+    for i, it in enumerate(rows):
+        print(f"  {i:>2}  {it['text'][:16]:<16}{it['packed']:>12,}{it['dnll']:>10.5f}{it['encode_s']:>7.2f}{it['decode_s']:>7.2f}")
 
 
 def cmd_setup(a):
@@ -147,7 +173,9 @@ def cmd_eval(a):
     task = task_hash("origin/main")
     b = best(records(), task)
     r = evaluate(ROOT, "dev", out)
-    print(f"dev    {fmt(r)}")
+    print(f"dev    {fmt(r, task_conf(ROOT))}")
+    if a.items:
+        print_items(r, "dev")
     print(f"scored HEAD {short('HEAD')} (solution {short('HEAD:solution')}) on task {task[:10]}")
     if b:
         print(f"main   gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})  at {short('origin/main')}")
@@ -246,9 +274,10 @@ def _stop(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def run_judge(wt, branch, sha):
+def run_judge(wt, branch, sha, prior, items):
     """Run the judge in its own session so a signal here takes its whole tree down with it."""
-    p = subprocess.Popen([sys.executable, str(wt / "x"), "_judge", branch, sha], cwd=wt, start_new_session=True)
+    extra = ["--prior", str(prior)] + (["--items"] if items else [])
+    p = subprocess.Popen([sys.executable, str(wt / "x"), "_judge", branch, sha, *extra], cwd=wt, start_new_session=True)
     try:
         return p.wait()
     except BaseException:
@@ -274,13 +303,19 @@ def cmd_land(a):
         signal.signal(sig, _stop)
     branch, sha = current_try()
     prune_land_worktrees()
-    for _ in range(5):
-        with MainWorktree() as wt:
-            rc = run_judge(wt, branch, sha)
-        if rc != RACE:
-            sys.exit(rc)
-        print("x: main moved while judging; judging again on the new main")
-    die("main kept moving; run ./x land again")
+    tmp = tempfile.mkdtemp(prefix=f"x-prior-{os.getpid()}-")
+    prior = pathlib.Path(tmp) / "prior.json"
+    try:
+        for _ in range(5):
+            with MainWorktree() as wt:
+                sys.stdout.flush()
+                rc = run_judge(wt, branch, sha, prior, a.items)
+            if rc != RACE:
+                sys.exit(rc)
+            print("x: main moved while judging; judging again on the new main", flush=True)
+        die("main kept moving; run ./x land again")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def run_solution_tests(root):
@@ -319,13 +354,22 @@ def cmd_judge(a):
     main_tests = run_solution_tests(ROOT)
     if main_tests and main_tests["failed"]:
         print(f"main   tests failing: {', '.join(main_tests['failed'])}")
-    if git("merge", "-q", "--no-ff", "-m", f"land {rec['slug']}", a.sha, check=False).returncode:
-        die("merge conflict with main: merge origin/main into your branch, rerun ./x eval, then ./x land")
+    merged = git("merge", "-q", "--no-ff", "-m", f"land {rec['slug']}", a.sha, check=False)
+    if merged.returncode:
+        files = git("diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
+        git("merge", "--abort", check=False)
+        die(f"merge conflict with main in: {', '.join(files) or 'a path git could not name'}. Nothing was scored. "
+            f"Fix it in your worktree: `git merge origin/main`, keep your own solution/ and main's results/ and notes/, "
+            f"rerun `./x eval`, then `./x land` again")
     changed = git("diff", "--no-renames", "--name-only", main, "HEAD").splitlines()
     outside = [p for p in changed if not p.startswith(EDITABLE)]
     if outside:
         die(f"a try may only change {', '.join(EDITABLE)}; it also changes: {', '.join(outside)}")
     if not any(p.startswith("solution/") for p in changed) and b:
+        if b.get("solution") == full("HEAD:solution"):
+            die(f"solution/ is already the best on main ({b['slug']} by {b['who']}, gate {b['gate']['score']:.4f}); "
+                f"a teammate's landing contains your change, so there is nothing to land. Drop this try and take "
+                f"another idea")
         die("nothing in solution/ changed")
     tests = run_solution_tests(ROOT)
     if tests is not None:
@@ -337,13 +381,26 @@ def cmd_judge(a):
             sys.exit(4)
         print(f"tests  {tests['passed']} passed")
     repair = bool(main_tests and main_tests["failed"])
+    conf = task_conf(ROOT)
     rec["solution"] = full("HEAD:solution")
-    with tempfile.TemporaryDirectory() as d:
-        for split in ("dev", "gate"):
-            rec[split] = evaluate(ROOT, split, pathlib.Path(d) / f"{split}.json")
-            print(f"{split:<6} {fmt(rec[split])}")
-            if not rec[split]["valid"]:
-                break
+    key = {"solution": rec["solution"], "task": rec["task"], "judge": full("HEAD:x")}
+    prior = json.loads(a.prior.read_text()) if a.prior and a.prior.exists() else {}
+    if prior.get("key") == key:
+        rec.update({s: prior[s] for s in ("dev", "gate") if s in prior})
+        print("reused the dev/gate scores of the previous attempt: same solution/, same task version, same judge")
+    else:
+        with tempfile.TemporaryDirectory() as d:
+            for split in ("dev", "gate"):
+                rec[split] = evaluate(ROOT, split, pathlib.Path(d) / f"{split}.json")
+                if not rec[split]["valid"]:
+                    break
+        if a.prior:
+            a.prior.write_text(json.dumps({**{s: rec[s] for s in ("dev", "gate") if s in rec}, "key": key}))
+    for split in ("dev", "gate"):
+        if split in rec:
+            print(f"{split:<6} {fmt(rec[split], conf)}")
+            if a.items and split == "dev":
+                print_items(rec[split], split)
     dirty = git("status", "--porcelain", "--untracked-files=no")
     if dirty:
         die(f"the evaluation modified tracked files, so its score does not count:\n{dirty}")
@@ -418,6 +475,7 @@ def cmd_gpu(a):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)
     if sys.argv[1:2] == ["gpu"]:
         cmd_gpu(argparse.Namespace(rest=sys.argv[2:]))
     ap = argparse.ArgumentParser(prog="./x")
@@ -429,8 +487,10 @@ def main():
     p = sub.add_parser("new", help="claim an idea: pushes a try/ branch and makes a worktree")
     p.add_argument("slug")
     p.add_argument("idea", help="one sentence: what changes and why the score should move")
-    sub.add_parser("eval", help="score this worktree on the dev split; no limit on use")
-    sub.add_parser("land", help="judge the merged result on dev + gate with main's evaluator; lands only if better")
+    p = sub.add_parser("eval", help="score this worktree on the dev split; no limit on use")
+    p.add_argument("--items", action="store_true", help="a per-text table for dev")
+    p = sub.add_parser("land", help="judge the merged result on dev + gate with main's evaluator; lands only if better")
+    p.add_argument("--items", action="store_true", help="a per-text table for dev; gate stays totals")
     p = sub.add_parser("drop", help="close a try and tell everyone why it failed")
     p.add_argument("reason")
     sub.add_parser("check", help="tests and the secrets scan")
@@ -438,6 +498,8 @@ def main():
     p = sub.add_parser("_judge")
     p.add_argument("branch")
     p.add_argument("sha")
+    p.add_argument("--prior", type=pathlib.Path)
+    p.add_argument("--items", action="store_true")
     if sys.argv[1:] in ([], ["help"]):
         ap.print_help()
         return

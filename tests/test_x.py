@@ -10,15 +10,28 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FAKE_EVAL = """
-import argparse, json, pathlib
+import argparse, json, os, pathlib, subprocess
 ap = argparse.ArgumentParser()
 for o in ("--solution", "--split", "--out"): ap.add_argument(o)
 a = ap.parse_args()
-s = float(pathlib.Path(a.solution, "score.txt").read_text())
-hook = pathlib.Path(a.solution, "race.sh")
+s = pathlib.Path(a.solution)
+score = float((s / "score.txt").read_text())
+if os.environ.get("X_TEST_COUNT"):
+    open(os.environ["X_TEST_COUNT"], "a").write(a.split + "\\n")
+hook = s / "race.sh"
 if hook.exists() and a.split == "gate":
-    import subprocess; subprocess.run(["bash", str(hook.resolve())], check=True)
-pathlib.Path(a.out).write_text(json.dumps(dict(score=s, valid=s > 0, reasons=[] if s > 0 else ["bad"], metrics={})))
+    subprocess.run(["bash", str(hook.resolve())], check=True)
+invalid = (s / "invalid.txt").exists()
+metrics = dict(packed_bytes=1234, mean_dnll=0.02 if invalid else 0.001, worst_dnll=0.03, max_encode_s=0.4,
+               max_decode_s=0.3)
+if invalid:
+    metrics["score_if_valid"] = score
+if a.split == "dev":
+    metrics["items_detail"] = [dict(text=f"t{i}", dnll=0.001 * i, packed=200 + i, encode_s=0.1, decode_s=0.1)
+                               for i in range(3)]
+res = dict(score=None if invalid or score <= 0 else score, valid=not (invalid or score <= 0),
+           reasons=["mean dNLL 0.02 > 0.01"] if invalid else ([] if score > 0 else ["bad"]), metrics=metrics)
+pathlib.Path(a.out).write_text(json.dumps(res))
 """
 
 
@@ -44,7 +57,7 @@ def team(tmp_path, monkeypatch):
         (a / d).mkdir()
     (a / "results/.gitkeep").touch()
     (a / "task/eval.py").write_text(FAKE_EVAL)
-    (a / "task/task.json").write_text('{"min_gain": 0.01}')
+    (a / "task/task.json").write_text('{"min_gain": 0.01, "max_dnll": 0.01, "max_item_dnll": 0.05}')
     (a / "solution/score.txt").write_text("1.0")
     run(a, "git", "checkout", "-q", "-B", "main")
     run(a, "git", "add", ".")
@@ -72,9 +85,13 @@ def on_main(team, path):
     return run(team / "hub.git", "git", "show", f"main:{path}")
 
 
-def verdicts(team):
+def records(team):
     names = run(team / "hub.git", "git", "ls-tree", "--name-only", "main", "results/").split()
-    return {r["slug"]: r["verdict"] for r in (json.loads(on_main(team, n)) for n in names if n.endswith(".json"))}
+    return [json.loads(on_main(team, n)) for n in names if n.endswith(".json")]
+
+
+def verdicts(team):
+    return {r["slug"]: r["verdict"] for r in records(team)}
 
 
 def test_land_reject_and_small_gain(team):
@@ -137,3 +154,73 @@ def test_eval_warns_about_a_dirty_tree(team):
     (wt / "solution/score.txt").write_text("1.7")
     out = run(wt, "./x", "eval")
     assert "uncommitted" in out and "land will refuse" in out, out
+
+
+def test_eval_and_land_show_the_limits_even_when_invalid(team):
+    wt = attempt(team, "ann", "too-lossy", {"solution/score.txt": "4.0", "solution/invalid.txt": "x"})
+    out = run(wt, "./x", "eval")
+    assert "INVALID" in out and "packed 1,234 B" in out, out
+    assert "mean dNLL 0.02000/0.01" in out and "worst dNLL 0.03000/0.05" in out, out
+    assert "not a score" in out, out
+    assert "dev    4.0000" not in out, out
+    out = run(wt, "./x", "land", ok=False)
+    assert "INVALID" in out and "mean dNLL 0.02000/0.01" in out and "REJECTED" in out, out
+    rec = [r for r in records(team) if r["slug"] == "too-lossy"][0]
+    assert rec["dev"]["score"] is None and rec["verdict"] == "rejected", rec
+
+
+def test_a_per_item_table_is_behind_a_flag(team):
+    wt = attempt(team, "ann", "table", {"solution/score.txt": "2.0"})
+    plain = run(wt, "./x", "eval")
+    assert "t0" not in plain, plain
+    out = run(wt, "./x", "eval", "--items")
+    assert "t0" in out and "t2" in out and "dNLL" in out, out
+    out = run(wt, "./x", "land", "--items")
+    assert "t0" in out and "gate" in out, out
+    assert "t0" in out.split("gate")[0], out
+
+
+def test_a_merge_conflict_names_the_files_and_what_to_do(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    wt = attempt(team, "bob", "conflict", {"solution/score.txt": "3.0"})
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    (team / "ann/solution/score.txt").write_text("2.5")
+    run(team / "ann", "git", "commit", "-qam", "a person's change")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(wt, "./x", "land", ok=False)
+    assert "conflict" in out and "solution/score.txt" in out, out
+    assert "git merge origin/main" in out and "Nothing was scored" in out, out
+
+
+def test_a_race_that_changed_no_solution_does_not_score_again(team):
+    count = team / "count"
+    note = (f"[ -e {team}/once-note ] || {{ touch {team}/once-note; cd {team}/ann && git fetch -q && "
+            f"git reset -q --hard origin/main && mkdir -p notes && printf 'n\\n' > notes/n.md && "
+            f"git add notes/n.md && git commit -qm note && X_HUMAN=1 git push -q origin main; }}")
+    wt = attempt(team, "bob", "slow", {"solution/score.txt": "2.0", "solution/race.sh": note})
+    out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
+    assert "main moved" in out and "LANDED" in out, out
+    assert "reused" in out, out
+    assert count.read_text().split() == ["dev", "gate"], count.read_text()
+
+
+def test_a_race_that_changed_solution_is_scored_again(team):
+    count = team / "count"
+    change = (f"[ -e {team}/once-sol ] || {{ touch {team}/once-sol; cd {team}/ann && git fetch -q && "
+              f"git reset -q --hard origin/main && printf 'other\\n' > solution/other.txt && "
+              f"git add solution/other.txt && git commit -qm other && X_HUMAN=1 git push -q origin main; }}")
+    wt = attempt(team, "bob", "slow", {"solution/score.txt": "2.0", "solution/race.sh": change})
+    out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
+    assert "LANDED" in out and "reused" not in out, out
+    assert count.read_text().split() == ["dev", "gate", "dev", "gate"], count.read_text()
+
+
+def test_a_try_whose_solution_is_already_the_best_says_so(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "same", {"notes/why.md": "my change is already on main\\n"})
+    assert "already the best on main" in run(wt, "./x", "eval")
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already the best on main" in out and "ann" in out, out
+    assert not count.exists(), count.read_text()

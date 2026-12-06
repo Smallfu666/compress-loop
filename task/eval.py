@@ -152,13 +152,13 @@ def to_bf16_grid(kv):
     return torch.from_numpy(kv).to(torch.bfloat16).to(torch.float32).numpy()
 
 
-def judge(texts, sol, model):
+def judge(texts, sol, model, names=None):
     code, data = solution_bytes(sol)
     if code > CONF["max_code_bytes"]:
         raise ValueError(f"solution code is {code} bytes, limit {CONF['max_code_bytes']}")
     raw = packed = 0
-    dnll, te, td = [], [], []
-    for text in texts:
+    dnll, te, td, items = [], [], [], []
+    for i, text in enumerate(texts):
         ids = model.tokens(text)
         kv = to_bf16_grid(model.prefix_kv(ids))
         out, size, e, d = roundtrip(kv, sol)
@@ -170,8 +170,12 @@ def judge(texts, sol, model):
         dnll.append(got - ref)
         te.append(e)
         td.append(d)
+        items.append(dict(text=names[i] if names else str(i), dnll=round(float(got - ref), 5), packed=size,
+                          encode_s=round(e, 2), decode_s=round(d, 2)))
     metrics = dict(mean_dnll=round(float(np.mean(dnll)), 5), worst_dnll=round(max(dnll), 5), packed_bytes=packed,
                    solution_data_bytes=data, max_encode_s=round(max(te), 2), max_decode_s=round(max(td), 2))
+    if names:
+        metrics["items_detail"] = items
     reasons = []
     if metrics["mean_dnll"] > CONF["max_dnll"]:
         reasons.append(f"mean dNLL {metrics['mean_dnll']} > {CONF['max_dnll']}")
@@ -190,14 +194,19 @@ def main():
     ap.add_argument("--out", required=True, type=pathlib.Path)
     a = ap.parse_args()
     t0 = time.monotonic()
-    texts = [p.read_text() for p in sorted((HERE / "data" / a.split).glob("*.txt"))]
+    paths = sorted((HERE / "data" / a.split).glob("*.txt"))
+    texts = [p.read_text() for p in paths]
     if not texts:
         raise RuntimeError(f"no texts for split {a.split}")
     model = Model()
     try:
-        score, metrics, reasons = judge(texts, a.solution.resolve(), model)
+        score, metrics, reasons = judge(texts, a.solution.resolve(), model,
+                                        names=[p.stem for p in paths] if a.split == "dev" else None)
     except ValueError as e:
         score, metrics, reasons = None, {}, [str(e)]
+    if reasons and score is not None:
+        metrics["score_if_valid"] = round(score, 5)
+        score = None
     res = dict(score=score, valid=not reasons, reasons=reasons, metrics=metrics, items=len(texts), split=a.split,
                device=model.dev, seconds=round(time.monotonic() - t0, 1))
     a.out.parent.mkdir(parents=True, exist_ok=True)
