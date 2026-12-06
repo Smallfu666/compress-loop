@@ -262,7 +262,8 @@ def main():
     a = ap.parse_args()
     if a.split != "dev" and (a.item is not None or a.refcache is not None):
         raise SystemExit("--item and --refcache are dev only: the gate is scored whole and without a cache")
-    if a.refcache is not None and a.solution.resolve() in a.refcache.resolve().parents:
+    if a.refcache is not None and (a.refcache.resolve() == a.solution.resolve()
+                                   or a.solution.resolve() in a.refcache.resolve().parents):
         raise SystemExit("--refcache must be outside the solution directory")
     t0 = time.monotonic()
     paths = select(sorted((HERE / "data" / a.split).glob("*.txt")), a.item)

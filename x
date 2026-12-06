@@ -208,6 +208,15 @@ def cmd_eval(a):
               file=sys.stderr)
 
 
+def seal(rec):
+    """An invalid result keeps its numbers, but never as a score, whatever the evaluator returned."""
+    for split in ("dev", "gate"):
+        r = rec.get(split)
+        if r and not r.get("valid") and r.get("score") is not None:
+            r.setdefault("metrics", {})["score_if_valid"] = r["score"]
+            r["score"] = None
+
+
 def write_record(wt, rec, message):
     path = wt / "results" / f"{rec['id']}.json"
     path.parent.mkdir(exist_ok=True)
@@ -417,6 +426,7 @@ def cmd_judge(a):
                     break
         if a.prior:
             a.prior.write_text(json.dumps({**{s: rec[s] for s in ("dev", "gate") if s in rec}, "key": key}))
+    seal(rec)
     for split in ("dev", "gate"):
         if split in rec:
             print(f"{split:<6} {fmt(rec[split], conf)}")

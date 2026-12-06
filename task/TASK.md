@@ -6,8 +6,8 @@ Replaced on 12/11 when the real problem is announced (skill `task-day`).
 - **You write** `solution/codec.py`: `encode(kv) -> bytes` and `decode(blob) -> kv` with the same shape.
 - **Score, higher is better:** BF16 size of all caches / (compressed bytes + every non-`.py` file in `solution/`).
 - **Valid only if:**
-  - the model continues the text from the decoded cache with a mean NLL at most 0.01 worse than from the original,
-    and no single text is more than 0.05 worse;
+  - the model continues the text from the decoded cache with a finite mean NLL at most 0.01 worse than from the
+    original, and no single text is more than 0.05 worse;
   - encode and decode each take at most 30 s per text;
   - the decoder returns finite values of the right shape;
   - the code in `solution/` is at most 200 kB.

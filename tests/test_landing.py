@@ -169,3 +169,10 @@ def test_a_person_can_revert_a_landing(team):
     assert on_main(team, "solution/score.txt") == "2.0"
     assert "2.0000" in run(team / "bob", "./x", "board")
     assert "LANDED" in run(attempt(team, "bob", "three", {"solution/score.txt": "2.05"}), "./x", "land")
+
+
+def test_an_invalid_result_is_never_recorded_as_a_score(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    run(attempt(team, "bob", "broken", {"solution/score.txt": "-1"}), "./x", "land", ok=False)
+    rec = [r for r in records(team) if r["slug"] == "broken"][0]
+    assert rec["dev"]["score"] is None and rec["dev"]["metrics"]["score_if_valid"] == -1.0, rec
