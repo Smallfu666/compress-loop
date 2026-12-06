@@ -11,8 +11,10 @@ Replaced on 12/11 when the real problem is announced (skill `task-day`).
   - encode and decode each take at most 30 s per text;
   - the decoder returns finite values of the right shape;
   - the code in `solution/` is at most 200 kB.
-- **How it is run:** encode and decode are separate processes. Decode starts in an empty directory with only the
-  blob; the input file is deleted before it starts.
+- **How it is run:** encode and decode are separate processes, each in a sandbox: its own fresh copy of `solution/`,
+  an empty HOME and TMPDIR, reads only from the interpreter and that copy, writes only in its working directory, no
+  sockets and no new processes. Decode starts with only the blob; the input file is deleted before it starts.
+- **What the sandbox is worth:** it stops an eager agent, not native code written to evade it.
 - **Splits:** `dev` is yours to tune on. `gate` is scored only by `./x land` and reports totals, not single texts.
 - `min_gain` 0.5 %: a smaller improvement on `gate` does not land.
 
