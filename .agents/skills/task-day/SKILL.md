@@ -10,7 +10,7 @@ description: >
 # Day one: the real task
 
 A person with one agent, before anyone starts a try. The loop is only as good as this file pair, and the agent must not
-own the metric: a computable target invites gaming it, and P2's example is an agent editing the test.
+own the metric: an agent that optimises a number will also find the ways to move it without doing the work.
 
 ## 1. Answer the rules, in writing
 
@@ -18,7 +18,7 @@ Read the hackathon rules and answer these in `TASK.md` before touching code: wha
 (ratio, quality, speed or a mix); what counts as size — decoder code, tables, scales, a model file the decoder needs;
 the judge's time and memory limits and its hardware; whether there is a hidden test set, how many submissions, and
 whether the repo is public; whether pretrained models, outside code and agents are allowed. Anything the rules do not
-answer is a question for the organisers, not a guess — R_researcher's list of open questions is this list.
+answer is a question for the organisers, not a guess.
 
 ## 2. task/TASK.md
 
@@ -50,7 +50,7 @@ it silently.
 
 - `dev` is what agents tune on, through `./x eval`, unlimited: big enough to steer, small enough to run in minutes.
 - `gate` is scored only by `./x land` and never shown per item. It must be disjoint from `dev` and from anything an agent
-  can read. R_researcher's case: a range check calibrated on other text zeroed 489-588 legitimate values and harmed
+  can read. One project's case: a range check calibrated on other text zeroed 489-588 legitimate values and harmed
   every continuation, and the dev set said nothing.
 - If both splits are tiny, say so in `TASK.md`; the practice task's own line is that a good score says little about
   other models.
@@ -59,8 +59,8 @@ it silently.
 
 Score the *same* solution three times through the exact pipeline (same split, machine and command) and write the three
 numbers down. Set `min_gain` above their spread: `land` rejects a candidate unless gate is above `best × (1 + min_gain)`,
-so a 0.3% floor with `min_gain` 0.5% is honest, and `min_gain` 0.5% over a 2% floor is noise farming. R_researcher: at
-least three clean reruns, and an improvement below the floor is a tie. If size is deterministic and only timing varies,
+so a 0.3% floor with `min_gain` 0.5% is honest, and `min_gain` 0.5% over a 2% floor is noise farming. An
+improvement below the floor is a tie. If size is deterministic and only timing varies,
 the size floor is 0 and the time limit is what needs margin.
 
 ## 6. Controls, before anyone optimises
@@ -68,14 +68,15 @@ the size floor is 0 and the time limit is what needs margin.
 - Positive: a solution that must pass and score what you expect — the practice one is a lossless codec, valid, `dNLL` 0,
   score just under 0.5. If it fails, the evaluator is wrong, not the codec.
 - Negative: a solution that must be invalid — zeros, a truncated decode, a shape change. `tests/test_eval.py` holds one
-  of each, and R_researcher's positive control is the same idea in a paper setting: a cell that must fail, so the cells
-  that lose nothing mean something.
+  of each, and `tests/test_sandbox.py` holds codecs that cheat. Before the first try, ask a fresh agent to get a high
+  score without compressing; on the practice task that found three ways in an hour.
 - Keep them as tests: a control run once by hand proves the evaluator worked that afternoon, a test proves it still does.
 
 ## 7. Publish it
 
-A person does this, because a task change moves everyone's baseline: `git add task/ && git commit`, then
-`git fetch && git reset --hard origin/main` so the push is a fast-forward, then `X_HUMAN=1 git push origin main`.
+A person does this, because a task change moves everyone's baseline. In the clone on `main`: `git pull --ff-only` before
+editing, then commit the task files and their tests by path, `./x check`, `X_HUMAN=1 git push origin main`. If the push
+is refused because main moved, `git pull --rebase` and push again.
 Then land the baseline again: the board has no best for the new task version, so the next `./x land` sets it — a try
 that merely reproduces the baseline lands and becomes the reference everyone is measured against.
 

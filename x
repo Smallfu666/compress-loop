@@ -132,8 +132,8 @@ def cmd_eval(a):
     runs = ROOT / ".runs"
     runs.mkdir(exist_ok=True)
     out = runs / f"{now():%Y%m%dT%H%M%S}-{git('rev-parse', '--short', 'HEAD')}.json"
-    r = evaluate(ROOT, "dev", out)
     b = best(records(), task_hash("origin/main"))
+    r = evaluate(ROOT, "dev", out)
     print(f"dev    {fmt(r)}")
     if b:
         print(f"main   {b['dev']['score']:.4f}  ({b['id']})")
@@ -376,6 +376,10 @@ def main():
         ap.print_help()
         return
     a = ap.parse_args()
+    if not shutil.which("uv"):
+        die("uv is not installed: https://docs.astral.sh/uv/")
+    if a.cmd not in ("setup", "check") and git("remote", "get-url", "origin", check=False).returncode:
+        die("this clone has no remote called origin; see README.md")
     globals()[f"cmd_{a.cmd.lstrip('_')}"](a)
 
 

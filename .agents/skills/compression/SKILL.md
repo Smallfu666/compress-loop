@@ -10,7 +10,7 @@ description: >
 # Compression: where the gain is
 
 Every number is marked with its setting. **[here]** = measured on this repo, practice task, `dev` split, CPU, commit
-6db1325: Qwen3-0.6B, 256-token prefix, 6 texts. **[R]** = reported by R_researcher from their own codecs, Qwen3-8B and
+6db1325: Qwen3-0.6B, 256-token prefix, 6 texts. **[R]** = measured in an earlier project with its own codecs, Qwen3-8B and
 Llama-3.1-8B, 512-token prefix — not re-run here. **[idea]** = untested suggestion, not a fact.
 
 ## 1. The score, as arithmetic
@@ -24,7 +24,7 @@ free — but 200 kB against ~83 MB of packed bytes is 0.2%, not the lever it loo
 
 **[here]** `solution/codec.py` is int8 with one float16 scale per (layer, key/value, head, channel), then zlib level 6,
 a 20-byte header. It scores **2.1220**, mean dNLL 0.00069, worst 0.008, 83,017,156 packed bytes, encode 0.44 s,
-decode 0.36 s. Int8 with no coder is exactly 2.0, so zlib bought 6% — which is R_researcher's finding reproduced:
+decode 0.36 s. Int8 with no coder is exactly 2.0, so zlib bought 6% — close to the earlier finding:
 **[R]** entropy coding over int8 saved only 4-8%. The gain is in the transform and the quantiser, not the coder.
 
 **[idea]** Things that change the bits per value or their distribution, cheapest first: per-token or per-block scales
@@ -74,7 +74,7 @@ and `lzma`/`bz2` from the standard library are free to try before writing a code
 ## 6. Habits that keep a result real
 
 - Steer with dNLL, decide with the score, and compare against the uncompressed model, not only against your own clean
-  decode (R_researcher's review point).
+  decode.
 - The best of many tries is biased: log every try on the board, and let `land` re-score the winner on `gate`.
 - Determinism: size is deterministic, so a size difference is real; a timing difference needs repeats.
 - Never tune on `gate`, and never read `task/data/gate`.

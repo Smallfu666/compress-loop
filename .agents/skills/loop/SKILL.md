@@ -1,26 +1,25 @@
 ---
 name: loop
 description: >
-  How one agent works a try unattended for hours: pick an idea from the board, state the ceiling and the expected gain
+  How one agent works unattended for hours, try after try: pick an idea from the board, state the ceiling and the expected gain
   before coding, test cheapest first, decide to land or drop, keep notes/<slug>.md, ask for a different-model check,
   recover after three failures, run two or three tries at once and stop cleanly. Use when a person says "keep going",
   "work overnight", "run the loop", or hands you a try with no specific next step.
 ---
 
-# Working one try for hours
+# Working unattended for hours
 
 ## 1. Start from the board
 
-- `./x board` first: best gate score, open tries, the latest results and dead ends. Two agents improving one baseline
-  once let the second merge drop the first gain (R_researcher §5.2); the unique slug and the merged re-score prevent it.
+- `./x board` first: best gate score, open tries, the latest results and dead ends. The unique slug
+  stops two people doing the same thing, and the re-score of the merged tree stops one gain from dropping another.
 - Read the past `idea:` lines and the notes of tries on your axis: a dead end already written down costs a minute,
   rediscovering it costs a day. Then `./x new <slug> "<what changes and why the score should move>"`.
 - One change per try: two changes in one branch make a rejection unreadable, because you cannot tell which one lost.
 
 ## 2. Before coding: the ceiling and the expected gain
 
-- Write the best score the idea can possibly reach, with the arithmetic, and the score you expect. P3's first lesson:
-  an uncomputed ceiling once cost ~530 SU; at this scale it costs an afternoon.
+- Write the best score the idea can possibly reach, with the arithmetic, and the score you expect. An uncomputed ceiling once cost ~530 SU; at this scale it costs an afternoon.
 - The score has a hard floor, `raw / (packed + non-.py bytes in solution/)` (`task/TASK.md`): fewest bits per value the
   transform can produce plus metadata (scales, header, tables). Code is capped, not scored. Below `min_gain`, stop.
 - Write what would make you drop it now. If nothing would, you are not testing a hypothesis.
@@ -29,12 +28,12 @@ description: >
 
 - Cost order here: arithmetic on one tensor < one text through the codec < `./x eval` (6 dev texts, CPU model) <
   `X_EVAL_ON=nano4 ./x eval` < `./x land`. Never pay for a level before the cheaper one passed.
-- A smoke must take every path the real run takes. R_researcher: four of five GPU smokes failed after the CPU tests
+- A smoke must take every path the real run takes. In one earlier project four of five GPU smokes failed after the CPU tests
   were green — missing checkpoint, missing export, infinite recursion, wrong constant.
-- Test the measurement before the idea: P3's second lesson, a parser that produced wrong verdicts on synthetic input.
-- Prove the new path ran — move one number and watch the score, or print the branch taken. P3's incident: one dropped
-  line served unmodified code across nine arms.
-- Size is deterministic, time is not (R_researcher §2): a size difference is real, a timing one needs repeats.
+- Test the measurement before the idea: a parser checked only on synthetic input once produced wrong verdicts.
+- Prove the new path ran — move one number and watch the score, or print the branch taken. One dropped
+  line once served unmodified code across nine arms.
+- Size is deterministic, time is not: a size difference is real, a timing one needs repeats.
 
 ## 4. When to drop
 
@@ -55,19 +54,19 @@ the next step or the DEAD line. Rewrite a wrong paragraph instead of striking it
 
 Ask the person to run one when the try would become the new best and you cannot explain why it works; before a big GPU
 spend; when a number contradicts your ceiling; after three failures; or when you notice you are arguing that your own
-result is fine — agreement is not verification (P2 §3). Give the checker the branch, the claim, the numbers, the notes
-and an adversarial brief: R_researcher's pre-run review by another model family caught an arm needing ~136 GiB of index
-tensors where the author had estimated 0.7 GB. Review the delta — P2 warns self-review overshoots into false positives.
+result is fine — agreement is not verification. Give the checker the branch, the claim, the numbers, the notes
+and an adversarial brief: one pre-run review by another model family caught an arm needing ~136 GiB of index
+tensors where the author had estimated 0.7 GB. Review only the change.
 
 ## 7. Three failures in a row
 
 - Stop adding a fourth parameter. Three failures on one axis is evidence about the axis, not about the knob.
-- Re-read the three drop reasons and write the joint fact: what do they rule out? R_researcher measured that entropy
+- Re-read the three drop reasons and write the joint fact: what do they rule out? On 8B models entropy
   coding over int8 bought only 4-8% — three coder failures mean the gain is elsewhere.
 - Check the failures are real; a measurement bug looks exactly like a dead idea (§3). Re-run one with the score and the
   path printed.
 - Then take one of: another axis, a different-model check (§6), or a decision from the person. Do not quietly continue
-  on the same axis; the person is accountable for the result (P2 §1).
+  on the same axis.
 
 ## 8. Two or three tries at once
 
@@ -76,15 +75,20 @@ tensors where the author had estimated 0.7 GB. Review the delta — P2 warns sel
 - Keep them on different axes, and read `./x board` between them: someone else's open try on your axis is a reason to
   pick another.
 - GPU: one job at a time per person, waited on in the background, never a polling loop — each wake re-bills the whole
-  context (hub §3). `./x gpu` prints the job id; `./x gpu --resume <jobid>` continues a wait that timed out.
+  context. `./x gpu` prints the job id; `./x gpu --resume <jobid>` continues a wait that timed out.
 - `./x eval` is cheap and CPU-only: run it as often as you like and spend GPU on the one measurement that needs it.
 
-## 9. Stop cleanly
+## 9. Then the next one
+
+`land` and `drop` end a try, not the session. Go back to §1 and take the next idea until the stop time the person gave
+you, the budget runs out, or §7 says to ask. Without a stop time, stop after six tries and report.
+
+## 10. Stop cleanly
 
 - Commit, then `land` or `drop`. An unclosed try sits on the board as someone else's temptation until it goes stale
   after 6 h.
 - Write the next step into the notes before you stop, even out of context or time; the next agent starts from it.
 - No live children: stop background shells and sub-agents by PID, never `pgrep -f '<string>'`, which matches its own
-  command line — five such loops once spun for 16 h after the work ended (hub §5.2). To stop a `land`, kill its process
+  command line — five such loops once spun for 16 h after the work ended. To stop a `land`, kill its process
   group; the next `land` prunes the worktree of a dead one.
 - Say what you did not run: "dev 1.31, not landed, gate untested" is a report, "improved" is not.

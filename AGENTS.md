@@ -73,7 +73,7 @@ then ask the person.
 
 | Open | When |
 |---|---|
-| `loop` | working unattended for hours on one try |
+| `loop` | working unattended for hours, try after try |
 | `task-day` | the real problem is announced, or the task or evaluator must change |
 | `nano4` | before any `./x gpu`, and when a job fails |
 | `compression` | before choosing an idea: what is known about tensor and KV compression |

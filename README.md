@@ -55,10 +55,11 @@ chmod 600 ~/.config/compress-loop/nano4.env
 
 ## 讓 Claude 跑整晚
 
-- 在 try 的 worktree 裡開 Claude Code；它會讀 `CLAUDE.md`（指向 `AGENTS.md`）和 `.claude/skills/`。
-- 一句話就夠：「讀 skill `loop`，把這個 try 做到能 land 或 drop，過程寫 `notes/<slug>.md`，結束前 land 或 drop，
-  不要留背景程序」。它自己挑想法、先算 ceiling、跑 `./x eval`。
-- 一個 agent 一個 try；要並行就開兩三個 worktree，放在不同的軸上。
+- 在自己的 clone 裡開 Claude Code；它會讀 `CLAUDE.md`（指向 `AGENTS.md`）和 `.claude/skills/`。
+- 一句話就夠：「讀 skill `loop`，一個想法接一個做到明早 08:00，每個都要 `land` 或 `drop`，最後給我摘要」。記得給停止
+  時間；要用 nano4 就順便給 SU 上限。
+- 睡前先看它做完一輪，確認不會停在權限詢問。要免問就自己在 `.claude/settings.local.json` 放行 `Bash(./x:*)`，這也包含
+  `./x gpu`，所以 nano4 的 cap 要先設好。改 `task/`、`tools/`、`x` 一律會問人，這是故意的。
 - 早上先看 `./x board`（landed / rejected / dropped 與理由）再看 `notes/`。
 
 ## 只有人做的事
