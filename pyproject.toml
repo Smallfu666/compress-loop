@@ -1,0 +1,16 @@
+[project]
+name = "compress-loop"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = ["numpy>=2", "torch>=2.6", "transformers>=4.56", "safetensors", "pytest>=8"]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

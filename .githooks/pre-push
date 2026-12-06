@@ -1,0 +1,8 @@
+#!/bin/sh
+# main moves through `./x land` and `./x drop`. A person changing the task, the tools or the docs sets X_HUMAN=1.
+while read -r _ _ remote _; do
+  if [ "$remote" = refs/heads/main ] && [ "$X_LAND" != 1 ] && [ "$X_HUMAN" != 1 ]; then
+    echo "pre-push: main only moves through ./x land (people: X_HUMAN=1 git push)" >&2
+    exit 1
+  fi
+done

@@ -1,0 +1,6 @@
+{
+  "permissions": {
+    "ask": ["Edit(/task/**)", "Edit(/x)", "Edit(/tools/**)", "Edit(/.githooks/**)", "Edit(/.claude/**)"],
+    "deny": ["Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(git stash:*)", "Bash(git add -A:*)"]
+  }
+}

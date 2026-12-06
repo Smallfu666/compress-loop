@@ -1,0 +1,157 @@
+"""Frozen judge. Writes {score, valid, reasons, metrics, seconds}. Exit code 0 means "judged", also when invalid."""
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+HERE = pathlib.Path(__file__).resolve().parent
+CONF = json.loads((HERE / "task.json").read_text())
+
+
+def solution_bytes(sol):
+    code = data = 0
+    for p in sol.rglob("*"):
+        if p.is_symlink():
+            raise ValueError(f"symlink in solution/: {p.name}")
+        if p.is_file() and "__pycache__" not in p.parts:
+            if p.suffix == ".py":
+                code += p.stat().st_size
+            else:
+                data += p.stat().st_size
+    return code, data
+
+
+def run_half(mode, sol, src, dst, cwd):
+    t0 = time.monotonic()
+    limit = CONF["max_seconds_per_item"]
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES") if k in os.environ}
+    env["TMPDIR"] = str(cwd)
+    try:
+        p = subprocess.run([sys.executable, str(HERE / "run_codec.py"), mode, str(sol), str(src), str(dst)],
+                           cwd=cwd, env=env, capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{mode} took longer than {limit} s")
+    if p.returncode:
+        raise ValueError(f"{mode} failed: {(p.stderr.strip().splitlines() or ['no message'])[-1][:200]}")
+    return time.monotonic() - t0
+
+
+def roundtrip(kv, sol):
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        for sub in ("enc", "dec"):
+            (d / sub).mkdir()
+        np.save(d / "enc/in.npy", kv)
+        te = run_half("encode", sol, d / "enc/in.npy", d / "enc/blob", d / "enc")
+        size = (d / "enc/blob").stat().st_size
+        shutil.move(d / "enc/blob", d / "dec/blob")
+        shutil.rmtree(d / "enc")
+        td = run_half("decode", sol, d / "dec/blob", d / "dec/out.npy", d / "dec")
+        out = np.load(d / "dec/out.npy")
+    if out.shape != kv.shape:
+        raise ValueError(f"decoded shape {out.shape}, expected {kv.shape}")
+    if not np.isfinite(out).all():
+        raise ValueError("decoded cache has NaN or Inf")
+    return out, size, te, td
+
+
+class Model:
+    def __init__(self):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self.torch = torch
+        self.dev = "cuda" if torch.cuda.is_available() else "cpu"
+        kw = dict(revision=CONF["revision"])
+        self.tok = AutoTokenizer.from_pretrained(CONF["model"], **kw)
+        self.lm = AutoModelForCausalLM.from_pretrained(CONF["model"], dtype=torch.float32, **kw).to(self.dev).eval()
+
+    def tokens(self, text):
+        n = CONF["prefix_tokens"] + CONF["continuation_tokens"]
+        ids = self.tok(text, return_tensors="pt").input_ids[:, :n]
+        if ids.shape[1] != n:
+            raise RuntimeError(f"text has {ids.shape[1]} tokens, needs {n}")
+        return ids.to(self.dev)
+
+    def prefix_kv(self, ids):
+        with self.torch.no_grad():
+            c = self.lm(ids[:, :CONF["prefix_tokens"]], use_cache=True).past_key_values
+        return np.stack([self.torch.stack([l.keys[0], l.values[0]]).cpu().numpy() for l in c.layers])
+
+    def nll(self, ids, kv):
+        """Mean NLL of the continuation after its first token, which the prefix alone predicts."""
+        from transformers import DynamicCache
+
+        t, p = self.torch, CONF["prefix_tokens"]
+        cache = DynamicCache()
+        for i, layer in enumerate(kv):
+            k, v = (t.from_numpy(np.ascontiguousarray(a))[None].to(self.dev) for a in layer)
+            cache.update(k, v, i)
+        cont = ids[:, p:]
+        with t.no_grad():
+            logits = self.lm(cont, past_key_values=cache, use_cache=True).logits
+        return t.nn.functional.cross_entropy(logits[0, :-1].float(), cont[0, 1:]).item()
+
+
+def to_bf16_grid(kv):
+    """Round the cache to BF16 precision: that is what is stored in practice and what the size is compared with."""
+    import torch
+
+    return torch.from_numpy(kv).to(torch.bfloat16).to(torch.float32).numpy()
+
+
+def judge(texts, sol, model):
+    code, data = solution_bytes(sol)
+    if code > CONF["max_code_bytes"]:
+        raise ValueError(f"solution code is {code} bytes, limit {CONF['max_code_bytes']}")
+    raw = packed = 0
+    dnll, te, td = [], [], []
+    for text in texts:
+        ids = model.tokens(text)
+        kv = to_bf16_grid(model.prefix_kv(ids))
+        out, size, e, d = roundtrip(kv, sol)
+        raw += kv.size * 2
+        packed += size
+        dnll.append(model.nll(ids, out) - model.nll(ids, kv))
+        te.append(e)
+        td.append(d)
+    metrics = dict(mean_dnll=round(float(np.mean(dnll)), 5), worst_dnll=round(max(dnll), 5), packed_bytes=packed,
+                   solution_data_bytes=data, max_encode_s=round(max(te), 2), max_decode_s=round(max(td), 2))
+    reasons = []
+    if metrics["mean_dnll"] > CONF["max_dnll"]:
+        reasons.append(f"mean dNLL {metrics['mean_dnll']} > {CONF['max_dnll']}")
+    if metrics["worst_dnll"] > CONF["max_item_dnll"]:
+        reasons.append(f"worst dNLL {metrics['worst_dnll']} > {CONF['max_item_dnll']}")
+    return raw / max(packed + data, 1), metrics, reasons
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--solution", required=True, type=pathlib.Path)
+    ap.add_argument("--split", required=True, choices=["dev", "gate"])
+    ap.add_argument("--out", required=True, type=pathlib.Path)
+    a = ap.parse_args()
+    t0 = time.monotonic()
+    texts = [p.read_text() for p in sorted((HERE / "data" / a.split).glob("*.txt"))]
+    if not texts:
+        raise RuntimeError(f"no texts for split {a.split}")
+    model = Model()
+    try:
+        score, metrics, reasons = judge(texts, a.solution.resolve(), model)
+    except ValueError as e:
+        score, metrics, reasons = None, {}, [str(e)]
+    res = dict(score=score, valid=not reasons, reasons=reasons, metrics=metrics, items=len(texts), split=a.split,
+               device=model.dev, seconds=round(time.monotonic() - t0, 1))
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(res, indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    main()

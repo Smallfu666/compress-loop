@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""The one entry point. `./x help` lists the commands."""
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent
+EDITABLE = ("solution/", "notes/")
+STALE_HOURS = 6
+RACE = 10
+
+
+def die(msg, code=1):
+    print(f"x: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def git(*args, cwd=ROOT, check=True, env=None):
+    p = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, env={**os.environ, **(env or {})})
+    if check and p.returncode:
+        die(f"git {' '.join(args)}\n{p.stderr.strip()}")
+    return p.stdout.strip() if check else p
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def who():
+    w = git("config", "--get", "compressloop.who", check=False).stdout.strip()
+    return w or die("run `./x setup --who <your-short-name>` first")
+
+
+def task_hash(ref, cwd=ROOT):
+    return git("rev-parse", f"{ref}:task", cwd=cwd)
+
+
+def task_conf(root):
+    return json.loads((root / "task/task.json").read_text())
+
+
+def records(ref="origin/main", cwd=ROOT):
+    out = []
+    for name in git("ls-tree", "--name-only", ref, "results/", cwd=cwd).splitlines():
+        if name.endswith(".json"):
+            out.append(json.loads(git("show", f"{ref}:{name}", cwd=cwd)))
+    return sorted(out, key=lambda r: r["time"])
+
+
+def best(recs, task):
+    landed = [r for r in recs if r["verdict"] == "landed" and r["task"] == task]
+    return landed[-1] if landed else None
+
+
+def venv_env():
+    """Every worktree uses the main clone's .venv; a try cannot change the dependencies anyway."""
+    common = pathlib.Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+    return {"UV_PROJECT_ENVIRONMENT": str(common / ".venv"), **os.environ}
+
+
+def evaluate(root, split, out):
+    """Run the evaluator in `root` on `root`/solution. X_EVAL_ON=nano4 runs the committed HEAD of `root` on the cluster."""
+    out = pathlib.Path(out).resolve()
+    cmd = ["task/eval.py", "--solution", "solution", "--split", split, "--out"]
+    if os.environ.get("X_EVAL_ON") == "nano4":
+        gpu = shlex.split(os.environ.get("X_GPU_ARGS", "--gpus 1 --time 00:30:00"))
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.run(["bash", "tools/nano4/gpu.sh", *gpu, "--pull", d, "--", "python", *cmd, "out/result.json"], cwd=root)
+            if p.returncode == 0:
+                shutil.copy(pathlib.Path(d) / "result.json", out)
+    else:
+        p = subprocess.run(["uv", "run", "--frozen", "python", *cmd, str(out)], cwd=root, env=venv_env())
+    if p.returncode or not out.exists():
+        die(f"the evaluator itself failed on split {split} (rc={p.returncode}); this is not a score", 3)
+    return json.loads(out.read_text())
+
+
+def slug_branch(branch):
+    m = re.fullmatch(r"try/([a-z0-9-]+)/([a-z0-9-]+)", branch)
+    return m.groups() if m else die(f"not a try/<who>/<slug> branch: {branch}")
+
+
+def fmt(r):
+    return "INVALID: " + "; ".join(r["reasons"]) if not r["valid"] else f"{r['score']:.4f}  {json.dumps(r['metrics'])}"
+
+
+def cmd_setup(a):
+    if not re.fullmatch(r"[a-z0-9]{2,12}", a.who):
+        die("--who: 2-12 characters, a-z and 0-9")
+    git("config", "compressloop.who", a.who)
+    git("config", "core.hooksPath", ".githooks")
+    if subprocess.run(["uv", "sync", "--frozen"], cwd=ROOT).returncode:
+        die("uv sync failed")
+    print(f"ready as {a.who}; next: ./x check")
+
+
+def cmd_new(a):
+    if not re.fullmatch(r"[a-z0-9-]{3,40}", a.slug):
+        die("slug: 3-40 characters, a-z, 0-9 and -")
+    me = who()
+    git("fetch", "-q", "--prune", "origin")
+    taken = [b for b in git("for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/try").splitlines()
+             if b.endswith("/" + a.slug)]
+    if taken:
+        die(f"slug already used: {taken[0]}. See ./x board")
+    branch = f"try/{me}/{a.slug}"
+    common = pathlib.Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+    wt = common.parent / f"{common.name}-wt" / a.slug
+    git("worktree", "add", "-q", "--no-track", "-b", branch, str(wt), "origin/main")
+    git("commit", "-q", "--allow-empty", "-m", f"idea: {a.idea}", cwd=wt)
+    git("push", "-q", "-u", "origin", branch, cwd=wt)
+    print(f"claimed {branch}\nwork in: {wt}")
+
+
+def cmd_eval(a):
+    if git("diff", "--name-only", "origin/main", "--", "task", check=False).stdout.strip():
+        print("x: task/ differs from origin/main; merge main or undo your edit. `land` will use main's copy.", file=sys.stderr)
+    runs = ROOT / ".runs"
+    runs.mkdir(exist_ok=True)
+    out = runs / f"{now():%Y%m%dT%H%M%S}-{git('rev-parse', '--short', 'HEAD')}.json"
+    r = evaluate(ROOT, "dev", out)
+    b = best(records(), task_hash("origin/main"))
+    print(f"dev    {fmt(r)}")
+    if b:
+        print(f"main   {b['dev']['score']:.4f}  ({b['id']})")
+
+
+def write_record(wt, rec, message):
+    path = wt / "results" / f"{rec['id']}.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    git("add", str(path.relative_to(wt)), cwd=wt)
+    return message
+
+
+def push_main(wt):
+    p = git("push", "-q", "origin", "HEAD:main", cwd=wt, check=False, env={"X_LAND": "1"})
+    if p.returncode == 0:
+        return True
+    if re.search(r"non-fast-forward|fetch first|cannot lock ref", p.stderr):
+        return False
+    die(f"push to main failed:\n{p.stderr.strip()}")
+
+
+def push_record(wt, rec):
+    for _ in range(10):
+        git("fetch", "-q", "origin", cwd=wt)
+        git("reset", "-q", "--hard", "origin/main", cwd=wt)
+        msg = write_record(wt, rec, f"{rec['verdict']} {rec['slug']}: {rec['reason']}")
+        git("commit", "-q", "-m", msg, cwd=wt)
+        if push_main(wt):
+            return
+    die("could not push the record to main after 10 tries")
+
+
+def base_record(branch, sha, main, cwd):
+    owner, slug = slug_branch(branch)
+    ideas = git("log", "--format=%s", "--grep=^idea: ", f"{main}..{sha}", cwd=cwd).splitlines()
+    t = now()
+    return dict(id=f"{t:%Y%m%dT%H%M%SZ}-{owner}-{slug}", time=t.isoformat(timespec="seconds"), who=owner, slug=slug,
+                branch=branch, sha=sha, main=main, task=task_hash(main, cwd),
+                idea=ideas[-1].removeprefix("idea: ") if ideas else "")
+
+
+class MainWorktree:
+    """A throwaway checkout of origin/main, so the judge is main's code and never the candidate's."""
+
+    def __enter__(self):
+        git("fetch", "-q", "--prune", "origin")
+        self.tmp = tempfile.mkdtemp(prefix="x-land-")
+        self.path = pathlib.Path(self.tmp) / "wt"
+        git("worktree", "add", "-q", "--detach", str(self.path), "origin/main")
+        return self.path
+
+    def __exit__(self, *_):
+        git("worktree", "remove", "--force", str(self.path), check=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def current_try():
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    slug_branch(branch)
+    if git("status", "--porcelain"):
+        die("commit your changes first")
+    git("push", "-q", "origin", branch)
+    return branch, git("rev-parse", "HEAD")
+
+
+def cmd_land(a):
+    branch, sha = current_try()
+    for _ in range(5):
+        with MainWorktree() as wt:
+            rc = subprocess.run([sys.executable, str(wt / "x"), "_judge", branch, sha], cwd=wt).returncode
+        if rc != RACE:
+            sys.exit(rc)
+        print("x: main moved while judging; judging again on the new main")
+    die("main kept moving; run ./x land again")
+
+
+def cmd_judge(a):
+    """Runs from main's checkout. Merges the candidate, scores the merged tree, then lands or rejects it."""
+    main = git("rev-parse", "HEAD")
+    rec = base_record(a.branch, a.sha, main, ROOT)
+    b = best(records(main), rec["task"])
+    if git("merge", "-q", "--no-ff", "-m", f"land {rec['slug']}", a.sha, check=False).returncode:
+        die("merge conflict with main: merge origin/main into your branch, rerun ./x eval, then ./x land")
+    changed = git("diff", "--no-renames", "--name-only", main, "HEAD").splitlines()
+    outside = [p for p in changed if not p.startswith(EDITABLE)]
+    if outside:
+        die(f"a try may only change {', '.join(EDITABLE)}; it also changes: {', '.join(outside)}")
+    if not any(p.startswith("solution/") for p in changed) and b:
+        die("nothing in solution/ changed")
+    rec["solution"] = git("rev-parse", "HEAD:solution")
+    with tempfile.TemporaryDirectory() as d:
+        for split in ("dev", "gate"):
+            rec[split] = evaluate(ROOT, split, pathlib.Path(d) / f"{split}.json")
+            print(f"{split:<6} {fmt(rec[split])}")
+            if not rec[split]["valid"]:
+                break
+    dirty = git("status", "--porcelain", "--untracked-files=no")
+    if dirty:
+        die(f"the evaluation modified tracked files, so its score does not count:\n{dirty}")
+    rec["merged"] = git("rev-parse", "HEAD")
+    gain = task_conf(ROOT)["min_gain"]
+    failed = next((s for s in ("dev", "gate") if s in rec and not rec[s]["valid"]), None)
+    if failed:
+        rec.update(verdict="rejected", reason=f"{failed} invalid: {'; '.join(rec[failed]['reasons'])}")
+    elif b and rec["gate"]["score"] < b["gate"]["score"] * (1 + gain):
+        rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
+                                              f"needs +{gain:.1%}")
+    else:
+        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else 0:.4f} -> {rec['gate']['score']:.4f}")
+    if rec["verdict"] == "rejected":
+        push_record(ROOT, rec)
+        print(f"REJECTED {rec['reason']}")
+        sys.exit(4)
+    msg = write_record(ROOT, rec, f"land {rec['slug']}: {rec['reason']}")
+    git("commit", "-q", "--amend", "-m", msg)
+    if not push_main(ROOT):
+        sys.exit(RACE)
+    print(f"LANDED {rec['reason']}")
+
+
+def cmd_drop(a):
+    branch, sha = current_try()
+    with MainWorktree() as wt:
+        rec = base_record(branch, sha, git("rev-parse", "HEAD", cwd=wt), wt)
+        rec.update(verdict="dropped", reason=a.reason)
+        push_record(wt, rec)
+    print(f"dropped {rec['slug']}: {a.reason}")
+
+
+def cmd_board(a):
+    git("fetch", "-q", "--prune", "origin")
+    recs, task = records(), task_hash("origin/main")
+    b = best(recs, task)
+    print(f"task {task[:10]}  best " + (f"gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})" if b else "none yet"))
+    closed = {r["branch"] for r in recs if r["verdict"] in ("landed", "dropped")}
+    print("\nopen tries (read before you start something):")
+    fmtref = "--format=%(refname:lstrip=3)|%(committerdate:unix)"
+    for line in git("for-each-ref", fmtref, "refs/remotes/origin/try").splitlines():
+        name, ts = line.split("|")
+        if name in closed:
+            continue
+        hours = (now().timestamp() - int(ts)) / 3600
+        idea = git("log", "--format=%s", "--grep=^idea: ", f"origin/main..origin/{name}").splitlines()
+        stale = "  STALE, free to take over under a new slug" if hours > STALE_HOURS else ""
+        print(f"  {name}  {hours:.1f}h idle  {idea[-1].removeprefix('idea: ') if idea else ''}{stale}")
+    print("\nresults, newest first:")
+    for r in reversed(recs[-a.n:]):
+        old = "" if r["task"] == task else "  [older task version, not comparable]"
+        print(f"  {r['time'][5:16]}  {r['verdict']:<8} {r['slug']} ({r['who']}): {r['reason']}{old}\n{'':16}idea: {r['idea']}")
+
+
+def cmd_check(a):
+    for c in (["uv", "run", "--frozen", "python", "-m", "pytest", "-q", "tests"], [sys.executable, "tools/leak_scan.py"]):
+        if subprocess.run(c, cwd=ROOT, env=venv_env()).returncode:
+            die(f"failed: {' '.join(c)}")
+
+
+def cmd_gpu(a):
+    sys.exit(subprocess.run(["bash", str(ROOT / "tools/nano4/gpu.sh"), *a.rest], cwd=ROOT).returncode)
+
+
+def main():
+    if sys.argv[1:2] == ["gpu"]:
+        cmd_gpu(argparse.Namespace(rest=sys.argv[2:]))
+    ap = argparse.ArgumentParser(prog="./x")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
+    p = sub.add_parser("setup", help="once per clone: your short name, git hooks, Python environment")
+    p.add_argument("--who", required=True)
+    p = sub.add_parser("board", help="current best, open tries, every past result and dead end")
+    p.add_argument("-n", type=int, default=20)
+    p = sub.add_parser("new", help="claim an idea: pushes a try/ branch and makes a worktree")
+    p.add_argument("slug")
+    p.add_argument("idea", help="one sentence: what changes and why the score should move")
+    sub.add_parser("eval", help="score this worktree on the dev split; no limit on use")
+    sub.add_parser("land", help="judge the merged result on dev + gate with main's evaluator; lands only if better")
+    p = sub.add_parser("drop", help="close a try and tell everyone why it failed")
+    p.add_argument("reason")
+    sub.add_parser("check", help="tests and the secrets scan")
+    sub.add_parser("gpu", help="run one command on nano4 under your own account: ./x gpu --help")
+    p = sub.add_parser("_judge")
+    p.add_argument("branch")
+    p.add_argument("sha")
+    if sys.argv[1:] in ([], ["help"]):
+        ap.print_help()
+        return
+    a = ap.parse_args()
+    globals()[f"cmd_{a.cmd.lstrip('_')}"](a)
+
+
+if __name__ == "__main__":
+    main()
