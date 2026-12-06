@@ -17,10 +17,13 @@ your reasoning, `results/` holds the judge's records.
 2. `./x new <slug> "<one sentence: what changes, and why the score should move>"` — claims the idea, pushes
    `try/<who>/<slug>` and makes your worktree. Work there, not in the clone.
 3. Change `solution/`; write `notes/<slug>.md`.
-4. `./x eval` — dev-split score, unlimited use. Prints your score and main's best.
-5. `./x land` — merges your branch into main's tree, scores dev + gate with main's own evaluator, and keeps the merge
-   only if gate beats the best by `min_gain`. Prints LANDED or REJECTED with the reason. A commit that was rejected
-   cannot be judged again unchanged: commit a real change first.
+4. `./x eval` — dev-split score, unlimited use. Prints your score, main's best and every limit.
+5. `./x land` — merges your branch into main's tree, runs the tests marked `solution` in `tests/` on the merged tree,
+   scores dev + gate with main's own evaluator, and keeps the merge only if gate beats the best by `min_gain`. Prints
+   LANDED or REJECTED with the reason, and the failing test when the codec breaks one. If main itself fails those tests
+   and your try passes them it is a **repair**: it lands without `min_gain` when it is valid and its gate is at most
+   `min_gain` below the best, and the result says `repair`. A commit that was rejected cannot be judged again
+   unchanged: commit a real change first.
 6. `./x drop "<the fact that killed the idea>"` — closes a try. Expect to drop more than you land; a dead end written
    down saves the next agent a day.
 

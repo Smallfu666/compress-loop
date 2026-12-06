@@ -14,3 +14,8 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
+
+[tool.pytest.ini_options]
+markers = [
+  "solution: runs the repo's own solution/; ./x land runs these on the merged tree and refuses a codec that fails one",
+]

@@ -11,11 +11,19 @@ Replaced on 12/11 when the real problem is announced (skill `task-day`).
   - encode and decode each take at most 30 s per text;
   - the decoder returns finite values of the right shape;
   - the code in `solution/` is at most 200 kB.
+- **Any shape, not only this one:** the tests marked `solution` in `tests/` roundtrip the same 5-d array at other
+  layer, head, token and channel counts — down to `[1, 2, 1, 1, 1]` and up to the task's channel width — and `./x land`
+  runs them on the merged tree before scoring. A codec that only works at `[28, 2, 8, 256, 128]` cannot land.
+- **What counts as size:** every non-`.py` file in `solution/`. `.py` files count only toward the 200 kB cap.
 - **How it is run:** encode and decode are separate processes, each in a sandbox: its own fresh copy of `solution/`,
   an empty HOME and TMPDIR, reads only from the interpreter and that copy, writes only in its working directory, no
-  sockets and no new processes. Decode starts with only the blob; the input file is deleted before it starts.
+  sockets and no new processes. Decode starts with only the blob; the input file is deleted before it starts. Threads
+  and torch are allowed inside the codec.
 - **What the sandbox is worth:** it stops an eager agent, not native code written to evade it.
-- **Splits:** `dev` is yours to tune on. `gate` is scored only by `./x land` and reports totals, not single texts.
-- `min_gain` 0.5 %: a smaller improvement on `gate` does not land.
+- **Splits:** `dev` is yours to tune on, and `./x eval --items` prints its per-text values. `gate` is scored only by
+  `./x land` and reports totals, not single texts.
+- `min_gain` 0.5 %: a smaller improvement on `gate` does not land. **Repair:** if main itself fails the `solution`
+  tests and your try passes them, it may land without `min_gain`, as long as it is valid and its `gate` score is at
+  most `min_gain` below the best; its result file says `repair`.
 
 Limits: one small model, 6 short texts per split. A good score here says little about other models.

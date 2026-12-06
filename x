@@ -18,6 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EDITABLE = ("solution/", "notes/")
 STALE_HOURS = 6
 RACE = 10
+TEST_TIMEOUT = 900
 PARENT = os.getppid()
 
 
@@ -62,7 +63,7 @@ def records(ref="origin/main", cwd=ROOT):
 
 
 def best(recs, task):
-    landed = [r for r in recs if r["verdict"] == "landed" and r["task"] == task]
+    landed = [r for r in recs if r["verdict"] in ("landed", "repair") and r["task"] == task]
     return landed[-1] if landed else None
 
 
@@ -261,6 +262,29 @@ def cmd_land(a):
     die("main kept moving; run ./x land again")
 
 
+def run_solution_tests(root):
+    """The repo's own tests that concern solution/, run on `root`'s tree. None when the repo has none.
+
+    A test failure is a verdict (the try is refused); the tests not running at all is not, so it exits 3.
+    """
+    if not (root / "tests").is_dir():
+        return None
+    try:
+        p = subprocess.run(["uv", "run", "--frozen", "python", "-m", "pytest", "-q", "-m", "solution", "tests"],
+                           cwd=root, env=venv_env(), capture_output=True, text=True, timeout=TEST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        die(f"the tests that concern solution/ did not finish in {TEST_TIMEOUT} s; not a score", 3)
+    out = p.stdout + p.stderr
+    if p.returncode == 5:
+        return None
+    if p.returncode not in (0, 1):
+        print(out[-3000:], file=sys.stderr)
+        die(f"the tests that concern solution/ could not run (pytest rc={p.returncode}); not a score", 3)
+    failed = re.findall(r"^(?:FAILED|ERROR) (\S+)", out, re.M)
+    passed = re.search(r"(\d+) passed", out)
+    return {"passed": int(passed.group(1)) if passed else 0, "failed": failed, "output": out}
+
+
 def cmd_judge(a):
     """Runs from main's checkout. Merges the candidate, scores the merged tree, then lands or rejects it."""
     main = git("rev-parse", "HEAD")
@@ -271,6 +295,9 @@ def cmd_judge(a):
     if same:
         die(f"{a.sha[:12]} was already rejected on this task version ({same[-1]['reason']}); commit a change first")
     b = best(recs, rec["task"])
+    main_tests = run_solution_tests(ROOT)
+    if main_tests and main_tests["failed"]:
+        print(f"main   tests failing: {', '.join(main_tests['failed'])}")
     if git("merge", "-q", "--no-ff", "-m", f"land {rec['slug']}", a.sha, check=False).returncode:
         die("merge conflict with main: merge origin/main into your branch, rerun ./x eval, then ./x land")
     changed = git("diff", "--no-renames", "--name-only", main, "HEAD").splitlines()
@@ -279,6 +306,16 @@ def cmd_judge(a):
         die(f"a try may only change {', '.join(EDITABLE)}; it also changes: {', '.join(outside)}")
     if not any(p.startswith("solution/") for p in changed) and b:
         die("nothing in solution/ changed")
+    tests = run_solution_tests(ROOT)
+    if tests is not None:
+        rec["tests"] = {"passed": tests["passed"], "failed": tests["failed"]}
+        if tests["failed"]:
+            rec.update(verdict="rejected", reason="solution tests fail: " + ", ".join(tests["failed"]))
+            push_record(ROOT, rec)
+            print(f"REJECTED {rec['reason']}")
+            sys.exit(4)
+        print(f"tests  {tests['passed']} passed")
+    repair = bool(main_tests and main_tests["failed"])
     rec["solution"] = git("rev-parse", "HEAD:solution")
     with tempfile.TemporaryDirectory() as d:
         for split in ("dev", "gate"):
@@ -295,10 +332,18 @@ def cmd_judge(a):
     if failed:
         rec.update(verdict="rejected", reason=f"{failed} invalid: {'; '.join(rec[failed]['reasons'])}")
     elif b and rec["gate"]["score"] < b["gate"]["score"] * (1 + gain):
-        rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
-                                              f"needs +{gain:.1%}")
+        if repair and rec["gate"]["score"] >= b["gate"]["score"] * (1 - gain):
+            rec.update(verdict="repair", repaired=main_tests["failed"],
+                       reason=f"repair: main fails {', '.join(main_tests['failed'])}, this passes them; "
+                              f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}")
+        else:
+            rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
+                                                  f"needs +{gain:.1%}" + (f"; a repair must stay within "
+                                                  f"{b['gate']['score'] * (1 - gain):.4f}" if repair else ""))
     else:
-        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else 0:.4f} -> {rec['gate']['score']:.4f}")
+        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else 0:.4f} -> {rec['gate']['score']:.4f}"
+                                             + (f"; also a repair for {', '.join(main_tests['failed'])}"
+                                                if repair else ""))
     if rec["verdict"] == "rejected":
         push_record(ROOT, rec)
         print(f"REJECTED {rec['reason']}")
@@ -324,7 +369,7 @@ def cmd_board(a):
     recs, task = records(), task_hash("origin/main")
     b = best(recs, task)
     print(f"task {task[:10]}  best " + (f"gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})" if b else "none yet"))
-    closed = {r["branch"] for r in recs if r["verdict"] in ("landed", "dropped")}
+    closed = {r["branch"] for r in recs if r["verdict"] in ("landed", "repair", "dropped")}
     print("\nopen tries (read before you start something):")
     fmtref = "--format=%(refname:lstrip=3)|%(committerdate:unix)"
     for line in git("for-each-ref", fmtref, "refs/remotes/origin/try").splitlines():

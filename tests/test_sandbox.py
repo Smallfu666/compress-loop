@@ -37,7 +37,8 @@ def refused(tmp_path, code, match, extra=None):
         judge.roundtrip(KV, sol(tmp_path, code, extra))
 
 
-def test_the_baseline_roundtrips_in_the_sandbox():
+@pytest.mark.solution
+def test_the_repo_codec_roundtrips_in_the_sandbox():
     out, size, _, _ = judge.roundtrip(KV, ROOT / "solution")
     assert out.shape == KV.shape and size > 0
 
