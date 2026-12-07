@@ -175,6 +175,26 @@ def test_a_timeout_is_a_resource_failure(monkeypatch, tmp_path):
     assert r["valid"] is False and r["failure"] == "resource" and r["stage"] == "encode", r
 
 
+@pytest.mark.parametrize("rc,failure", [(42, "contract"), (43, "contract"), (44, "resource"), (-9, "resource")])
+def test_the_child_exit_code_says_whose_failure_it_is(monkeypatch, tmp_path, rc, failure):
+    sol = solution(tmp_path, "def encode(kv):\n    return b'x'\ndef decode(b):\n    return None\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(judge.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, rc, "", "boom"))
+    with pytest.raises(judge.Invalid) as e:
+        judge.run_half("encode", sol, work / "in.npy", work / "blob", work)
+    assert (e.value.failure, e.value.stage) == (failure, "encode")
+
+
+def test_an_unknown_child_exit_code_is_the_judge_s_own_error(monkeypatch, tmp_path):
+    sol = solution(tmp_path, "def encode(kv):\n    return b'x'\ndef decode(b):\n    return None\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(judge.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "boom"))
+    with pytest.raises(RuntimeError, match="rc=1"):
+        judge.run_half("encode", sol, work / "in.npy", work / "blob", work)
+
+
 def test_a_memory_error_is_a_resource_failure(monkeypatch, tmp_path):
     r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    raise MemoryError('no room')\ndef decode(b):\n    return None\n")
     assert r["valid"] is False and r["failure"] == "resource" and r["stage"] == "encode", r
