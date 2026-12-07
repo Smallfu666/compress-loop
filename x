@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -54,17 +55,140 @@ def task_conf(root):
     return json.loads((root / "task/task.json").read_text())
 
 
-def records(ref="origin/main", cwd=ROOT):
+def solution_tree(commit, cwd=ROOT):
+    """The solution/ a commit carries, by tree object."""
+    return git("rev-parse", f"{commit}:solution", cwd=cwd, check=False).stdout.strip()
+
+
+def added_at(ref, cwd=ROOT):
+    """The first-parent commit that added each record still on `ref`, and its place in that history."""
+    present = {pathlib.Path(n).stem for n in
+               git("ls-tree", "--name-only", ref, "results/", cwd=cwd).splitlines() if n.endswith(".json")}
+    where, pos, commit = {}, -1, ""
+    for line in git("log", "--first-parent", "--reverse", "--format=%H", "--name-status", "--diff-filter=A",
+                    "--diff-merges=first-parent", ref, "--", "results/", cwd=cwd).splitlines():
+        if re.fullmatch(r"[0-9a-f]{40}", line):
+            pos, commit = pos + 1, line
+        elif line.startswith("A\t") and pathlib.Path(line[2:]).stem in present:
+            where[pathlib.Path(line[2:]).stem] = (pos, commit)
+    return where
+
+
+def history(ref="origin/main", cwd=ROOT):
+    """Every record still on `ref` with the commit that added it, oldest first along main's first-parent history.
+
+    The order is the history's, not a record's `time`: three machines' clocks do not decide the best.
+    """
+    where = added_at(ref, cwd)
     out = []
     for name in git("ls-tree", "--name-only", ref, "results/", cwd=cwd).splitlines():
         if name.endswith(".json"):
-            out.append(json.loads(git("show", f"{ref}:{name}", cwd=cwd)))
-    return sorted(out, key=lambda r: r["time"])
+            pos, commit = where.get(pathlib.Path(name).stem, (-1, ""))
+            out.append((pos, commit, json.loads(git("show", f"{ref}:{name}", cwd=cwd))))
+    return [(commit, rec) for _, commit, rec in sorted(out, key=lambda r: r[0])]
 
 
-def best(recs, task):
-    landed = [r for r in recs if r["verdict"] in ("landed", "repair") and r["task"] == task]
-    return landed[-1] if landed else None
+def standing(hist, task, solution):
+    """The best record for `solution` on this task version, and the anchor a repair is measured against.
+
+    The anchor is the highest landing still on main: a repair does not raise it and a revert takes its record
+    off main, so a repair and a landing in turn cannot walk the score down.
+    """
+    scored = [(c, r) for c, r in hist if r.get("task") == task and r.get("verdict") in ("landed", "repair")]
+    gates = [(r.get("gate") or {}).get("score") for _, r in scored if r["verdict"] == "landed"]
+    match = [r for c, r in scored if solution_tree(c) == solution]
+    return (match[-1] if match else None), max([g for g in gates if g is not None], default=None)
+
+
+def orphaned(hist, task, b):
+    """This task version has scores but main's solution/ is none of them: a person has to say what the best is."""
+    return b is None and any(r.get("task") == task and r.get("verdict") in ("landed", "repair") for _, r in hist)
+
+
+FAILURES = ("algorithmic", "contract", "infrastructure", "resource", "inconclusive")
+
+
+def tree_hash(ref, path, cwd=ROOT):
+    """The tree object at `path` in `ref`: a fingerprint of every file under it."""
+    return git("rev-parse", f"{ref}:{path}", cwd=cwd, check=False).stdout.strip() or "none"
+
+
+def reusable(r):
+    """An infrastructure, resource or cancelled attempt may succeed next time: its numbers are not reused."""
+    return r.get("failure") not in ("infrastructure", "resource", "inconclusive")
+
+
+def earlier(hist, key):
+    """The dev and gate results of an earlier attempt that measured exactly the same thing."""
+    for _, r in reversed(hist):
+        if r.get("measure_key") == key and reusable(r):
+            return {s: r[s] for s in ("dev", "gate") if s in r}
+    return {}
+
+
+def already_answered(hist, key, elig):
+    """The earlier rejection this land would repeat, when the same rules would judge it the same way."""
+    for _, r in reversed(hist):
+        f = r.get("failure")
+        f = "contract" if f not in FAILURES and f is not None else f
+        if r.get("measure_key") != key or r.get("verdict") != "rejected" or not reusable(r):
+            continue
+        was = r.get("eligibility") or {}
+        if f == "algorithmic":
+            return r
+        if f == "contract" and was.get("tests") == elig["tests"]:
+            return r
+        if f is None and was == elig:
+            return r
+    return None
+
+
+def file_hash(path):
+    """One file's content, by hash. A missing file is not the same as an empty one."""
+    p = pathlib.Path(path)
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "none"
+
+
+def shipped(sol):
+    """The files eval.py copies into the sandbox: git's view when `sol` is in a repo, else the directory."""
+    sol = pathlib.Path(sol)
+    p = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=sol, check=False)
+    names = [n for n in p.stdout.split("\0") if n] if p.returncode == 0 else None
+    if names is None:
+        names = [str(q.relative_to(sol)) for q in sol.rglob("*") if "__pycache__" not in q.parts]
+    return sorted(n for n in names if (sol / n).is_file() or (sol / n).is_symlink())
+
+
+def judged_items(root, split, one):
+    """What a split judges: the dev texts `--one` picks; the gate's names are never listed."""
+    if split != "dev":
+        return "*"
+    names = sorted(p.stem for p in (root / "task/data/dev").glob("*.txt"))
+    if one is None:
+        return names
+    return [names[int(one)] if one.isdigit() and int(one) < len(names) else one]
+
+
+def measure_key(root, solution, task, judged):
+    """What a score depends on: the shipped files, the task and judge, the environment, and what is judged.
+
+    Read from the files themselves, so an uncommitted change or a solution/ outside the repo gets its own key.
+    """
+    sol = pathlib.Path(solution)
+    h = hashlib.sha256()
+    for name in shipped(sol):
+        p = sol / name
+        h.update(name.encode() + b"\0" + (os.readlink(p) if p.is_symlink() else file_hash(p)).encode() + b"\n")
+    h.update(json.dumps([task, file_hash(root / "x"), file_hash(root / "uv.lock"), file_hash(root / "pyproject.toml"),
+                         "nano4" if os.environ.get("X_EVAL_ON") == "nano4" else "local", judged],
+                        sort_keys=True).encode())
+    return h.hexdigest()[:32]
+
+
+def env_info(root):
+    """Where a measurement ran and against which environment."""
+    return {"on": "nano4" if os.environ.get("X_EVAL_ON") == "nano4" else "local",
+            "device": task_conf(root).get("device"), "lock": file_hash(root / "uv.lock")[:12]}
 
 
 def common_root():
@@ -175,7 +299,8 @@ def cmd_eval(a):
     runs.mkdir(exist_ok=True)
     out = runs / f"{now():%Y%m%dT%H%M%S}-{git('rev-parse', '--short', 'HEAD')}.json"
     task = task_hash("origin/main")
-    b = best(records(), task)
+    hist = history()
+    b, _ = standing(hist, task, solution_tree("origin/main"))
     extra = ["--item", a.one] if a.one else []
     solution = "solution"
     if a.solution:
@@ -188,20 +313,26 @@ def cmd_eval(a):
     else:
         cache = common_root() / ".runs/refcache"
         extra += ["--refcache", str(cache)]
+    key = measure_key(ROOT, solution, task, {"dev": judged_items(ROOT, "dev", a.one)})
     r = evaluate(ROOT, "dev", out, solution, extra)
+    out.write_text(json.dumps({**r, "measure_key": key}, indent=1, sort_keys=True, allow_nan=False) + "\n")
     print(f"dev    {fmt(r, task_conf(ROOT))}")
     if a.one:
         name = ((r.get("metrics") or {}).get("items_detail") or [{}])[0].get("text", a.one)
         print(f"one text: {name}; this ratio is that text's, not the board's score")
     if a.items:
         print_items(r, "dev")
-    print(f"scored HEAD {short('HEAD')} (solution {solution if a.solution else short('HEAD:solution')}) on task {task[:10]}")
+    print(f"scored HEAD {short('HEAD')} (solution {solution if a.solution else short('HEAD:solution')}) on task "
+          f"{task[:10]}, measure {key[:10]}")
     if b:
         print(f"main   gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})  at {short('origin/main')}")
-        if not a.solution and b.get("solution") == full("HEAD:solution") == full("origin/main:solution"):
+        if not a.solution and solution_tree("HEAD") == solution_tree("origin/main"):
             print("x: this solution/ is already the best on main; a land of it changes nothing.", file=sys.stderr)
     else:
         print(f"main   no landed record on this task version yet  at {short('origin/main')}")
+        if orphaned(hist, task, b):
+            print("x: main's solution/ matches no landed record on this task version; a person has to look at it",
+                  file=sys.stderr)
     dirty = git("status", "--porcelain", "--untracked-files=all", check=False).stdout.splitlines()
     if dirty:
         print(f"x: uncommitted changes ({len(dirty)} files); land will refuse this tree, so this number is not landable",
@@ -267,9 +398,11 @@ def base_record(branch, sha, main, cwd):
     owner, slug = slug_branch(branch)
     ideas = git("log", "--format=%s", "--grep=^idea: ", f"{main}..{sha}", cwd=cwd).splitlines()
     t = now()
-    return dict(id=f"{t:%Y%m%dT%H%M%SZ}-{owner}-{slug}", time=t.isoformat(timespec="seconds"), who=owner, slug=slug,
-                branch=branch, sha=sha, main=main, task=task_hash(main, cwd),
-                idea=ideas[0].removeprefix("idea: ") if ideas else "")
+    attempt = f"{t:%Y%m%dT%H%M%S%f}-{secrets.token_hex(2)}"
+    return dict(v=2, id=f"{attempt}-{owner}-{slug}", attempt=attempt, time=t.isoformat(timespec="seconds"),
+                who=owner, slug=slug, branch=branch, sha=sha, main=main, task=task_hash(main, cwd),
+                idea=ideas[0].removeprefix("idea: ") if ideas else "", failure=None, stage=None,
+                measure_key=None, env=env_info(cwd), gate_queries=0)
 
 
 class MainWorktree:
@@ -388,15 +521,12 @@ def cmd_judge(a):
     """Runs from main's checkout. Merges the candidate, scores the merged tree, then lands or rejects it."""
     main = git("rev-parse", "HEAD")
     rec = base_record(a.branch, a.sha, main, ROOT)
-    recs = records(main)
-    same = [r for r in recs if r.get("sha") == a.sha and r.get("task") == rec["task"]
-            and r["verdict"] == "rejected"]
-    if same:
-        die(f"{a.sha[:12]} was already rejected on this task version ({same[-1]['reason']}); commit a change first")
-    b = best(recs, rec["task"])
+    hist = history(main)
     main_tests = run_solution_tests(ROOT)
-    if main_tests and main_tests["failed"]:
+    repair = bool(main_tests and main_tests["failed"])
+    if repair:
         print(f"main   tests failing: {', '.join(main_tests['failed'])}")
+    b, anchor = standing(hist, rec["task"], solution_tree(main))
     merged = git("merge", "-q", "--no-ff", "-m", f"land {rec['slug']}", a.sha, check=False)
     if merged.returncode:
         files = git("diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
@@ -408,37 +538,67 @@ def cmd_judge(a):
     outside = [p for p in changed if not p.startswith(EDITABLE)]
     if outside:
         die(f"a try may only change {', '.join(EDITABLE)}; it also changes: {', '.join(outside)}")
-    if not any(p.startswith("solution/") for p in changed) and b:
-        if b.get("solution") == full("HEAD:solution"):
+    if orphaned(hist, rec["task"], b) and not repair:
+        die("main's solution/ matches no landed record on this task version (a revert or a hand edit left it "
+            "without one), so there is no best to compare with. Nothing was scored: a person has to say which "
+            "record is the best, or land a baseline again", 3)
+    if not any(p.startswith("solution/") for p in changed):
+        if b:
             die(f"solution/ is already the best on main ({b['slug']} by {b['who']}, gate {b['gate']['score']:.4f}); "
                 f"a teammate's landing contains your change, so there is nothing to land. Drop this try and take "
                 f"another idea")
         die("nothing in solution/ changed")
+    conf = task_conf(ROOT)
+    rec["measure_key"] = measure_key(ROOT, ROOT / "solution", rec["task"],
+                                     {"dev": judged_items(ROOT, "dev", None), "gate": "*"})
+    elig = {"tests": tree_hash("HEAD", "tests"), "best": b["id"] if b else None, "anchor": anchor, "repair": repair}
+    rec["eligibility"] = elig
+    same = already_answered(hist, rec["measure_key"], elig)
+    if same:
+        die(f"{rec['slug']} was already rejected on this task version with the same measurement "
+            f"({same.get('reason')}); commit a change first")
     tests = run_solution_tests(ROOT)
     if tests is not None:
         rec["tests"] = {"passed": tests["passed"], "failed": tests["failed"]}
         if tests["failed"]:
-            rec.update(verdict="rejected", reason="solution tests fail: " + ", ".join(tests["failed"]))
+            rec.update(verdict="rejected", failure="contract", stage="tests",
+                       reason="solution tests fail: " + ", ".join(tests["failed"]))
             push_record(ROOT, rec)
             print(f"REJECTED {rec['reason']}")
             sys.exit(4)
         print(f"tests  {tests['passed']} passed")
-    repair = bool(main_tests and main_tests["failed"])
-    conf = task_conf(ROOT)
     rec["solution"] = full("HEAD:solution")
-    key = {"solution": rec["solution"], "task": rec["task"], "judge": full("HEAD:x")}
     prior = json.loads(a.prior.read_text()) if a.prior and a.prior.exists() else {}
-    if prior.get("key") == key:
-        rec.update({s: prior[s] for s in ("dev", "gate") if s in prior})
-        print("reused the dev/gate scores of the previous attempt: same solution/, same task version, same judge")
-    else:
+    scores = earlier(hist, rec["measure_key"])
+    if not scores and prior.get("measure_key") == rec["measure_key"] and reusable(prior):
+        scores = {s: prior[s] for s in ("dev", "gate") if s in prior}
+    if scores:
+        rec.update(scores)
+        print("reused the dev/gate scores of an earlier attempt with the same measurement key")
+    todo = [s for s in ("dev", "gate") if s not in rec]
+    if "dev" in rec and not rec["dev"]["valid"]:
+        todo = []
+    if todo:
         with tempfile.TemporaryDirectory() as d:
-            for split in ("dev", "gate"):
-                rec[split] = evaluate(ROOT, split, pathlib.Path(d) / f"{split}.json")
+            for split in todo:
+                out = pathlib.Path(d) / f"{split}.json"
+                rec[split] = evaluate(ROOT, split, out)
+                if split == "gate":
+                    rec["gate_queries"] += 1
+                if rec[split].get("failure") == "resource":
+                    print(f"{split:<6} a resource failure; retrying once", flush=True)
+                    rec[split] = evaluate(ROOT, split, out)
+                    if split == "gate":
+                        rec["gate_queries"] += 1
                 if not rec[split]["valid"]:
                     break
-        if a.prior:
-            a.prior.write_text(json.dumps({**{s: rec[s] for s in ("dev", "gate") if s in rec}, "key": key}))
+    failed = next((s for s in ("dev", "gate") if s in rec and not rec[s]["valid"]), None)
+    if failed:
+        rec.update(failure=rec[failed].get("failure") if rec[failed].get("failure") in FAILURES else "contract",
+                   stage=rec[failed].get("stage") or failed)
+    if a.prior:
+        a.prior.write_text(json.dumps({**{s: rec[s] for s in ("dev", "gate") if s in rec},
+                                       "measure_key": rec["measure_key"], "failure": rec.get("failure")}))
     seal(rec)
     for split in ("dev", "gate"):
         if split in rec:
@@ -450,22 +610,20 @@ def cmd_judge(a):
         die(f"the evaluation modified tracked files, so its score does not count:\n{dirty}")
     rec["merged"] = git("rev-parse", "HEAD")
     gain = task_conf(ROOT)["min_gain"]
-    failed = next((s for s in ("dev", "gate") if s in rec and not rec[s]["valid"]), None)
     if failed:
         rec.update(verdict="rejected", reason=f"{failed} invalid: {'; '.join(rec[failed]['reasons'])}")
+    elif repair and anchor is not None and rec["gate"]["score"] < anchor * (1 - gain):
+        rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs anchor {anchor:.4f}; "
+                                              f"a repair must stay within {anchor * (1 - gain):.4f}")
+    elif repair:
+        rec.update(verdict="repair", repaired=main_tests["failed"],
+                   reason=f"repair: main fails {', '.join(main_tests['failed'])}, this passes them; "
+                          f"gate {rec['gate']['score']:.4f}")
     elif b and rec["gate"]["score"] < b["gate"]["score"] * (1 + gain):
-        if repair and rec["gate"]["score"] >= b["gate"]["score"] * (1 - gain):
-            rec.update(verdict="repair", repaired=main_tests["failed"],
-                       reason=f"repair: main fails {', '.join(main_tests['failed'])}, this passes them; "
-                              f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}")
-        else:
-            rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
-                                                  f"needs +{gain:.1%}" + (f"; a repair must stay within "
-                                                  f"{b['gate']['score'] * (1 - gain):.4f}" if repair else ""))
+        rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
+                                              f"needs +{gain:.1%}")
     else:
-        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else 0:.4f} -> {rec['gate']['score']:.4f}"
-                                             + (f"; also a repair for {', '.join(main_tests['failed'])}"
-                                                if repair else ""))
+        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else 0:.4f} -> {rec['gate']['score']:.4f}")
     if rec["verdict"] == "rejected":
         push_record(ROOT, rec)
         print(f"REJECTED {rec['reason']}")
@@ -488,8 +646,12 @@ def cmd_drop(a):
 
 def cmd_board(a):
     git("fetch", "-q", "--prune", "origin")
-    recs, task = records(), task_hash("origin/main")
-    b = best(recs, task)
+    hist, task = history(), task_hash("origin/main")
+    recs = [rec for _, rec in hist]
+    b, _ = standing(hist, task, solution_tree("origin/main"))
+    if orphaned(hist, task, b):
+        print("x: main's solution/ matches no landed record on this task version; a person has to look at it",
+              file=sys.stderr)
     print(f"task {task[:10]}  best " + (f"gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})" if b else "none yet"))
     closed = {r["branch"] for r in recs if r["verdict"] in ("landed", "repair", "dropped")}
     print("\nopen tries (read before you start something):")
@@ -506,7 +668,8 @@ def cmd_board(a):
     notes = set(git("ls-tree", "-r", "--name-only", "origin/main", "notes/").splitlines())
     for r in reversed(recs[-a.n:]):
         old = "" if r["task"] == task else "  [older task version, not comparable]"
-        print(f"  {r['time'][5:16]}  {r['verdict']:<8} {r['slug']} ({r['who']}): {r['reason']}{old}\n{'':16}idea: {r['idea']}")
+        print(f"  {r['time'][5:16]}  {r['verdict']:<8} {r['slug']} ({r['who']}): {r['reason']}{old}"
+              f"\n{'':16}idea: {r.get('idea', '')}")
         if f"notes/{r['slug']}.md" in notes:
             print(f"{'':16}notes/{r['slug']}.md")
 
