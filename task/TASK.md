@@ -23,6 +23,12 @@ Replaced on 12/11 when the real problem is announced (skill `task-day`).
   and torch are allowed inside the codec, and it inherits the thread limits of the shell that ran `./x`
   (`OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `NUMEXPR_NUM_THREADS`).
 - **What the sandbox is worth:** it stops an eager agent, not native code written to evade it.
+- **Device:** the judge runs on the device named in `task/task.json` (`cpu` here) and never picks CUDA by itself; naming
+  a CUDA device on a machine without one is a judge error, not a score. The judge's `--device` (dev only) tries
+  another device; the gate refuses `--device`, and the result's `device` is the one actually used.
+- **Invalid results:** `failure` is `algorithmic` (a quality limit), `contract` (shape, NaN, size, a codec error, no
+  output) or `resource` (timeout, out of memory), and `stage` says where (`size`, `encode`, `decode`, `quality`); both
+  are null when the result is valid. A codec that breaks gives an invalid result; a judge that breaks exits non-zero.
 - **Splits:** `dev` is yours to tune on, and `./x eval --items` prints its per-text values. `gate` is scored only by
   `./x land` and reports totals, not single texts.
 - `min_gain` 0.5 %: a smaller improvement on `gate` does not land. **Repair:** if main itself fails the `solution`

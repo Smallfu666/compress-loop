@@ -6,6 +6,7 @@ import sys
 
 import numpy as np
 import pytest
+import torch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "task"))
@@ -283,6 +284,7 @@ def test_one_text_is_selected_by_index_or_name():
 @pytest.mark.parametrize("extra,why", [
     (["--item", "0"], "dev only"),
     (["--refcache", "PLACEHOLDER"], "dev only"),
+    (["--device", "cpu"], "dev only"),
 ])
 def test_the_gate_is_scored_whole_and_without_a_cache(tmp_path, extra, why):
     p = subprocess.run([sys.executable, str(ROOT / "task/eval.py"), "--solution", str(ROOT / "solution"),
@@ -298,3 +300,43 @@ def test_a_reference_cache_inside_the_solution_is_refused(tmp_path):
                         "--split", "dev", "--out", str(tmp_path / "r.json"),
                         "--refcache", str(ROOT / "solution/cache")], capture_output=True, text=True)
     assert p.returncode != 0 and "outside the solution" in p.stderr + p.stdout, p.stdout + p.stderr
+
+
+def test_the_model_uses_the_task_device(model):
+    assert judge.CONF["device"] == "cpu" and model.dev == "cpu"
+
+
+def test_the_reference_cache_key_includes_the_device():
+    assert judge.cache_key("dev", "cpu") == judge.cache_key("dev", "cpu")
+    assert judge.cache_key("dev", "cpu") != judge.cache_key("dev", "cuda")
+
+
+def test_the_device_override_reaches_the_model(monkeypatch, tmp_path):
+    seen = []
+
+    def fake(dev=None):
+        seen.append(dev)
+        return FakeModel(dev)
+
+    r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    return _b(kv)\n" + LOAD, "--device", "cpu", model=fake)
+    assert seen == ["cpu"] and r["device"] == "cpu", (seen, r)
+
+
+def test_without_an_override_the_model_gets_the_task_device(monkeypatch, tmp_path):
+    seen = []
+
+    def fake(dev=None):
+        seen.append(dev)
+        return FakeModel(dev)
+
+    r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    return _b(kv)\n" + LOAD, model=fake)
+    assert seen == ["cpu"] and r["device"] == "cpu", (seen, r)
+
+
+@pytest.mark.skipif(torch.cuda.is_available(), reason="this machine has CUDA")
+def test_a_cuda_device_without_cuda_is_an_evaluator_error(tmp_path):
+    p = subprocess.run([sys.executable, str(ROOT / "task/eval.py"), "--solution", str(ROOT / "solution"),
+                        "--split", "dev", "--out", str(tmp_path / "r.json"), "--device", "cuda", "--item", "0"],
+                       capture_output=True, text=True)
+    assert p.returncode != 0 and "not available" in p.stderr + p.stdout, p.stdout + p.stderr
+    assert not (tmp_path / "r.json").exists()

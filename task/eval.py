@@ -129,12 +129,14 @@ def roundtrip(kv, sol):
 
 
 class Model:
-    def __init__(self):
+    def __init__(self, dev=None):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.torch = torch
-        self.dev = "cuda" if torch.cuda.is_available() else "cpu"
+        self.dev = dev or CONF["device"]
+        if self.dev != "cpu" and not (self.dev.startswith("cuda") and torch.cuda.is_available()):
+            raise SystemExit(f"device {self.dev!r} is not available on this machine; task.json says {CONF['device']!r}")
         kw = dict(revision=CONF["revision"])
         self.tok = AutoTokenizer.from_pretrained(CONF["model"], **kw)
         self.lm = AutoModelForCausalLM.from_pretrained(CONF["model"], dtype=torch.float32, **kw).to(self.dev).eval()
@@ -218,11 +220,11 @@ class Refs(dict):
             pass
 
 
-def cache_key(split):
-    """What the reference NLL depends on: the model, the split's texts, and this judge."""
+def cache_key(split, device):
+    """What the reference NLL depends on: the model, the split's texts, the device, and this judge."""
     h = hashlib.sha256()
     h.update(json.dumps([CONF["model"], CONF["revision"], CONF["prefix_tokens"], CONF["continuation_tokens"],
-                         split]).encode())
+                         split, device]).encode())
     h.update((HERE / "task.json").read_bytes())
     h.update((HERE / "eval.py").read_bytes())
     for p in sorted((HERE / "data" / split).glob("*.txt")):
@@ -292,9 +294,10 @@ def main():
     ap.add_argument("--out", required=True, type=pathlib.Path)
     ap.add_argument("--item", help="one text only, by index or file stem (dev only)")
     ap.add_argument("--refcache", type=pathlib.Path, help="keep the reference NLL here (dev only)")
+    ap.add_argument("--device", help="score on another device (dev only)")
     a = ap.parse_args()
-    if a.split != "dev" and (a.item is not None or a.refcache is not None):
-        raise SystemExit("--item and --refcache are dev only: the gate is scored whole and without a cache")
+    if a.split != "dev" and (a.item is not None or a.refcache is not None or a.device is not None):
+        raise SystemExit("--item, --refcache and --device are dev only: the gate is scored whole and without a cache")
     if a.refcache is not None and (a.refcache.resolve() == a.solution.resolve()
                                    or a.solution.resolve() in a.refcache.resolve().parents):
         raise SystemExit("--refcache must be outside the solution directory")
@@ -303,7 +306,7 @@ def main():
     texts = [p.read_text() for p in paths]
     if not texts:
         raise RuntimeError(f"no texts for split {a.split}")
-    refs = Refs(a.refcache, cache_key(a.split)) if a.refcache is not None else None
+    refs = Refs(a.refcache, cache_key(a.split, a.device or CONF["device"])) if a.refcache is not None else None
     sol = a.solution.resolve()
     model = None
     failure = stage = None
@@ -311,7 +314,7 @@ def main():
         code, _ = solution_bytes(sol)  # before the model: a size failure needs no weights
         if code > CONF["max_code_bytes"]:
             raise Invalid("contract", "size", f"solution code is {code} bytes, limit {CONF['max_code_bytes']}")
-        model = Model()
+        model = Model(a.device or CONF["device"])
         score, metrics, reasons = judge(texts, sol, model,
                                         names=[p.stem for p in paths] if a.split == "dev" else None, refs=refs)
         if reasons:
