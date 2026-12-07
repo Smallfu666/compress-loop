@@ -237,15 +237,16 @@ def judge(texts, sol, model, names=None, refs=None):
         td.append(d)
         items.append(dict(text=names[i] if names else str(i), dnll=round(float(got - ref), 5), packed=size,
                           encode_s=round(e, 2), decode_s=round(d, 2)))
-    metrics = dict(mean_dnll=round(float(np.mean(dnll)), 5), worst_dnll=round(max(dnll), 5), packed_bytes=packed,
+    mean_dnll, worst_dnll = float(np.mean(dnll)), float(max(dnll))
+    metrics = dict(mean_dnll=round(mean_dnll, 5), worst_dnll=round(worst_dnll, 5), packed_bytes=packed,
                    solution_data_bytes=data, max_encode_s=round(max(te), 2), max_decode_s=round(max(td), 2))
     if names:
         metrics["items_detail"] = items
     reasons = []
-    if metrics["mean_dnll"] > CONF["max_dnll"]:
-        reasons.append(f"mean dNLL {metrics['mean_dnll']} > {CONF['max_dnll']}")
-    if metrics["worst_dnll"] > CONF["max_item_dnll"]:
-        reasons.append(f"worst dNLL {metrics['worst_dnll']} > {CONF['max_item_dnll']}")
+    if mean_dnll > CONF["max_dnll"]:
+        reasons.append(f"mean dNLL {mean_dnll!r} > {CONF['max_dnll']!r}")
+    if worst_dnll > CONF["max_item_dnll"]:
+        reasons.append(f"worst dNLL {worst_dnll!r} > {CONF['max_item_dnll']!r}")
     score = raw / max(packed + data, 1)
     if not np.isfinite(score):
         raise ValueError(f"score is not finite: {score}")

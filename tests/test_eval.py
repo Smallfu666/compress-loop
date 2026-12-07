@@ -79,7 +79,8 @@ class FakeModel:
     """Enough of Model to exercise judge() without loading one: nll() counts its calls."""
     dev = "cpu"
 
-    def __init__(self):
+    def __init__(self, dev=None):
+        self.dev = dev or "cpu"
         self.calls = 0
 
     def tokens(self, text):
@@ -91,6 +92,40 @@ class FakeModel:
     def nll(self, ids, kv):
         self.calls += 1
         return float(np.abs(kv).mean())
+
+
+class FixedNLL(FakeModel):
+    """A model whose NLL depends only on whether the cache it is given was left untouched."""
+
+    def __init__(self, ref, got):
+        super().__init__()
+        self.ref, self.got = ref, got
+
+    def prefix_kv(self, ids):
+        return np.zeros((1, 2, 1, 2, 4), np.float32)
+
+    def nll(self, ids, kv):
+        self.calls += 1
+        return self.ref if not kv.any() else self.got
+
+
+ONES = ("import struct\n"
+        "def encode(kv):\n    return struct.pack('<5I', *kv.shape)\n"
+        "def decode(b):\n    return np.ones(struct.unpack('<5I', b), np.float32)\n")
+
+
+@pytest.mark.parametrize("got,valid", [(0.009999, True), (0.01, True), (0.010004, False)])
+def test_the_quality_limit_is_compared_at_full_precision(tmp_path, got, valid):
+    score, metrics, reasons = judge.judge(["t0"], solution(tmp_path, ONES), FixedNLL(0.0, got), names=["a"])
+    assert (not reasons) == valid, reasons
+    if not valid:
+        assert "0.010004" in reasons[0] and reasons[0].endswith("> 0.01"), reasons
+    assert metrics["mean_dnll"] == round(got, 5), "only the record is rounded"
+
+
+def test_a_worst_text_over_its_limit_is_reported_at_full_precision(tmp_path):
+    reasons = judge.judge(["t0"], solution(tmp_path, ONES), FixedNLL(0.0, 0.050004), names=["a"])[2]
+    assert len(reasons) == 2 and all("0.050004" in r for r in reasons), reasons
 
 
 def test_the_reference_nll_is_kept_between_dev_runs(tmp_path):
