@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -438,3 +439,14 @@ def test_an_invalid_result_without_a_failure_field_is_a_contract_failure(team):
     run(wt, "./x", "land", ok=False)
     rec = [r for r in records(team) if r["slug"] == "too-lossy"][0]
     assert rec["failure"] == "contract" and rec["stage"] == "dev", rec
+
+
+def test_the_measure_key_sees_the_task_files_that_really_run(team):
+    wt = attempt(team, "ann", "task-edit", {"solution/score.txt": "2.0"})
+
+    def key():
+        return re.search(r"measure (\w+)", run(wt, "./x", "eval")).group(1)
+    before = key()
+    conf = wt / "task/task.json"
+    conf.write_text(conf.read_text().replace('"max_dnll": 0.01', '"max_dnll": 0.5'))
+    assert key() != before

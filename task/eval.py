@@ -90,7 +90,7 @@ def run_half(mode, sol, src, dst, cwd):
                PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
     try:
         p = subprocess.run([sys.executable, str(HERE / "run_codec.py"), mode, str(cwd / "sol"), str(src), str(dst)],
-                           cwd=cwd, env=env, capture_output=True, text=True, timeout=limit)
+                           cwd=cwd, env=env, capture_output=True, text=True, errors="replace", timeout=limit)
     except subprocess.TimeoutExpired:
         raise Invalid("resource", mode, f"{mode} took longer than {limit} s")
     if p.returncode:

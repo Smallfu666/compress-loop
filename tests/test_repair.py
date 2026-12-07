@@ -226,6 +226,41 @@ def test_a_repair_that_also_gains_is_a_landing_and_raises_the_anchor(team):
     assert "REJECTED" in out and "anchor 3.0000" in out, out
 
 
+def push_test(team, name, body):
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    (team / "ann/tests" / name).write_text("import pathlib\nimport pytest\npytestmark = pytest.mark.solution\n" + body)
+    run(team / "ann", "git", "add", f"tests/{name}")
+    run(team / "ann", "git", "commit", "-qm", f"set {name}")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+
+
+def test_a_gain_over_a_repaired_best_raises_the_anchor(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    break_main(team)
+    run(attempt(team, "bob", "two", {"solution/score.txt": "1.99"}, delete=["solution/broken.txt"]), "./x", "land")
+    push_test(team, "test_new.py", "def test_new():\n    assert pathlib.Path('solution/score.txt').read_text() != '1.99'\n")
+    run(attempt(team, "bob", "three", {"solution/score.txt": "2.015"}), "./x", "land")
+    assert [r for r in records(team) if r["slug"] == "three"][0]["verdict"] == "landed"
+    break_main(team)
+    out = run(attempt(team, "bob", "four", {"solution/score.txt": "1.985"}, delete=["solution/broken.txt"]),
+              "./x", "land", ok=False)
+    assert "REJECTED" in out and "anchor 2.0150" in out, out
+
+
+def test_a_tests_only_rejection_does_not_hide_an_earlier_measurement(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "small", {"solution/score.txt": "2.001"})
+    run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    rule = "def test_new():\n    assert pathlib.Path('solution/score.txt').read_text() != '2.001'\n"
+    push_test(team, "test_new.py", rule)
+    assert "test_new" in run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    push_test(team, "test_new.py", "def test_new():\n    pass\n")
+    assert "needs +1.0%" in run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert count.read_text().split() == ["dev", "gate"]
+
+
 def test_a_changed_test_unblocks_a_contract_rejection_without_a_stale_verdict(team):
     run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
     count = team / "count"

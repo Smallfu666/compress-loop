@@ -120,10 +120,13 @@ def reusable(r):
 
 def earlier(hist, key):
     """The dev and gate results of an earlier attempt that measured exactly the same thing."""
+    out = {}
     for _, r in reversed(hist):
         if r.get("measure_key") == key and reusable(r):
-            return {s: r[s] for s in ("dev", "gate") if s in r}
-    return {}
+            for s in ("dev", "gate"):
+                if s in r:
+                    out.setdefault(s, r[s])
+    return out
 
 
 def already_answered(hist, key, elig):
@@ -169,7 +172,14 @@ def judged_items(root, split, one):
     return [names[int(one)] if one.isdigit() and int(one) < len(names) else one]
 
 
-def measure_key(root, solution, task, judged):
+def task_content(root):
+    """The task files as they are on disk, prose aside; the gate by its tree object, so its texts are not read."""
+    rows = [[n, file_hash(root / "task" / n)] for n in shipped(root / "task")
+            if not n.endswith(".md") and not n.startswith("data/gate/")]
+    return [rows, tree_hash("HEAD", "task/data/gate", root)]
+
+
+def measure_key(root, solution, judged):
     """What a score depends on: the shipped files, the task and judge, the environment, and what is judged.
 
     Read from the files themselves, so an uncommitted change or a solution/ outside the repo gets its own key.
@@ -179,7 +189,7 @@ def measure_key(root, solution, task, judged):
     for name in shipped(sol):
         p = sol / name
         h.update(name.encode() + b"\0" + (os.readlink(p) if p.is_symlink() else file_hash(p)).encode() + b"\n")
-    h.update(json.dumps([task, file_hash(root / "x"), file_hash(root / "uv.lock"), file_hash(root / "pyproject.toml"),
+    h.update(json.dumps([task_content(root), file_hash(root / "x"), file_hash(root / "uv.lock"), file_hash(root / "pyproject.toml"),
                          "nano4" if os.environ.get("X_EVAL_ON") == "nano4" else "local", judged],
                         sort_keys=True).encode())
     return h.hexdigest()[:32]
@@ -313,7 +323,7 @@ def cmd_eval(a):
     else:
         cache = common_root() / ".runs/refcache"
         extra += ["--refcache", str(cache)]
-    key = measure_key(ROOT, solution, task, {"dev": judged_items(ROOT, "dev", a.one)})
+    key = measure_key(ROOT, solution, {"dev": judged_items(ROOT, "dev", a.one)})
     r = evaluate(ROOT, "dev", out, solution, extra)
     out.write_text(json.dumps({**r, "measure_key": key}, indent=1, sort_keys=True, allow_nan=False) + "\n")
     print(f"dev    {fmt(r, task_conf(ROOT))}")
@@ -549,7 +559,7 @@ def cmd_judge(a):
                 f"another idea")
         die("nothing in solution/ changed")
     conf = task_conf(ROOT)
-    rec["measure_key"] = measure_key(ROOT, ROOT / "solution", rec["task"],
+    rec["measure_key"] = measure_key(ROOT, ROOT / "solution",
                                      {"dev": judged_items(ROOT, "dev", None), "gate": "*"})
     elig = {"tests": tree_hash("HEAD", "tests"), "best": b["id"] if b else None, "anchor": anchor, "repair": repair}
     rec["eligibility"] = elig
@@ -610,20 +620,21 @@ def cmd_judge(a):
         die(f"the evaluation modified tracked files, so its score does not count:\n{dirty}")
     rec["merged"] = git("rev-parse", "HEAD")
     gain = task_conf(ROOT)["min_gain"]
+    bar = b["gate"]["score"] if b else anchor
     if failed:
         rec.update(verdict="rejected", reason=f"{failed} invalid: {'; '.join(rec[failed]['reasons'])}")
     elif repair and anchor is not None and rec["gate"]["score"] < anchor * (1 - gain):
         rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs anchor {anchor:.4f}; "
                                               f"a repair must stay within {anchor * (1 - gain):.4f}")
-    elif repair and anchor is not None and rec["gate"]["score"] < anchor * (1 + gain):
-        rec.update(verdict="repair", repaired=main_tests["failed"],
-                   reason=f"repair: main fails {', '.join(main_tests['failed'])}, this passes them; "
-                          f"gate {rec['gate']['score']:.4f}")
-    elif not repair and b and rec["gate"]["score"] < b["gate"]["score"] * (1 + gain):
-        rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
-                                              f"needs +{gain:.1%}")
+    elif bar is not None and rec["gate"]["score"] < bar * (1 + gain):
+        if repair:
+            rec.update(verdict="repair", repaired=main_tests["failed"],
+                       reason=f"repair: main fails {', '.join(main_tests['failed'])}, this passes them; "
+                              f"gate {rec['gate']['score']:.4f}")
+        else:
+            rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {bar:.4f}, needs +{gain:.1%}")
     else:
-        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else anchor or 0:.4f} -> {rec['gate']['score']:.4f}"
+        rec.update(verdict="landed", reason=f"gate {bar or 0:.4f} -> {rec['gate']['score']:.4f}"
                                              + (f"; also a repair for {', '.join(main_tests['failed'])}"
                                                 if repair else ""))
     if rec["verdict"] == "rejected":

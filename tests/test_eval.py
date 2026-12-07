@@ -200,6 +200,12 @@ def test_a_codec_that_exits_by_itself_is_a_contract_failure(monkeypatch, tmp_pat
     assert r["valid"] is False and r["failure"] == "contract" and r["stage"] == "encode", r
 
 
+def test_a_codec_that_prints_bytes_and_fails_is_a_contract_failure(monkeypatch, tmp_path):
+    body = "import sys\ndef encode(kv):\n    sys.stdout.buffer.write(b'\\xff'); raise KeyError('x')\ndef decode(b):\n    return None\n"
+    r = run_main(monkeypatch, tmp_path, body)
+    assert r["valid"] is False and r["failure"] == "contract" and r["stage"] == "encode", r
+
+
 def test_a_memory_error_is_a_resource_failure(monkeypatch, tmp_path):
     r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    raise MemoryError('no room')\ndef decode(b):\n    return None\n")
     assert r["valid"] is False and r["failure"] == "resource" and r["stage"] == "encode", r
