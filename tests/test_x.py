@@ -24,6 +24,16 @@ if os.environ.get("X_TEST_ARGV"):
 hook = s / "race.sh"
 if hook.exists() and a.split == "gate":
     subprocess.run(["bash", str(hook.resolve())], check=True)
+mode = s / "resource.txt"
+if mode.exists() and a.split == "gate":
+    words = mode.read_text().split()
+    if words[0] == "always" or not pathlib.Path(words[1]).exists():
+        if words[0] == "once":
+            pathlib.Path(words[1]).write_text("1")
+        pathlib.Path(a.out).write_text(json.dumps(dict(
+            score=None, valid=False, failure="resource", stage="timeout",
+            reasons=["encode took longer than 30 s"], metrics={})))
+        sys.exit()
 invalid = (s / "invalid.txt").exists()
 metrics = dict(packed_bytes=1234, mean_dnll=0.02 if invalid else 0.001, worst_dnll=0.03, max_encode_s=0.4,
                max_decode_s=0.3)
@@ -394,3 +404,33 @@ def test_a_changed_lock_is_a_different_measurement(team):
     assert "already rejected" not in out, out
     assert count.read_text().split() == ["dev", "gate", "dev", "gate"], (count.read_text(), out)
     assert len({r["measure_key"] for r in records(team) if r["slug"] == "worse"}) == 2
+
+
+def test_a_resource_failure_is_retried_once_in_the_same_land(team):
+    count, flag = team / "count", team / "flag"
+    wt = attempt(team, "ann", "slow", {"solution/score.txt": "2.0", "solution/resource.txt": f"once {flag}\n"})
+    out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
+    assert "LANDED" in out and "retrying once" in out, out
+    assert count.read_text().split() == ["dev", "gate", "gate"], count.read_text()
+    rec = [r for r in records(team) if r["slug"] == "slow"][0]
+    assert rec["verdict"] == "landed" and rec["gate_queries"] == 2, rec
+
+
+def test_a_resource_failure_does_not_block_the_next_land(team):
+    count = team / "count"
+    wt = attempt(team, "ann", "timeout", {"solution/score.txt": "2.0", "solution/resource.txt": "always x\n"})
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "REJECTED" in out, out
+    rec = [r for r in records(team) if r["slug"] == "timeout"][0]
+    assert rec["failure"] == "resource" and rec["stage"] == "timeout" and rec["verdict"] == "rejected", rec
+    assert count.read_text().split() == ["dev", "gate", "gate"], count.read_text()
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already rejected" not in out, out
+    assert count.read_text().split() == ["dev", "gate", "gate", "dev", "gate", "gate"], count.read_text()
+
+
+def test_an_invalid_result_without_a_failure_field_is_a_contract_failure(team):
+    wt = attempt(team, "ann", "too-lossy", {"solution/score.txt": "4.0", "solution/invalid.txt": "x"})
+    run(wt, "./x", "land", ok=False)
+    rec = [r for r in records(team) if r["slug"] == "too-lossy"][0]
+    assert rec["failure"] == "contract" and rec["stage"] == "dev", rec

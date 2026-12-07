@@ -536,14 +536,24 @@ def cmd_judge(a):
     if todo:
         with tempfile.TemporaryDirectory() as d:
             for split in todo:
-                rec[split] = evaluate(ROOT, split, pathlib.Path(d) / f"{split}.json")
+                out = pathlib.Path(d) / f"{split}.json"
+                rec[split] = evaluate(ROOT, split, out)
                 if split == "gate":
                     rec["gate_queries"] += 1
+                if rec[split].get("failure") == "resource":
+                    print(f"{split:<6} a resource failure; retrying once", flush=True)
+                    rec[split] = evaluate(ROOT, split, out)
+                    if split == "gate":
+                        rec["gate_queries"] += 1
                 if not rec[split]["valid"]:
                     break
+    failed = next((s for s in ("dev", "gate") if s in rec and not rec[s]["valid"]), None)
+    if failed:
+        rec.update(failure=rec[failed].get("failure") if rec[failed].get("failure") in FAILURES else "contract",
+                   stage=rec[failed].get("stage") or failed)
     if a.prior:
         a.prior.write_text(json.dumps({**{s: rec[s] for s in ("dev", "gate") if s in rec},
-                                       "measure_key": rec["measure_key"]}))
+                                       "measure_key": rec["measure_key"], "failure": rec.get("failure")}))
     seal(rec)
     for split in ("dev", "gate"):
         if split in rec:
@@ -555,7 +565,6 @@ def cmd_judge(a):
         die(f"the evaluation modified tracked files, so its score does not count:\n{dirty}")
     rec["merged"] = git("rev-parse", "HEAD")
     gain = task_conf(ROOT)["min_gain"]
-    failed = next((s for s in ("dev", "gate") if s in rec and not rec[s]["valid"]), None)
     if failed:
         rec.update(verdict="rejected", reason=f"{failed} invalid: {'; '.join(rec[failed]['reasons'])}")
     elif b and rec["gate"]["score"] < b["gate"]["score"] * (1 + gain):
