@@ -1,5 +1,6 @@
 """Frozen judge. Writes {score, valid, reasons, metrics, seconds}. Exit code 0 means "judged", also when invalid."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -198,9 +199,21 @@ class Refs(dict):
             return
         try:
             self.file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self, indent=0, sort_keys=True) + "\n")
-            tmp.replace(self.file)
+            with open(self.file.with_name(self.file.name + ".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if self.file.exists():
+                    try:
+                        self.update({str(k): float(v) for k, v in json.loads(self.file.read_text()).items()})
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+                fd, tmp = tempfile.mkstemp(dir=self.file.parent, prefix=self.file.name + ".", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "w") as f:
+                        f.write(json.dumps(self, indent=0, sort_keys=True) + "\n")
+                    os.replace(tmp, self.file)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
         except OSError:
             pass
 

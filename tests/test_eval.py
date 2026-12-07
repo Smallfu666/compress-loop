@@ -228,6 +228,38 @@ def test_the_reference_nll_is_kept_between_dev_runs(tmp_path):
     assert m.calls == 4, "a different key must not reuse anything"
 
 
+def test_two_writers_of_the_reference_cache_keep_both_sets(tmp_path):
+    cache = tmp_path / "cache"
+    a, b = judge.Refs(cache, "k"), judge.Refs(cache, "k")
+    a["a_austen"], b["b_shelley"] = 1.0, 2.0
+    a.save()
+    b.save()
+    assert json.loads((cache / "k.json").read_text()) == {"a_austen": 1.0, "b_shelley": 2.0}
+
+
+def test_concurrent_reference_cache_writers_do_not_lose_entries(tmp_path):
+    cache = tmp_path / "cache"
+    script = ("import sys, time\n"
+              f"sys.path.insert(0, {str(ROOT / 'task')!r})\n"
+              "import eval as judge\n"
+              "r = judge.Refs(sys.argv[2], 'k')\n"
+              "r.update({f'{sys.argv[1]}{i}': float(i) for i in range(20)})\n"
+              "time.sleep(0.3)\n"
+              "r.save()\n")
+    procs = [subprocess.Popen([sys.executable, "-c", script, tag, str(cache)]) for tag in ("a", "b", "c")]
+    bad_reads = 0
+    while any(p.poll() is None for p in procs):
+        try:
+            json.loads((cache / "k.json").read_text())
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            bad_reads += 1
+    assert [p.wait() for p in procs] == [0, 0, 0]
+    data = json.loads((cache / "k.json").read_text())
+    assert len(data) == 60 and not bad_reads, (len(data), bad_reads)
+
+
 def test_dev_reports_per_text_values_and_gate_does_not(tmp_path):
     sol = solution(tmp_path, "def encode(kv):\n    return _b(kv)\n" + LOAD)
     m = FakeModel()
