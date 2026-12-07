@@ -7,7 +7,9 @@ sys.dont_write_bytecode = True
 mode, solution, src, dst = sys.argv[1:]
 HERE = os.path.dirname(os.path.abspath(__file__))
 CWD = os.getcwd()
-sys.path[:] = [solution] + [p for p in sys.path if os.path.abspath(p or ".") not in (HERE, CWD)]
+sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") not in (HERE, CWD)]
+
+import numpy as np  # noqa: E402  (trusted: solution/ is not on sys.path yet, so a shadow numpy.py cannot run first)
 
 READ = tuple(os.path.realpath(p) for p in (CWD, solution, os.path.abspath(__file__), sys.base_prefix, sys.prefix)) + (
     "/proc", "/sys", "/dev", "/etc", "/usr", "/lib", "/lib64", "/opt")
@@ -56,6 +58,7 @@ def _hook(event, args):
 
 import numpy as np  # noqa: E402  (loaded before the hook so the hook cannot slow the interpreter down)
 
+sys.path.insert(0, solution)
 sys.addaudithook(_hook)
 try:
     codec = importlib.import_module("codec")
