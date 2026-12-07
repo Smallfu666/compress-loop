@@ -215,6 +215,17 @@ def test_a_repair_does_not_move_the_anchor_so_repairs_cannot_slide(team):
     assert on_main(team, "solution/score.txt") == "2.01"
 
 
+def test_a_repair_that_also_gains_is_a_landing_and_raises_the_anchor(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    break_main(team)
+    out = run(attempt(team, "bob", "two", {"solution/score.txt": "3.0"}, delete=["solution/broken.txt"]), "./x", "land")
+    assert "LANDED" in out and "also a repair" in out, out
+    break_main(team)
+    out = run(attempt(team, "bob", "three", {"solution/score.txt": "1.99"}, delete=["solution/broken.txt"]),
+              "./x", "land", ok=False)
+    assert "REJECTED" in out and "anchor 3.0000" in out, out
+
+
 def test_a_changed_test_unblocks_a_contract_rejection_without_a_stale_verdict(team):
     run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
     count = team / "count"

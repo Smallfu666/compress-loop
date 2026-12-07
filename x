@@ -615,15 +615,17 @@ def cmd_judge(a):
     elif repair and anchor is not None and rec["gate"]["score"] < anchor * (1 - gain):
         rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs anchor {anchor:.4f}; "
                                               f"a repair must stay within {anchor * (1 - gain):.4f}")
-    elif repair:
+    elif repair and anchor is not None and rec["gate"]["score"] < anchor * (1 + gain):
         rec.update(verdict="repair", repaired=main_tests["failed"],
                    reason=f"repair: main fails {', '.join(main_tests['failed'])}, this passes them; "
                           f"gate {rec['gate']['score']:.4f}")
-    elif b and rec["gate"]["score"] < b["gate"]["score"] * (1 + gain):
+    elif not repair and b and rec["gate"]["score"] < b["gate"]["score"] * (1 + gain):
         rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
                                               f"needs +{gain:.1%}")
     else:
-        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else 0:.4f} -> {rec['gate']['score']:.4f}")
+        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else anchor or 0:.4f} -> {rec['gate']['score']:.4f}"
+                                             + (f"; also a repair for {', '.join(main_tests['failed'])}"
+                                                if repair else ""))
     if rec["verdict"] == "rejected":
         push_record(ROOT, rec)
         print(f"REJECTED {rec['reason']}")
