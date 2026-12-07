@@ -1,4 +1,5 @@
 """The judge must accept a faithful codec and refuse broken ones. Uses the real model, about 1 minute on CPU."""
+import json
 import pathlib
 import subprocess
 import sys
@@ -126,6 +127,76 @@ def test_the_quality_limit_is_compared_at_full_precision(tmp_path, got, valid):
 def test_a_worst_text_over_its_limit_is_reported_at_full_precision(tmp_path):
     reasons = judge.judge(["t0"], solution(tmp_path, ONES), FixedNLL(0.0, 0.050004), names=["a"])[2]
     assert len(reasons) == 2 and all("0.050004" in r for r in reasons), reasons
+
+
+BIG = ("import struct\n"
+       "def encode(kv):\n    return struct.pack('<5I', *kv.shape)\n"
+       "def decode(b):\n    return np.full(struct.unpack('<5I', b), 10.0, np.float32)\n")
+
+
+def run_main(monkeypatch, tmp_path, body, *extra, model=None):
+    """Run the real main() on one dev text with a model that needs no weights."""
+    sol = solution(tmp_path, body)
+    monkeypatch.setattr(judge, "Model", model or (lambda dev=None: FakeModel()))
+    out = tmp_path / "result.json"
+    monkeypatch.setattr(sys, "argv", ["task/eval.py", "--solution", str(sol), "--split", "dev", "--out",
+                                       str(out), "--item", "0", *extra])
+    judge.main()
+    return json.loads(out.read_text())
+
+
+def test_a_valid_result_has_no_failure_and_no_stage(monkeypatch, tmp_path):
+    r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    return _b(kv)\n" + LOAD)
+    assert r["valid"] is True and r["failure"] is None and r["stage"] is None, r
+
+
+def test_a_codec_that_raises_is_a_contract_failure_not_a_crash(monkeypatch, tmp_path):
+    r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    raise RuntimeError('boom')\ndef decode(b):\n    return None\n")
+    assert r["valid"] is False and r["failure"] == "contract" and r["stage"] == "encode", r
+    assert r["score"] is None and "boom" in r["reasons"][0]
+
+
+def test_a_codec_that_writes_no_output_is_a_contract_failure(monkeypatch, tmp_path):
+    r = run_main(monkeypatch, tmp_path, "import os\ndef encode(kv):\n    os._exit(0)\n")
+    assert r["valid"] is False and r["failure"] == "contract" and r["stage"] == "encode", r
+
+
+def test_a_decoder_that_writes_no_output_is_a_contract_failure(monkeypatch, tmp_path):
+    body = "import os\ndef encode(kv):\n    return b'x'\ndef decode(b):\n    os._exit(0)\n"
+    r = run_main(monkeypatch, tmp_path, body)
+    assert r["valid"] is False and r["failure"] == "contract" and r["stage"] == "decode", r
+
+
+def test_a_timeout_is_a_resource_failure(monkeypatch, tmp_path):
+    monkeypatch.setitem(judge.CONF, "max_seconds_per_item", 0.2)
+    body = "import time\ndef encode(kv):\n    time.sleep(5)\n    return b'x'\ndef decode(b):\n    return None\n"
+    r = run_main(monkeypatch, tmp_path, body)
+    assert r["valid"] is False and r["failure"] == "resource" and r["stage"] == "encode", r
+
+
+def test_a_memory_error_is_a_resource_failure(monkeypatch, tmp_path):
+    r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    raise MemoryError('no room')\ndef decode(b):\n    return None\n")
+    assert r["valid"] is False and r["failure"] == "resource" and r["stage"] == "encode", r
+
+
+def test_quality_over_the_limit_is_an_algorithmic_failure(monkeypatch, tmp_path):
+    r = run_main(monkeypatch, tmp_path, BIG)
+    assert r["valid"] is False and r["failure"] == "algorithmic" and r["stage"] == "quality", r
+    assert r["score"] is None and r["metrics"]["score_if_valid"] > 0
+
+
+def test_an_evaluator_error_still_fails_loudly(monkeypatch, tmp_path):
+    def broken(dev=None):
+        raise RuntimeError("the model broke")
+    with pytest.raises(RuntimeError, match="the model broke"):
+        run_main(monkeypatch, tmp_path, "def encode(kv):\n    return _b(kv)\n" + LOAD, model=broken)
+    assert not (tmp_path / "result.json").exists()
+
+
+def test_every_failure_is_one_of_the_documented_kinds(monkeypatch, tmp_path):
+    kinds = {None, "algorithmic", "contract", "infrastructure", "resource", "inconclusive"}
+    r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    raise RuntimeError('boom')\ndef decode(b):\n    return None\n")
+    assert r["failure"] in kinds
 
 
 def test_the_reference_nll_is_kept_between_dev_runs(tmp_path):

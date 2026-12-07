@@ -18,6 +18,14 @@ THREAD_LIMITS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "
                  "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS")
 
 
+class Invalid(ValueError):
+    """A failure the candidate can cause: a result with `failure` and `stage`, not a crash of the judge."""
+
+    def __init__(self, failure, stage, message):
+        super().__init__(message)
+        self.failure, self.stage = failure, stage
+
+
 def counted(sol):
     """The files of `sol` that are counted and shipped: exactly what a commit of it would carry.
 
@@ -37,7 +45,7 @@ def counted(sol):
     for name in sorted(names):
         path = sol / name
         if path.is_symlink():
-            raise ValueError(f"symlink in solution/: {name}")
+            raise Invalid("contract", "size", f"symlink in solution/: {name}")
         if path.is_file():
             out.append(name)
     return out
@@ -83,9 +91,14 @@ def run_half(mode, sol, src, dst, cwd):
         p = subprocess.run([sys.executable, str(HERE / "run_codec.py"), mode, str(cwd / "sol"), str(src), str(dst)],
                            cwd=cwd, env=env, capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
-        raise ValueError(f"{mode} took longer than {limit} s")
+        raise Invalid("resource", mode, f"{mode} took longer than {limit} s")
     if p.returncode:
-        raise ValueError(f"{mode} failed: {(p.stderr.strip().splitlines() or ['no message'])[-1][:200]}")
+        last = (p.stderr.strip().splitlines() or ["no message"])[-1][:200]
+        if p.returncode in (44, -9):  # 44 is run_codec's MemoryError exit, -9 is SIGKILL by the OOM killer
+            raise Invalid("resource", mode, f"{mode} ran out of memory: {last}")
+        if p.returncode in (42, 43) or p.returncode < 0:
+            raise Invalid("contract", mode, f"{mode} failed: {last}")
+        raise RuntimeError(f"{mode} child failed with rc={p.returncode}: {last}")
     return time.monotonic() - t0
 
 
@@ -96,15 +109,21 @@ def roundtrip(kv, sol):
             (d / sub).mkdir()
         np.save(d / "enc/in.npy", kv)
         te = run_half("encode", sol, d / "enc/in.npy", d / "enc/blob", d / "enc")
-        size = (d / "enc/blob").stat().st_size
+        try:
+            size = (d / "enc/blob").stat().st_size
+        except OSError:
+            raise Invalid("contract", "encode", "encode wrote no output file")
         shutil.move(d / "enc/blob", d / "dec/blob")
         shutil.rmtree(d / "enc")
         td = run_half("decode", sol, d / "dec/blob", d / "dec/out.npy", d / "dec")
-        out = np.load(d / "dec/out.npy")
+        try:
+            out = np.load(d / "dec/out.npy")
+        except Exception as e:
+            raise Invalid("contract", "decode", f"decode wrote no readable output: {e}")
     if out.shape != kv.shape:
-        raise ValueError(f"decoded shape {out.shape}, expected {kv.shape}")
+        raise Invalid("contract", "decode", f"decoded shape {out.shape}, expected {kv.shape}")
     if not np.isfinite(out).all():
-        raise ValueError("decoded cache has NaN or Inf")
+        raise Invalid("contract", "decode", "decoded cache has NaN or Inf")
     return out, size, te, td
 
 
@@ -216,7 +235,7 @@ def select(paths, item):
 def judge(texts, sol, model, names=None, refs=None):
     code, data = solution_bytes(sol)
     if code > CONF["max_code_bytes"]:
-        raise ValueError(f"solution code is {code} bytes, limit {CONF['max_code_bytes']}")
+        raise Invalid("contract", "size", f"solution code is {code} bytes, limit {CONF['max_code_bytes']}")
     raw = packed = 0
     dnll, te, td, items = [], [], [], []
     for i, text in enumerate(texts):
@@ -231,7 +250,7 @@ def judge(texts, sol, model, names=None, refs=None):
             ref = model.nll(ids, kv)
         got = model.nll(ids, out)
         if not (np.isfinite(ref) and np.isfinite(got) and np.isfinite(got - ref)):
-            raise ValueError(f"NLL is not finite (reference {ref}, decoded {got})")
+            raise Invalid("contract", "quality", f"NLL is not finite (reference {ref}, decoded {got})")
         dnll.append(got - ref)
         te.append(e)
         td.append(d)
@@ -273,18 +292,22 @@ def main():
         raise RuntimeError(f"no texts for split {a.split}")
     refs = Refs(a.refcache, cache_key(a.split)) if a.refcache is not None else None
     model = Model()
+    failure = stage = None
     try:
         score, metrics, reasons = judge(texts, a.solution.resolve(), model,
                                         names=[p.stem for p in paths] if a.split == "dev" else None, refs=refs)
-    except ValueError as e:
+        if reasons:
+            failure, stage = "algorithmic", "quality"
+    except Invalid as e:
         score, metrics, reasons = None, {}, [str(e)]
+        failure, stage = e.failure, e.stage
     if refs is not None:
         refs.save()
     if reasons and score is not None:
         metrics["score_if_valid"] = round(score, 5)
         score = None
     res = dict(score=score, valid=not reasons, reasons=reasons, metrics=metrics, items=len(texts), split=a.split,
-               device=model.dev, seconds=round(time.monotonic() - t0, 1))
+               device=model.dev, seconds=round(time.monotonic() - t0, 1), failure=failure, stage=stage)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, indent=1, allow_nan=False) + "\n")
 
