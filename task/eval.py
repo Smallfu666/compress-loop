@@ -203,15 +203,17 @@ class Refs(dict):
             self.file.parent.mkdir(parents=True, exist_ok=True)
             with open(self.file.with_name(self.file.name + ".lock"), "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                merged = dict(self)
                 if self.file.exists():
                     try:
-                        self.update({str(k): float(v) for k, v in json.loads(self.file.read_text()).items()})
+                        merged = {**{str(k): float(v) for k, v in json.loads(self.file.read_text()).items()},
+                                  **merged}
                     except (ValueError, TypeError, AttributeError):
                         pass
                 fd, tmp = tempfile.mkstemp(dir=self.file.parent, prefix=self.file.name + ".", suffix=".tmp")
                 try:
                     with os.fdopen(fd, "w") as f:
-                        f.write(json.dumps(self, indent=0, sort_keys=True) + "\n")
+                        f.write(json.dumps(merged, indent=0, sort_keys=True) + "\n")
                     os.replace(tmp, self.file)
                 finally:
                     if os.path.exists(tmp):

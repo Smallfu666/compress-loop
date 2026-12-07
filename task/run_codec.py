@@ -10,7 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CWD = os.getcwd()
 sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") not in (HERE, CWD)]
 
-import numpy as np  # noqa: E402  (trusted: solution/ is not on sys.path yet, so a shadow numpy.py cannot run first)
+import numpy as np  # noqa: E402  (trusted, and loaded before the hook so the hook cannot slow the interpreter down)
 
 READ = tuple(os.path.realpath(p) for p in (CWD, solution, os.path.abspath(__file__), sys.base_prefix, sys.prefix)) + (
     "/proc", "/sys", "/dev", "/etc", "/usr", "/lib", "/lib64", "/opt")
@@ -57,8 +57,6 @@ def _hook(event, args):
         _deny(event)
 
 
-import numpy as np  # noqa: E402  (loaded before the hook so the hook cannot slow the interpreter down)
-
 sys.path.insert(0, solution)
 sys.addaudithook(_hook)
 
@@ -73,7 +71,7 @@ try:
     if mode == "encode":
         blob = codec.encode(np.load(src))
         if not isinstance(blob, (bytes, bytearray)):
-            _fail(42, "encode must return bytes")
+            raise TypeError("encode must return bytes")
         with open(dst, "wb") as f:
             f.write(blob)
     else:

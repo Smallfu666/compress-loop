@@ -229,6 +229,13 @@ def test_the_reference_nll_is_kept_between_dev_runs(tmp_path):
     assert m.calls == 4, "a different key must not reuse anything"
 
 
+def test_an_encoder_that_does_not_return_bytes_is_a_contract_failure(tmp_path):
+    body = "def encode(kv):\n    return 'x'\ndef decode(b):\n    return None\n"
+    with pytest.raises(judge.Invalid, match="encode must return bytes") as e:
+        judge.roundtrip(np.ones((2, 2, 1, 4, 8), np.float32), solution(tmp_path, body))
+    assert (e.value.failure, e.value.stage) == ("contract", "encode")
+
+
 def test_two_writers_of_the_reference_cache_keep_both_sets(tmp_path):
     cache = tmp_path / "cache"
     a, b = judge.Refs(cache, "k"), judge.Refs(cache, "k")
@@ -236,6 +243,16 @@ def test_two_writers_of_the_reference_cache_keep_both_sets(tmp_path):
     a.save()
     b.save()
     assert json.loads((cache / "k.json").read_text()) == {"a_austen": 1.0, "b_shelley": 2.0}
+
+
+def test_a_writer_keeps_its_fresh_value_over_the_older_one_it_read(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "k.json").write_text('{"a_austen": 1.0}')
+    refs = judge.Refs(cache, "k")
+    refs["a_austen"] = 2.0
+    refs.save()
+    assert json.loads((cache / "k.json").read_text()) == {"a_austen": 2.0}
 
 
 def test_concurrent_reference_cache_writers_do_not_lose_entries(tmp_path):
