@@ -68,6 +68,44 @@ def best(recs, task):
     return landed[-1] if landed else None
 
 
+FAILURES = ("algorithmic", "contract", "infrastructure", "resource", "inconclusive")
+
+
+def tree_hash(ref, path, cwd=ROOT):
+    """The tree object at `path` in `ref`: a fingerprint of every file under it."""
+    return git("rev-parse", f"{ref}:{path}", cwd=cwd, check=False).stdout.strip() or "none"
+
+
+def reusable(r):
+    """An infrastructure, resource or cancelled attempt may succeed next time: its numbers are not reused."""
+    return r.get("failure") not in ("infrastructure", "resource", "inconclusive")
+
+
+def earlier(recs, key):
+    """The dev and gate results of an earlier attempt that measured exactly the same thing."""
+    for r in reversed(recs):
+        if r.get("measure_key") == key and reusable(r):
+            return {s: r[s] for s in ("dev", "gate") if s in r}
+    return {}
+
+
+def already_answered(recs, key, elig):
+    """The earlier rejection this land would repeat, when the same rules would judge it the same way."""
+    for r in reversed(recs):
+        f = r.get("failure")
+        f = "contract" if f not in FAILURES and f is not None else f
+        if r.get("measure_key") != key or r.get("verdict") != "rejected" or not reusable(r):
+            continue
+        was = r.get("eligibility") or {}
+        if f == "algorithmic":
+            return r
+        if f == "contract" and was.get("tests") == elig["tests"]:
+            return r
+        if f is None and was == elig:
+            return r
+    return None
+
+
 def file_hash(path):
     """One file's content, by hash. A missing file is not the same as an empty one."""
     p = pathlib.Path(path)
@@ -443,10 +481,6 @@ def cmd_judge(a):
     main = git("rev-parse", "HEAD")
     rec = base_record(a.branch, a.sha, main, ROOT)
     recs = records(main)
-    same = [r for r in recs if r.get("sha") == a.sha and r.get("task") == rec["task"]
-            and r["verdict"] == "rejected"]
-    if same:
-        die(f"{a.sha[:12]} was already rejected on this task version ({same[-1]['reason']}); commit a change first")
     b = best(recs, rec["task"])
     main_tests = run_solution_tests(ROOT)
     if main_tests and main_tests["failed"]:
@@ -468,35 +502,48 @@ def cmd_judge(a):
                 f"a teammate's landing contains your change, so there is nothing to land. Drop this try and take "
                 f"another idea")
         die("nothing in solution/ changed")
+    repair = bool(main_tests and main_tests["failed"])
+    conf = task_conf(ROOT)
+    rec["measure_key"] = measure_key(ROOT, ROOT / "solution", rec["task"],
+                                     {"dev": judged_items(ROOT, "dev", None), "gate": "*"})
+    elig = {"tests": tree_hash("HEAD", "tests"), "best": b["id"] if b else None}
+    rec["eligibility"] = elig
+    same = already_answered(recs, rec["measure_key"], elig)
+    if same:
+        die(f"{rec['slug']} was already rejected on this task version with the same measurement "
+            f"({same.get('reason')}); commit a change first")
     tests = run_solution_tests(ROOT)
     if tests is not None:
         rec["tests"] = {"passed": tests["passed"], "failed": tests["failed"]}
         if tests["failed"]:
-            rec.update(verdict="rejected", reason="solution tests fail: " + ", ".join(tests["failed"]))
+            rec.update(verdict="rejected", failure="contract", stage="tests",
+                       reason="solution tests fail: " + ", ".join(tests["failed"]))
             push_record(ROOT, rec)
             print(f"REJECTED {rec['reason']}")
             sys.exit(4)
         print(f"tests  {tests['passed']} passed")
-    repair = bool(main_tests and main_tests["failed"])
-    conf = task_conf(ROOT)
     rec["solution"] = full("HEAD:solution")
-    rec["measure_key"] = measure_key(ROOT, ROOT / "solution", rec["task"],
-                                     {"dev": judged_items(ROOT, "dev", None), "gate": "*"})
-    key = {"solution": rec["solution"], "task": rec["task"], "judge": full("HEAD:x")}
     prior = json.loads(a.prior.read_text()) if a.prior and a.prior.exists() else {}
-    if prior.get("key") == key:
-        rec.update({s: prior[s] for s in ("dev", "gate") if s in prior})
-        print("reused the dev/gate scores of the previous attempt: same solution/, same task version, same judge")
-    else:
+    scores = earlier(recs, rec["measure_key"])
+    if not scores and prior.get("measure_key") == rec["measure_key"] and reusable(prior):
+        scores = {s: prior[s] for s in ("dev", "gate") if s in prior}
+    if scores:
+        rec.update(scores)
+        print("reused the dev/gate scores of an earlier attempt with the same measurement key")
+    todo = [s for s in ("dev", "gate") if s not in rec]
+    if "dev" in rec and not rec["dev"]["valid"]:
+        todo = []
+    if todo:
         with tempfile.TemporaryDirectory() as d:
-            for split in ("dev", "gate"):
+            for split in todo:
                 rec[split] = evaluate(ROOT, split, pathlib.Path(d) / f"{split}.json")
                 if split == "gate":
                     rec["gate_queries"] += 1
                 if not rec[split]["valid"]:
                     break
-        if a.prior:
-            a.prior.write_text(json.dumps({**{s: rec[s] for s in ("dev", "gate") if s in rec}, "key": key}))
+    if a.prior:
+        a.prior.write_text(json.dumps({**{s: rec[s] for s in ("dev", "gate") if s in rec},
+                                       "measure_key": rec["measure_key"]}))
     seal(rec)
     for split in ("dev", "gate"):
         if split in rec:

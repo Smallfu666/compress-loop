@@ -262,7 +262,7 @@ def test_a_drop_from_an_old_branch_keeps_a_teammates_newer_note(team):
     assert on_main(team, "notes/stale.md") == "bob's own\n"
 
 
-def test_the_idea_line_can_be_replaced_after_a_rejection(team):
+def test_a_replaced_idea_line_does_not_buy_another_judge_pass(team):
     run(attempt(team, "ann", "first", {"solution/score.txt": "2.0"}), "./x", "land")
     wt = attempt(team, "bob", "knob", {"solution/score.txt": "1.5"})
     run(wt, "./x", "land", ok=False)
@@ -271,8 +271,9 @@ def test_the_idea_line_can_be_replaced_after_a_rejection(team):
     run(wt, "git", "push", "-q", "origin", "HEAD")
     open_line = [ln for ln in run(team / "ann", "./x", "board").splitlines() if "try/bob/knob" in ln]
     assert open_line and "knob 8 -> 12 with the same layout" in open_line[0], open_line
-    run(wt, "./x", "land", ok=False)
-    assert [r for r in records(team) if r["slug"] == "knob"][-1]["idea"] == "knob 8 -> 12 with the same layout"
+    out = run(wt, "./x", "land", ok=False)
+    assert "already rejected" in out and "1.5000" in out, out
+    assert [r for r in records(team) if r["slug"] == "knob"][-1]["idea"] == "idea of knob"
 
 
 def test_the_judge_never_reads_the_reference_cache(team):
@@ -338,3 +339,58 @@ def test_record_names_do_not_collide_within_one_second(team):
     head = run(team / "ann", "git", "rev-parse", "HEAD").strip()
     recs = [xmod.base_record("try/ann/same", head, head, team / "ann") for _ in range(5)]
     assert len({r["id"] for r in recs}) == 5 and len({r["attempt"] for r in recs}) == 5
+
+
+def test_a_second_land_of_the_same_measurement_is_refused_without_scoring(team):
+    run(attempt(team, "ann", "first", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "knob", {"solution/score.txt": "1.5"})
+    assert "REJECTED" in run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert count.read_text().split() == ["dev", "gate"]
+    run(wt, "git", "commit", "-q", "--allow-empty", "-m", "an empty commit is not a change")
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already rejected" in out and "commit a change first" in out, out
+    (wt / "notes").mkdir(exist_ok=True)
+    (wt / "notes/why.md").write_text("only a note\n")
+    run(wt, "git", "add", "notes/why.md")
+    run(wt, "git", "commit", "-q", "-m", "only a note")
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already rejected" in out, out
+    assert count.read_text().split() == ["dev", "gate"], count.read_text()
+    assert len([r for r in records(team) if r["slug"] == "knob"]) == 1
+
+
+def test_a_person_revert_makes_an_old_rejection_land_without_a_second_gate_query(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "same-measurement", {"solution/score.txt": "1.0"})
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "REJECTED" in out and "needs +1.0%" in out, out
+    landing = run(team / "hub.git", "git", "log", "--first-parent", "--merges", "-1", "--format=%H", "main").strip()
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    run(team / "ann", "git", "revert", "--no-edit", "-m", "1", landing)
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
+    assert "reused" in out and "LANDED" in out, out
+    assert count.read_text().split() == ["dev", "gate"], count.read_text()
+    rec = [r for r in records(team) if r["slug"] == "same-measurement"][-1]
+    assert rec["verdict"] == "landed" and rec["gate_queries"] == 0, rec
+
+
+def test_a_changed_lock_is_a_different_measurement(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "worse", {"solution/score.txt": "1.5"})
+    run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert count.read_text().split() == ["dev", "gate"]
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    lock = (team / "ann/uv.lock").read_text()
+    (team / "ann/uv.lock").write_text(lock + "# a different lock\n")
+    run(team / "ann", "git", "commit", "-qam", "a person changes the lock")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already rejected" not in out, out
+    assert count.read_text().split() == ["dev", "gate", "dev", "gate"], (count.read_text(), out)
+    assert len({r["measure_key"] for r in records(team) if r["slug"] == "worse"}) == 2
