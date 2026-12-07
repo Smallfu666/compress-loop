@@ -193,6 +193,19 @@ def test_an_evaluator_error_still_fails_loudly(monkeypatch, tmp_path):
     assert not (tmp_path / "result.json").exists()
 
 
+def test_the_code_size_is_checked_before_the_model(monkeypatch, tmp_path):
+    def no_model(dev=None):
+        pytest.fail("the model was loaded before the size check")
+    monkeypatch.setattr(judge, "Model", no_model)
+    sol = solution(tmp_path, "x = 1\n" + "#" * 200_001 + "\n")
+    out = tmp_path / "result.json"
+    monkeypatch.setattr(sys, "argv", ["task/eval.py", "--solution", str(sol), "--split", "dev", "--out", str(out)])
+    judge.main()
+    r = json.loads(out.read_text())
+    assert r["valid"] is False and r["failure"] == "contract" and r["stage"] == "size", r
+    assert r["device"] is None, "no model, so no device was used"
+
+
 def test_every_failure_is_one_of_the_documented_kinds(monkeypatch, tmp_path):
     kinds = {None, "algorithmic", "contract", "infrastructure", "resource", "inconclusive"}
     r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    raise RuntimeError('boom')\ndef decode(b):\n    return None\n")

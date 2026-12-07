@@ -291,10 +291,15 @@ def main():
     if not texts:
         raise RuntimeError(f"no texts for split {a.split}")
     refs = Refs(a.refcache, cache_key(a.split)) if a.refcache is not None else None
-    model = Model()
+    sol = a.solution.resolve()
+    model = None
     failure = stage = None
     try:
-        score, metrics, reasons = judge(texts, a.solution.resolve(), model,
+        code, _ = solution_bytes(sol)  # before the model: a size failure needs no weights
+        if code > CONF["max_code_bytes"]:
+            raise Invalid("contract", "size", f"solution code is {code} bytes, limit {CONF['max_code_bytes']}")
+        model = Model()
+        score, metrics, reasons = judge(texts, sol, model,
                                         names=[p.stem for p in paths] if a.split == "dev" else None, refs=refs)
         if reasons:
             failure, stage = "algorithmic", "quality"
@@ -307,7 +312,8 @@ def main():
         metrics["score_if_valid"] = round(score, 5)
         score = None
     res = dict(score=score, valid=not reasons, reasons=reasons, metrics=metrics, items=len(texts), split=a.split,
-               device=model.dev, seconds=round(time.monotonic() - t0, 1), failure=failure, stage=stage)
+               device=model.dev if model else None, seconds=round(time.monotonic() - t0, 1), failure=failure,
+               stage=stage)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, indent=1, allow_nan=False) + "\n")
 
