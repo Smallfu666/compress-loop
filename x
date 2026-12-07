@@ -55,17 +55,54 @@ def task_conf(root):
     return json.loads((root / "task/task.json").read_text())
 
 
-def records(ref="origin/main", cwd=ROOT):
+def solution_tree(commit, cwd=ROOT):
+    """The solution/ a commit carries, by tree object."""
+    return git("rev-parse", f"{commit}:solution", cwd=cwd, check=False).stdout.strip()
+
+
+def added_at(ref, cwd=ROOT):
+    """The first-parent commit that added each record still on `ref`, and its place in that history."""
+    present = {pathlib.Path(n).stem for n in
+               git("ls-tree", "--name-only", ref, "results/", cwd=cwd).splitlines() if n.endswith(".json")}
+    where, pos, commit = {}, -1, ""
+    for line in git("log", "--first-parent", "--reverse", "--format=%H", "--name-status", "--diff-filter=A",
+                    "--diff-merges=first-parent", ref, "--", "results/", cwd=cwd).splitlines():
+        if re.fullmatch(r"[0-9a-f]{40}", line):
+            pos, commit = pos + 1, line
+        elif line.startswith("A\t") and pathlib.Path(line[2:]).stem in present:
+            where[pathlib.Path(line[2:]).stem] = (pos, commit)
+    return where
+
+
+def history(ref="origin/main", cwd=ROOT):
+    """Every record still on `ref` with the commit that added it, oldest first along main's first-parent history.
+
+    The order is the history's, not a record's `time`: three machines' clocks do not decide the best.
+    """
+    where = added_at(ref, cwd)
     out = []
     for name in git("ls-tree", "--name-only", ref, "results/", cwd=cwd).splitlines():
         if name.endswith(".json"):
-            out.append(json.loads(git("show", f"{ref}:{name}", cwd=cwd)))
-    return sorted(out, key=lambda r: r["time"])
+            pos, commit = where.get(pathlib.Path(name).stem, (-1, ""))
+            out.append((pos, commit, json.loads(git("show", f"{ref}:{name}", cwd=cwd))))
+    return [(commit, rec) for _, commit, rec in sorted(out, key=lambda r: r[0])]
 
 
-def best(recs, task):
-    landed = [r for r in recs if r["verdict"] in ("landed", "repair") and r["task"] == task]
-    return landed[-1] if landed else None
+def standing(hist, task, solution):
+    """The best record for `solution` on this task version, and the anchor a repair is measured against.
+
+    The anchor is the highest landing still on main: a repair does not raise it and a revert takes its record
+    off main, so a repair and a landing in turn cannot walk the score down.
+    """
+    scored = [(c, r) for c, r in hist if r.get("task") == task and r.get("verdict") in ("landed", "repair")]
+    gates = [(r.get("gate") or {}).get("score") for _, r in scored if r["verdict"] == "landed"]
+    match = [r for c, r in scored if solution_tree(c) == solution]
+    return (match[-1] if match else None), max([g for g in gates if g is not None], default=None)
+
+
+def orphaned(hist, task, b):
+    """This task version has scores but main's solution/ is none of them: a person has to say what the best is."""
+    return b is None and any(r.get("task") == task and r.get("verdict") in ("landed", "repair") for _, r in hist)
 
 
 FAILURES = ("algorithmic", "contract", "infrastructure", "resource", "inconclusive")
@@ -81,17 +118,17 @@ def reusable(r):
     return r.get("failure") not in ("infrastructure", "resource", "inconclusive")
 
 
-def earlier(recs, key):
+def earlier(hist, key):
     """The dev and gate results of an earlier attempt that measured exactly the same thing."""
-    for r in reversed(recs):
+    for _, r in reversed(hist):
         if r.get("measure_key") == key and reusable(r):
             return {s: r[s] for s in ("dev", "gate") if s in r}
     return {}
 
 
-def already_answered(recs, key, elig):
+def already_answered(hist, key, elig):
     """The earlier rejection this land would repeat, when the same rules would judge it the same way."""
-    for r in reversed(recs):
+    for _, r in reversed(hist):
         f = r.get("failure")
         f = "contract" if f not in FAILURES and f is not None else f
         if r.get("measure_key") != key or r.get("verdict") != "rejected" or not reusable(r):
@@ -262,7 +299,8 @@ def cmd_eval(a):
     runs.mkdir(exist_ok=True)
     out = runs / f"{now():%Y%m%dT%H%M%S}-{git('rev-parse', '--short', 'HEAD')}.json"
     task = task_hash("origin/main")
-    b = best(records(), task)
+    hist = history()
+    b, _ = standing(hist, task, solution_tree("origin/main"))
     extra = ["--item", a.one] if a.one else []
     solution = "solution"
     if a.solution:
@@ -288,10 +326,13 @@ def cmd_eval(a):
           f"{task[:10]}, measure {key[:10]}")
     if b:
         print(f"main   gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})  at {short('origin/main')}")
-        if not a.solution and b.get("solution") == full("HEAD:solution") == full("origin/main:solution"):
+        if not a.solution and solution_tree("HEAD") == solution_tree("origin/main"):
             print("x: this solution/ is already the best on main; a land of it changes nothing.", file=sys.stderr)
     else:
         print(f"main   no landed record on this task version yet  at {short('origin/main')}")
+        if orphaned(hist, task, b):
+            print("x: main's solution/ matches no landed record on this task version; a person has to look at it",
+                  file=sys.stderr)
     dirty = git("status", "--porcelain", "--untracked-files=all", check=False).stdout.splitlines()
     if dirty:
         print(f"x: uncommitted changes ({len(dirty)} files); land will refuse this tree, so this number is not landable",
@@ -480,11 +521,12 @@ def cmd_judge(a):
     """Runs from main's checkout. Merges the candidate, scores the merged tree, then lands or rejects it."""
     main = git("rev-parse", "HEAD")
     rec = base_record(a.branch, a.sha, main, ROOT)
-    recs = records(main)
-    b = best(recs, rec["task"])
+    hist = history(main)
     main_tests = run_solution_tests(ROOT)
-    if main_tests and main_tests["failed"]:
+    repair = bool(main_tests and main_tests["failed"])
+    if repair:
         print(f"main   tests failing: {', '.join(main_tests['failed'])}")
+    b, anchor = standing(hist, rec["task"], solution_tree(main))
     merged = git("merge", "-q", "--no-ff", "-m", f"land {rec['slug']}", a.sha, check=False)
     if merged.returncode:
         files = git("diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
@@ -496,19 +538,22 @@ def cmd_judge(a):
     outside = [p for p in changed if not p.startswith(EDITABLE)]
     if outside:
         die(f"a try may only change {', '.join(EDITABLE)}; it also changes: {', '.join(outside)}")
-    if not any(p.startswith("solution/") for p in changed) and b:
-        if b.get("solution") == full("HEAD:solution"):
+    if orphaned(hist, rec["task"], b) and not repair:
+        die("main's solution/ matches no landed record on this task version (a revert or a hand edit left it "
+            "without one), so there is no best to compare with. Nothing was scored: a person has to say which "
+            "record is the best, or land a baseline again", 3)
+    if not any(p.startswith("solution/") for p in changed):
+        if b:
             die(f"solution/ is already the best on main ({b['slug']} by {b['who']}, gate {b['gate']['score']:.4f}); "
                 f"a teammate's landing contains your change, so there is nothing to land. Drop this try and take "
                 f"another idea")
         die("nothing in solution/ changed")
-    repair = bool(main_tests and main_tests["failed"])
     conf = task_conf(ROOT)
     rec["measure_key"] = measure_key(ROOT, ROOT / "solution", rec["task"],
                                      {"dev": judged_items(ROOT, "dev", None), "gate": "*"})
-    elig = {"tests": tree_hash("HEAD", "tests"), "best": b["id"] if b else None}
+    elig = {"tests": tree_hash("HEAD", "tests"), "best": b["id"] if b else None, "anchor": anchor, "repair": repair}
     rec["eligibility"] = elig
-    same = already_answered(recs, rec["measure_key"], elig)
+    same = already_answered(hist, rec["measure_key"], elig)
     if same:
         die(f"{rec['slug']} was already rejected on this task version with the same measurement "
             f"({same.get('reason')}); commit a change first")
@@ -524,7 +569,7 @@ def cmd_judge(a):
         print(f"tests  {tests['passed']} passed")
     rec["solution"] = full("HEAD:solution")
     prior = json.loads(a.prior.read_text()) if a.prior and a.prior.exists() else {}
-    scores = earlier(recs, rec["measure_key"])
+    scores = earlier(hist, rec["measure_key"])
     if not scores and prior.get("measure_key") == rec["measure_key"] and reusable(prior):
         scores = {s: prior[s] for s in ("dev", "gate") if s in prior}
     if scores:
@@ -567,19 +612,18 @@ def cmd_judge(a):
     gain = task_conf(ROOT)["min_gain"]
     if failed:
         rec.update(verdict="rejected", reason=f"{failed} invalid: {'; '.join(rec[failed]['reasons'])}")
+    elif repair and anchor is not None and rec["gate"]["score"] < anchor * (1 - gain):
+        rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs anchor {anchor:.4f}; "
+                                              f"a repair must stay within {anchor * (1 - gain):.4f}")
+    elif repair:
+        rec.update(verdict="repair", repaired=main_tests["failed"],
+                   reason=f"repair: main fails {', '.join(main_tests['failed'])}, this passes them; "
+                          f"gate {rec['gate']['score']:.4f}")
     elif b and rec["gate"]["score"] < b["gate"]["score"] * (1 + gain):
-        if repair and rec["gate"]["score"] >= b["gate"]["score"] * (1 - gain):
-            rec.update(verdict="repair", repaired=main_tests["failed"],
-                       reason=f"repair: main fails {', '.join(main_tests['failed'])}, this passes them; "
-                              f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}")
-        else:
-            rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
-                                                  f"needs +{gain:.1%}" + (f"; a repair must stay within "
-                                                  f"{b['gate']['score'] * (1 - gain):.4f}" if repair else ""))
+        rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {b['gate']['score']:.4f}, "
+                                              f"needs +{gain:.1%}")
     else:
-        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else 0:.4f} -> {rec['gate']['score']:.4f}"
-                                             + (f"; also a repair for {', '.join(main_tests['failed'])}"
-                                                if repair else ""))
+        rec.update(verdict="landed", reason=f"gate {b['gate']['score'] if b else 0:.4f} -> {rec['gate']['score']:.4f}")
     if rec["verdict"] == "rejected":
         push_record(ROOT, rec)
         print(f"REJECTED {rec['reason']}")
@@ -602,8 +646,12 @@ def cmd_drop(a):
 
 def cmd_board(a):
     git("fetch", "-q", "--prune", "origin")
-    recs, task = records(), task_hash("origin/main")
-    b = best(recs, task)
+    hist, task = history(), task_hash("origin/main")
+    recs = [rec for _, rec in hist]
+    b, _ = standing(hist, task, solution_tree("origin/main"))
+    if orphaned(hist, task, b):
+        print("x: main's solution/ matches no landed record on this task version; a person has to look at it",
+              file=sys.stderr)
     print(f"task {task[:10]}  best " + (f"gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})" if b else "none yet"))
     closed = {r["branch"] for r in recs if r["verdict"] in ("landed", "repair", "dropped")}
     print("\nopen tries (read before you start something):")
@@ -620,7 +668,8 @@ def cmd_board(a):
     notes = set(git("ls-tree", "-r", "--name-only", "origin/main", "notes/").splitlines())
     for r in reversed(recs[-a.n:]):
         old = "" if r["task"] == task else "  [older task version, not comparable]"
-        print(f"  {r['time'][5:16]}  {r['verdict']:<8} {r['slug']} ({r['who']}): {r['reason']}{old}\n{'':16}idea: {r['idea']}")
+        print(f"  {r['time'][5:16]}  {r['verdict']:<8} {r['slug']} ({r['who']}): {r['reason']}{old}"
+              f"\n{'':16}idea: {r.get('idea', '')}")
         if f"notes/{r['slug']}.md" in notes:
             print(f"{'':16}notes/{r['slug']}.md")
 

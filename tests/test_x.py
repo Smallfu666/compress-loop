@@ -371,11 +371,13 @@ def test_a_second_land_of_the_same_measurement_is_refused_without_scoring(team):
 
 
 def test_a_person_revert_makes_an_old_rejection_land_without_a_second_gate_query(team):
-    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
     count = team / "count"
-    wt = attempt(team, "bob", "same-measurement", {"solution/score.txt": "1.0"})
+    wt = attempt(team, "bob", "same-measurement", {"solution/score.txt": "2.1", "solution/add/b.txt": "0.0\n"})
+    run(attempt(team, "ann", "two", {"solution/score.txt": "2.1"}), "./x", "land")
     out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
     assert "REJECTED" in out and "needs +1.0%" in out, out
+    assert count.read_text().split() == ["dev", "gate"], count.read_text()
     landing = run(team / "hub.git", "git", "log", "--first-parent", "--merges", "-1", "--format=%H", "main").strip()
     run(team / "ann", "git", "fetch", "-q")
     run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")

@@ -10,11 +10,13 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FAKE_EVAL = """
-import argparse, json, pathlib
+import argparse, json, os, pathlib
 ap = argparse.ArgumentParser()
 for o in ("--solution", "--split", "--out"): ap.add_argument(o)
 ap.add_argument("--item"); ap.add_argument("--refcache")
 a = ap.parse_args()
+if os.environ.get("X_TEST_COUNT"):
+    open(os.environ["X_TEST_COUNT"], "a").write(a.split + "\\n")
 s = float(pathlib.Path(a.solution, "score.txt").read_text())
 pathlib.Path(a.out).write_text(json.dumps(dict(score=s, valid=s > 0, reasons=[] if s > 0 else ["bad"], metrics={})))
 """
@@ -193,3 +195,41 @@ def test_restoring_the_best_solution_is_a_repair_not_a_no_op(team):
     assert "LANDED" in out and "repair" in out.lower(), out
     assert not (team / "hub.git/solution/broken.txt").exists()
     assert [r for r in records(team) if r["slug"] == "restore"][0]["verdict"] == "repair"
+
+
+def test_a_repair_does_not_move_the_anchor_so_repairs_cannot_slide(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    break_main(team)
+    out = run(attempt(team, "bob", "two", {"solution/score.txt": "1.99"}, delete=["solution/broken.txt"]),
+              "./x", "land")
+    assert "repair" in out.lower(), out
+    assert "LANDED" in run(attempt(team, "ann", "three", {"solution/score.txt": "2.02"}), "./x", "land")
+    break_main(team)
+    out = run(attempt(team, "bob", "four", {"solution/score.txt": "2.01"}, delete=["solution/broken.txt"]),
+              "./x", "land")
+    assert "repair" in out.lower(), out
+    break_main(team)
+    out = run(attempt(team, "bob", "five", {"solution/score.txt": "1.995"}, delete=["solution/broken.txt"]),
+              "./x", "land", ok=False)
+    assert "REJECTED" in out and "anchor 2.0200" in out and "must stay within 1.9998" in out, out
+    assert on_main(team, "solution/score.txt") == "2.01"
+
+
+def test_a_changed_test_unblocks_a_contract_rejection_without_a_stale_verdict(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "breaks-it", {"solution/score.txt": "9.0", "solution/broken.txt": "x\n"})
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "REJECTED" in out and "test_the_codec_works_on_a_small_cache" in out, out
+    assert not count.exists(), "a failing test must stop the land before it scores"
+    rec = [r for r in records(team) if r["slug"] == "breaks-it"][0]
+    assert rec["failure"] == "contract" and rec["stage"] == "tests", rec
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    (team / "ann/tests/test_contract.py").unlink()
+    run(team / "ann", "git", "add", "-A")
+    run(team / "ann", "git", "commit", "-qm", "a person drops the test")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
+    assert "already rejected" not in out and "LANDED" in out, out
+    assert count.read_text().split() == ["dev", "gate"], count.read_text()
