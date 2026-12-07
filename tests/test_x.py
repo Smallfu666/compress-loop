@@ -1,4 +1,7 @@
 """The landing rules, on throwaway clones with a fake evaluator that reads solution/score.txt."""
+import datetime as dt
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
@@ -340,15 +343,14 @@ def test_a_record_carries_the_v2_fields(team):
 
 
 def test_record_names_do_not_collide_within_one_second(team):
-    import importlib.machinery
-    import importlib.util
-
     loader = importlib.machinery.SourceFileLoader("xmod", str(ROOT / "x"))
     xmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("xmod", loader))
     loader.exec_module(xmod)
+    xmod.now = lambda: dt.datetime(2026, 1, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
     head = run(team / "ann", "git", "rev-parse", "HEAD").strip()
     recs = [xmod.base_record("try/ann/same", head, head, team / "ann") for _ in range(5)]
     assert len({r["id"] for r in recs}) == 5 and len({r["attempt"] for r in recs}) == 5
+    assert all(r["id"].startswith(r["attempt"]) for r in recs)
 
 
 def test_a_second_land_of_the_same_measurement_is_refused_without_scoring(team):
