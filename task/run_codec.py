@@ -57,6 +57,7 @@ def _hook(event, args):
         _deny(event)
 
 
+open("started", "w").close()  # from here on any exit is the codec's, even os._exit
 sys.path.insert(0, solution)
 sys.addaudithook(_hook)
 

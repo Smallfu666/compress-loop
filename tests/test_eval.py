@@ -195,6 +195,11 @@ def test_an_unknown_child_exit_code_is_the_judge_s_own_error(monkeypatch, tmp_pa
         judge.run_half("encode", sol, work / "in.npy", work / "blob", work)
 
 
+def test_a_codec_that_exits_by_itself_is_a_contract_failure(monkeypatch, tmp_path):
+    r = run_main(monkeypatch, tmp_path, "import os\ndef encode(kv):\n    os._exit(7)\ndef decode(b):\n    return None\n")
+    assert r["valid"] is False and r["failure"] == "contract" and r["stage"] == "encode", r
+
+
 def test_a_memory_error_is_a_resource_failure(monkeypatch, tmp_path):
     r = run_main(monkeypatch, tmp_path, "def encode(kv):\n    raise MemoryError('no room')\ndef decode(b):\n    return None\n")
     assert r["valid"] is False and r["failure"] == "resource" and r["stage"] == "encode", r

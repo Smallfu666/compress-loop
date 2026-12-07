@@ -97,7 +97,7 @@ def run_half(mode, sol, src, dst, cwd):
         last = (p.stderr.strip().splitlines() or ["no message"])[-1][:200]
         if p.returncode in (44, -9):  # 44 is run_codec's MemoryError exit, -9 is SIGKILL by the OOM killer
             raise Invalid("resource", mode, f"{mode} ran out of memory: {last}")
-        if p.returncode in (42, 43) or p.returncode < 0:
+        if p.returncode in (42, 43) or p.returncode < 0 or (cwd / "started").exists():
             raise Invalid("contract", mode, f"{mode} failed: {last}")
         raise RuntimeError(f"{mode} child failed with rc={p.returncode}: {last}")
     return time.monotonic() - t0
