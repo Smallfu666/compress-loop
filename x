@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -65,6 +66,54 @@ def records(ref="origin/main", cwd=ROOT):
 def best(recs, task):
     landed = [r for r in recs if r["verdict"] in ("landed", "repair") and r["task"] == task]
     return landed[-1] if landed else None
+
+
+def file_hash(path):
+    """One file's content, by hash. A missing file is not the same as an empty one."""
+    p = pathlib.Path(path)
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "none"
+
+
+def shipped(sol):
+    """The files eval.py copies into the sandbox: git's view when `sol` is in a repo, else the directory."""
+    sol = pathlib.Path(sol)
+    p = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=sol, check=False)
+    names = [n for n in p.stdout.split("\0") if n] if p.returncode == 0 else None
+    if names is None:
+        names = [str(q.relative_to(sol)) for q in sol.rglob("*") if "__pycache__" not in q.parts]
+    return sorted(n for n in names if (sol / n).is_file() or (sol / n).is_symlink())
+
+
+def judged_items(root, split, one):
+    """What a split judges: the dev texts `--one` picks; the gate's names are never listed."""
+    if split != "dev":
+        return "*"
+    names = sorted(p.stem for p in (root / "task/data/dev").glob("*.txt"))
+    if one is None:
+        return names
+    return [names[int(one)] if one.isdigit() and int(one) < len(names) else one]
+
+
+def measure_key(root, solution, task, judged):
+    """What a score depends on: the shipped files, the task and judge, the environment, and what is judged.
+
+    Read from the files themselves, so an uncommitted change or a solution/ outside the repo gets its own key.
+    """
+    sol = pathlib.Path(solution)
+    h = hashlib.sha256()
+    for name in shipped(sol):
+        p = sol / name
+        h.update(name.encode() + b"\0" + (os.readlink(p) if p.is_symlink() else file_hash(p)).encode() + b"\n")
+    h.update(json.dumps([task, file_hash(root / "x"), file_hash(root / "uv.lock"), file_hash(root / "pyproject.toml"),
+                         "nano4" if os.environ.get("X_EVAL_ON") == "nano4" else "local", judged],
+                        sort_keys=True).encode())
+    return h.hexdigest()[:32]
+
+
+def env_info(root):
+    """Where a measurement ran and against which environment."""
+    return {"on": "nano4" if os.environ.get("X_EVAL_ON") == "nano4" else "local",
+            "device": task_conf(root).get("device"), "lock": file_hash(root / "uv.lock")[:12]}
 
 
 def common_root():
@@ -188,14 +237,17 @@ def cmd_eval(a):
     else:
         cache = common_root() / ".runs/refcache"
         extra += ["--refcache", str(cache)]
+    key = measure_key(ROOT, solution, task, {"dev": judged_items(ROOT, "dev", a.one)})
     r = evaluate(ROOT, "dev", out, solution, extra)
+    out.write_text(json.dumps({**r, "measure_key": key}, indent=1, sort_keys=True, allow_nan=False) + "\n")
     print(f"dev    {fmt(r, task_conf(ROOT))}")
     if a.one:
         name = ((r.get("metrics") or {}).get("items_detail") or [{}])[0].get("text", a.one)
         print(f"one text: {name}; this ratio is that text's, not the board's score")
     if a.items:
         print_items(r, "dev")
-    print(f"scored HEAD {short('HEAD')} (solution {solution if a.solution else short('HEAD:solution')}) on task {task[:10]}")
+    print(f"scored HEAD {short('HEAD')} (solution {solution if a.solution else short('HEAD:solution')}) on task "
+          f"{task[:10]}, measure {key[:10]}")
     if b:
         print(f"main   gate {b['gate']['score']:.4f}  dev {b['dev']['score']:.4f}  {b['slug']} ({b['who']})  at {short('origin/main')}")
         if not a.solution and b.get("solution") == full("HEAD:solution") == full("origin/main:solution"):
@@ -267,9 +319,11 @@ def base_record(branch, sha, main, cwd):
     owner, slug = slug_branch(branch)
     ideas = git("log", "--format=%s", "--grep=^idea: ", f"{main}..{sha}", cwd=cwd).splitlines()
     t = now()
-    return dict(id=f"{t:%Y%m%dT%H%M%SZ}-{owner}-{slug}", time=t.isoformat(timespec="seconds"), who=owner, slug=slug,
-                branch=branch, sha=sha, main=main, task=task_hash(main, cwd),
-                idea=ideas[0].removeprefix("idea: ") if ideas else "")
+    attempt = f"{t:%Y%m%dT%H%M%S%f}-{secrets.token_hex(2)}"
+    return dict(v=2, id=f"{attempt}-{owner}-{slug}", attempt=attempt, time=t.isoformat(timespec="seconds"),
+                who=owner, slug=slug, branch=branch, sha=sha, main=main, task=task_hash(main, cwd),
+                idea=ideas[0].removeprefix("idea: ") if ideas else "", failure=None, stage=None,
+                measure_key=None, env=env_info(cwd), gate_queries=0)
 
 
 class MainWorktree:
@@ -426,6 +480,8 @@ def cmd_judge(a):
     repair = bool(main_tests and main_tests["failed"])
     conf = task_conf(ROOT)
     rec["solution"] = full("HEAD:solution")
+    rec["measure_key"] = measure_key(ROOT, ROOT / "solution", rec["task"],
+                                     {"dev": judged_items(ROOT, "dev", None), "gate": "*"})
     key = {"solution": rec["solution"], "task": rec["task"], "judge": full("HEAD:x")}
     prior = json.loads(a.prior.read_text()) if a.prior and a.prior.exists() else {}
     if prior.get("key") == key:
@@ -435,6 +491,8 @@ def cmd_judge(a):
         with tempfile.TemporaryDirectory() as d:
             for split in ("dev", "gate"):
                 rec[split] = evaluate(ROOT, split, pathlib.Path(d) / f"{split}.json")
+                if split == "gate":
+                    rec["gate_queries"] += 1
                 if not rec[split]["valid"]:
                     break
         if a.prior:

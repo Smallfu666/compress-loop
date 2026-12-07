@@ -295,3 +295,46 @@ def test_a_race_that_changed_the_task_is_scored_again(team):
     out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
     assert "LANDED" in out and "reused" not in out, out
     assert count.read_text().split() == ["dev", "gate", "dev", "gate"], count.read_text()
+
+
+def eval_key(wt, *args):
+    shutil.rmtree(wt / ".runs", ignore_errors=True)
+    run(wt, "./x", "eval", *args)
+    (f,) = list((wt / ".runs").glob("*.json"))
+    return json.loads(f.read_text())["measure_key"]
+
+
+def test_eval_records_the_measure_key_of_the_files_it_scores(team):
+    wt = attempt(team, "ann", "one", {"solution/score.txt": "2.0"})
+    plain = eval_key(wt)
+    assert plain, "the eval result carries no measure key"
+    first, second = eval_key(wt, "--one", "0"), eval_key(wt, "--one", "1")
+    assert len({plain, first, second}) == 3, (plain, first, second)
+    (wt / "solution/score.txt").write_text("2.5")
+    assert eval_key(wt) != plain, "an uncommitted change kept the key of the committed files"
+    elsewhere = team / "elsewhere"
+    elsewhere.mkdir(exist_ok=True)
+    (elsewhere / "codec.py").write_text("def encode(kv):\n    return b''\n")
+    (elsewhere / "score.txt").write_text("3.0")
+    assert eval_key(wt, "--solution", str(elsewhere)) != plain
+
+
+def test_a_record_carries_the_v2_fields(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    rec = [r for r in records(team) if r["slug"] == "one"][0]
+    assert rec["v"] == 2 and rec["attempt"] in rec["id"], rec
+    assert rec["measure_key"] and rec["gate_queries"] == 1, rec
+    assert rec["failure"] is None and rec["stage"] is None, rec
+    assert rec["env"]["on"] == "local" and rec["env"]["lock"], rec
+
+
+def test_record_names_do_not_collide_within_one_second(team):
+    import importlib.machinery
+    import importlib.util
+
+    loader = importlib.machinery.SourceFileLoader("xmod", str(ROOT / "x"))
+    xmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("xmod", loader))
+    loader.exec_module(xmod)
+    head = run(team / "ann", "git", "rev-parse", "HEAD").strip()
+    recs = [xmod.base_record("try/ann/same", head, head, team / "ann") for _ in range(5)]
+    assert len({r["id"] for r in recs}) == 5 and len({r["attempt"] for r in recs}) == 5
