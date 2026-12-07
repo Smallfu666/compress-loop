@@ -210,6 +210,42 @@ def decode(b):
         judge.roundtrip(KV, d)
 
 
+def test_a_shadow_numpy_never_runs_before_the_sandbox(tmp_path):
+    d = sol(tmp_path, LOSSY, {"numpy.py": "raise RuntimeError('solution/numpy.py ran before the hook')\n"})
+    out, size, _, _ = judge.roundtrip(KV, d)
+    assert np.array_equal(out, KV) and size > 0
+
+
+def test_a_codec_can_import_its_own_module(tmp_path):
+    code = '''
+import params
+
+def encode(kv):
+    return params.blob(kv)
+
+def decode(b):
+    return params.load(b)
+'''
+    extra = {"params.py": '''
+import io
+import numpy as np
+
+def blob(a):
+    f = io.BytesIO(); np.save(f, a); return f.getvalue()
+
+def load(b):
+    return np.load(io.BytesIO(b)).astype(np.float32)
+'''}
+    out, _, _, _ = judge.roundtrip(KV, sol(tmp_path, code, extra))
+    assert np.array_equal(out, KV)
+
+
+def test_a_solution_module_reading_outside_is_refused_at_import(tmp_path):
+    code = "import params\ndef encode(kv):\n    return b'x'\ndef decode(b):\n    return None\n"
+    gate = ROOT / "task/data/gate/a_melville.txt"
+    refused(tmp_path, code, "sandbox refused read .*a_melville", {"params.py": f"open({str(gate)!r}).read()\n"})
+
+
 def test_the_codec_sees_the_thread_limits(tmp_path, monkeypatch):
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         monkeypatch.setenv(var, "3")
