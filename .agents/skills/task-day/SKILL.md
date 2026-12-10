@@ -58,7 +58,8 @@ it silently.
 ## 5. The noise floor, then min_gain
 
 Score the *same* solution three times through the exact pipeline (same split, machine and command) and write the three
-numbers down. Set `min_gain` above their spread: `land` rejects a candidate unless gate is above `best × (1 + min_gain)`,
+numbers down. Before the new task is on main, `./x eval` refuses a tree whose `task/` differs from `origin/main` (prose
+aside), so run `task/eval.py --split dev` directly, or push the task first. Set `min_gain` above their spread: `land` rejects a candidate unless gate is above `best × (1 + min_gain)`,
 so a 0.3% floor with `min_gain` 0.5% is honest, and `min_gain` 0.5% over a 2% floor is noise farming. An
 improvement below the floor is a tie. If size is deterministic and only timing varies,
 the size floor is 0 and the time limit is what needs margin.
