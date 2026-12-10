@@ -38,6 +38,9 @@ pathlib.Path(a.out).write_text(json.dumps(res))
 """
 
 
+FILLED = "Ceiling: 16/4 = 4.0 at 4 bits\nDrop-if: mean dNLL above 0.01 on dev\n\n"
+
+
 def run(cwd, *cmd, ok=True, **env):
     p = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, env={**os.environ, **env})
     assert (p.returncode == 0) == ok, p.stdout + p.stderr
@@ -128,7 +131,7 @@ def test_second_lander_is_judged_on_the_new_main(team):
 
 
 def test_claims_drop_and_direct_push(team):
-    wt = attempt(team, "ann", "idea-one", {"solution/score.txt": "1.1"})
+    wt = attempt(team, "ann", "idea-one", {"solution/score.txt": "1.1", "notes/idea-one.md": FILLED})
     assert "already used" in run(team / "bob", "./x", "new", "idea-one", "same", ok=False)
     assert "idea of idea-one" in run(team / "bob", "./x", "board")
     run(wt, "./x", "drop", "entropy is already at the bound")
@@ -245,9 +248,9 @@ def test_eval_scores_one_text_or_a_codec_elsewhere(team):
 
 def test_a_dropped_try_leaves_its_notes_on_main(team):
     wt = attempt(team, "ann", "dead-end", {"solution/score.txt": "1.2",
-                                           "notes/dead-end.md": "the arithmetic says no\n"})
+                                           "notes/dead-end.md": FILLED + "the arithmetic says no\n"})
     run(wt, "./x", "drop", "2 bits costs 400x the limit")
-    assert on_main(team, "notes/dead-end.md") == "the arithmetic says no\n"
+    assert on_main(team, "notes/dead-end.md") == FILLED + "the arithmetic says no\n"
     board = run(team / "bob", "./x", "board")
     assert "2 bits costs 400x the limit" in board and "notes/dead-end.md" in board, board
     assert "try/ann/dead-end" not in board, board
@@ -255,11 +258,11 @@ def test_a_dropped_try_leaves_its_notes_on_main(team):
 
 def test_a_drop_from_an_old_branch_keeps_a_teammates_newer_note(team):
     run(attempt(team, "ann", "one", {"solution/score.txt": "2.0", "notes/shared.md": "old\n"}), "./x", "land")
-    stale = attempt(team, "bob", "stale", {"solution/score.txt": "1.2", "notes/stale.md": "bob's own\n"})
+    stale = attempt(team, "bob", "stale", {"solution/score.txt": "1.2", "notes/stale.md": FILLED + "bob's own\n"})
     run(attempt(team, "ann", "two", {"solution/score.txt": "3.0", "notes/shared.md": "new\n"}), "./x", "land")
     run(stale, "./x", "drop", "no")
     assert on_main(team, "notes/shared.md") == "new\n"
-    assert on_main(team, "notes/stale.md") == "bob's own\n"
+    assert on_main(team, "notes/stale.md") == FILLED + "bob's own\n"
 
 
 def test_the_idea_line_can_be_replaced_after_a_rejection(team):
@@ -295,3 +298,44 @@ def test_a_race_that_changed_the_task_is_scored_again(team):
     out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
     assert "LANDED" in out and "reused" not in out, out
     assert count.read_text().split() == ["dev", "gate", "dev", "gate"], count.read_text()
+
+
+def test_new_writes_a_notes_template_and_drop_needs_its_ceiling(team):
+    wt = attempt(team, "ann", "no-ceiling", {"solution/score.txt": "1.1"})
+    assert "Ceiling:" in (wt / "notes/no-ceiling.md").read_text()
+    out = run(wt, "./x", "drop", "did not work", ok=False)
+    assert "`Ceiling:` line" in out and "`Drop-if:` line" in out, out
+    (wt / "notes/no-ceiling.md").write_text("Ceiling:\n- 2.0 if zlib halves it\nDrop-if: under 1.5\n")
+    run(wt, "git", "commit", "-qam", "ceiling")
+    run(wt, "./x", "drop", "zlib did not halve it")
+    rec = [r for r in records(team) if r["slug"] == "no-ceiling"][0]
+    assert rec["verdict"] == "dropped" and rec["ceiling"] == "- 2.0 if zlib halves it", rec
+
+
+def x_in(tmp_path, index, dirs):
+    shutil.copy(ROOT / "x", tmp_path / "x")
+    skills = tmp_path / ".agents/skills"
+    for d in dirs:
+        (skills / d).mkdir(parents=True)
+        (skills / d / "SKILL.md").write_text("---\nname: x\n---\n")
+    (skills / "INDEX.json").write_text(json.dumps({"skills": index}))
+    return lambda *a, ok=True: run(tmp_path, sys.executable, "x", "skills", *a, ok=ok)
+
+
+def test_skills_names_the_skill_by_whole_words(tmp_path):
+    x = x_in(tmp_path, [{"id": "nano4", "path": "SKILL.md", "triggers": ["su", "gpu job"]},
+                        {"id": "evidence", "path": "SKILL.md", "triggers": ["noise floor"]}], ["nano4", "evidence"])
+    assert x("what", "is", "the", "noise", "floor").startswith("evidence")
+    assert "no match" in x("measure", "the", "result")
+    assert x("SU", "left?").startswith("nano4")
+
+
+def test_the_skills_check_fails_when_the_index_and_the_directories_disagree(tmp_path):
+    x = x_in(tmp_path, [{"id": "loop", "path": "SKILL.md", "triggers": ["a"], "opens": ["references/gone.md"]}],
+             ["loop", "orphan"])
+    out = x("--check", ok=False)
+    assert "orphan/ has no entry" in out and "references/gone.md does not exist" in out, out
+
+
+def test_the_repo_skills_index_is_complete():
+    assert subprocess.run([sys.executable, str(ROOT / "x"), "skills", "--check"], cwd=ROOT).returncode == 0

@@ -152,9 +152,17 @@ def cmd_new(a):
     common = pathlib.Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent
     wt = common.parent / f"{common.name}-wt" / a.slug
     git("worktree", "add", "-q", "--no-track", "-b", branch, str(wt), "origin/main")
+    notes = wt / "notes" / f"{a.slug}.md"
+    if not notes.exists():
+        notes.parent.mkdir(exist_ok=True)
+        notes.write_text(NOTES_TEMPLATE.format(slug=a.slug, idea=a.idea))
+        git("add", str(notes.relative_to(wt)), cwd=wt)
     git("commit", "-q", "--allow-empty", "-m", f"idea: {a.idea}", cwd=wt)
     git("push", "-q", "-u", "origin", branch, cwd=wt)
     print(f"claimed {branch}\nwork in: {wt}")
+    hits = skill_hits(f"{a.slug.replace('-', ' ')} {a.idea}", 1)
+    if hits:
+        print(f"read first: .agents/skills/{hits[0]['id']}/{hits[0]['path']}  (./x skills <words> for more)")
 
 
 def short(ref):
@@ -263,13 +271,43 @@ def push_record(wt, rec, notes_from=None):
     die("could not push the record to main after 10 tries")
 
 
+NOTES_TEMPLATE = """# {slug}
+
+Idea: {idea}
+Ceiling: 
+Drop-if: 
+Criteria: 
+
+## Numbers
+
+## What it taught
+"""
+
+
+def notes_fields(sha, slug, cwd=ROOT):
+    """`Key: value` lines of the try's notes; a key left empty may continue on the lines below it."""
+    p = git("show", f"{sha}:notes/{slug}.md", cwd=cwd, check=False)
+    out, key = {}, None
+    for line in (p.stdout if p.returncode == 0 else "").splitlines():
+        m = re.match(r"^(Ceiling|Drop-if|Criteria):\s*(.*?)\s*$", line)
+        if m:
+            key = m.group(1)
+            out[key] = m.group(2)
+        elif key and not out[key] and line.strip() and not line.startswith("#"):
+            out[key] = line.strip()
+        elif not line.strip() or line.startswith("#"):
+            key = None
+    return out
+
+
 def base_record(branch, sha, main, cwd):
     owner, slug = slug_branch(branch)
     ideas = git("log", "--format=%s", "--grep=^idea: ", f"{main}..{sha}", cwd=cwd).splitlines()
     t = now()
     return dict(id=f"{t:%Y%m%dT%H%M%SZ}-{owner}-{slug}", time=t.isoformat(timespec="seconds"), who=owner, slug=slug,
                 branch=branch, sha=sha, main=main, task=task_hash(main, cwd),
-                idea=ideas[0].removeprefix("idea: ") if ideas else "")
+                idea=ideas[0].removeprefix("idea: ") if ideas else "",
+                ceiling=notes_fields(sha, slug, cwd).get("Ceiling") or None)
 
 
 class MainWorktree:
@@ -479,6 +517,12 @@ def cmd_judge(a):
 
 def cmd_drop(a):
     branch, sha = current_try()
+    slug = slug_branch(branch)[1]
+    fields = notes_fields(sha, slug)
+    missing = [k for k in ("Ceiling", "Drop-if") if not fields.get(k)]
+    if missing:
+        die(f"notes/{slug}.md has no {' and no '.join(f'`{k}:` line' for k in missing)}. Write the best score the idea "
+            f"could reach and what would have killed it, commit, then drop: the next agent reads these first", 5)
     with MainWorktree() as wt:
         rec = base_record(branch, sha, git("rev-parse", "HEAD", cwd=wt), wt)
         rec.update(verdict="dropped", reason=a.reason)
@@ -501,7 +545,10 @@ def cmd_board(a):
         hours = (now().timestamp() - int(ts)) / 3600
         idea = git("log", "--format=%s", "--grep=^idea: ", f"origin/main..origin/{name}").splitlines()
         stale = "  STALE, free to take over under a new slug" if hours > STALE_HOURS else ""
-        print(f"  {name}  {hours:.1f}h idle  {idea[0].removeprefix('idea: ') if idea else ''}{stale}")
+        text = idea[0].removeprefix('idea: ') if idea else ''
+        hits = skill_hits(text, 1)
+        skill = f"  [skill {hits[0]['id']}]" if hits else ""
+        print(f"  {name}  {hours:.1f}h idle  {text}{stale}{skill}")
     print("\nresults, newest first:")
     notes = set(git("ls-tree", "-r", "--name-only", "origin/main", "notes/").splitlines())
     for r in reversed(recs[-a.n:]):
@@ -511,7 +558,71 @@ def cmd_board(a):
             print(f"{'':16}notes/{r['slug']}.md")
 
 
+SKILLS = ROOT / ".agents/skills"
+
+
+def skills_index():
+    return json.loads((SKILLS / "INDEX.json").read_text())["skills"]
+
+
+def safe_index():
+    try:
+        return skills_index()
+    except (OSError, ValueError, KeyError):
+        return []
+
+
+def skill_hits(text, n=3):
+    """Skills whose triggers occur in `text` as whole words, best first: a lookup, never a gate."""
+    q = " ".join(re.findall(r"[a-z0-9+./-]+", text.lower()))
+    scored = []
+    for s in safe_index():
+        hits = sum(bool(re.search(rf"(?<![a-z0-9]){re.escape(t.lower())}(?![a-z0-9])", q)) for t in s["triggers"])
+        hits += s["id"] in q.split()
+        if hits:
+            scored.append((-hits, s["id"], s))
+    return [s for _, _, s in sorted(scored)[:n]]
+
+
+def skills_problems():
+    """Index and directories must agree, and every path the index names must exist."""
+    try:
+        index = skills_index()
+    except (OSError, ValueError, KeyError) as e:
+        return [f"INDEX.json unreadable: {e}"]
+    ids = [s["id"] for s in index]
+    dirs = sorted(p.name for p in SKILLS.iterdir() if p.is_dir())
+    out = [f"{d}/ has no entry in INDEX.json" for d in dirs if d not in ids]
+    out += [f"{i} is in INDEX.json twice" for i in set(ids) if ids.count(i) > 1]
+    for s in index:
+        for rel in [s["path"], *s.get("opens", [])]:
+            if not (SKILLS / s["id"] / rel).is_file():
+                out.append(f"{s['id']}: {rel} does not exist")
+        if not s.get("triggers"):
+            out.append(f"{s['id']}: no triggers")
+    return out
+
+
+def cmd_skills(a):
+    if a.check:
+        bad = skills_problems()
+        for line in bad:
+            print(f"skills: {line}", file=sys.stderr)
+        sys.exit(1 if bad else 0)
+    hits = skill_hits(" ".join(a.words))
+    if not hits:
+        print("no match; start with .agents/skills/loop/SKILL.md")
+    for s in hits:
+        path = SKILLS / s["id"] / s["path"]
+        lines = len(path.read_text().splitlines()) if path.is_file() else 0
+        opens = "".join(f"\n    then {(SKILLS / s['id'] / o).relative_to(ROOT)}" for o in s.get("opens", []))
+        print(f"{s['id']:<28} {path.relative_to(ROOT)}  ({lines} lines){opens}")
+
+
 def cmd_check(a):
+    bad = skills_problems()
+    if bad:
+        die("skills index out of date: " + "; ".join(bad))
     for c in (["uv", "run", "--frozen", "python", "-m", "pytest", "-q", "tests"], [sys.executable, "tools/leak_scan.py"]):
         if subprocess.run(c, cwd=ROOT, env=venv_env()).returncode:
             die(f"failed: {' '.join(c)}")
@@ -542,7 +653,10 @@ def main():
     p.add_argument("--items", action="store_true", help="a per-text table for dev; gate stays totals")
     p = sub.add_parser("drop", help="close a try and tell everyone why it failed")
     p.add_argument("reason")
-    sub.add_parser("check", help="tests and the secrets scan")
+    sub.add_parser("check", help="tests, the secrets scan and the skills index")
+    p = sub.add_parser("skills", help="which skill to read for a problem: ./x skills noise floor")
+    p.add_argument("words", nargs="*")
+    p.add_argument("--check", action="store_true", help="the index and the skill directories agree")
     sub.add_parser("gpu", help="run one command on nano4 under your own account: ./x gpu --help")
     p = sub.add_parser("_judge")
     p.add_argument("branch")
@@ -555,7 +669,7 @@ def main():
     a = ap.parse_args()
     if not shutil.which("uv"):
         die("uv is not installed: https://docs.astral.sh/uv/")
-    if a.cmd not in ("setup", "check") and git("remote", "get-url", "origin", check=False).returncode:
+    if a.cmd not in ("setup", "check", "skills") and git("remote", "get-url", "origin", check=False).returncode:
         die("this clone has no remote called origin; see README.md")
     globals()[f"cmd_{a.cmd.lstrip('_')}"](a)
 

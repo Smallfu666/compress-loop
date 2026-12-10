@@ -7,6 +7,7 @@
 #   Default: 1 GPU, 00:30:00, partition 8gpus, results in .runs/gpu-<jobid>/.
 #   --resume waits for a job an earlier run left running, then checks and pulls it.
 #   NANO4_WAIT_MIN minutes to wait for the job (default 600).
+# On a try/ branch the committed notes/<slug>.md must fill its Criteria: line first.
 # Exit: 0 job done and rc 0; 9 refused by your SU caps; 7 job still running (resume later); otherwise the
 #       failing step's code.
 set -euo pipefail
@@ -85,6 +86,17 @@ if [ -n "$RESUME" ]; then
 fi
 
 [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || die "commit first; the job runs HEAD" 2
+BRANCH=$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)
+if [[ "$BRANCH" =~ ^try/[a-z0-9-]+/([a-z0-9-]+)$ ]]; then
+  NOTES="notes/${BASH_REMATCH[1]}.md"
+  git -C "$ROOT" show "HEAD:$NOTES" 2>/dev/null | awk '
+    /^Criteria:/ { sub(/^Criteria:[ \t]*/, ""); if ($0 ~ /[^ \t]/) ok = 1; else open = 1; next }
+    open && /^[ \t]*$/ { exit }
+    open && /^#/ { exit }
+    open { ok = 1; exit }
+    END { exit !ok }' \
+    || die "$NOTES has no filled Criteria: line in HEAD. Write what result counts as success, failure and void before paying for a job, commit, then run again" 2
+fi
 SHA=$(git -C "$ROOT" rev-parse --short=12 HEAD)
 LOGIN=$(n4 'echo "N4USER:$USER"') || fail_ssh "login check"
 RUSER=$(printf '%s\n' "$LOGIN" | sed -n 's/^N4USER:\([a-z_][a-z0-9_-]*\)$/\1/p')

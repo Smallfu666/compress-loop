@@ -200,3 +200,21 @@ def test_dry_run_hides_the_node_list(cluster):
         f.write("NANO4_EXCLUDE=node-a,node-b\n")
     p = gpu("--time", "00:08:00", "--dry-run", "--", "true")
     assert p.returncode == 0 and "--exclude=<your list>" in p.stdout and "node-" not in p.stdout + p.stderr
+
+
+def test_a_try_needs_criteria_before_a_job(cluster):
+    gpu, tmp = cluster
+    repo = tmp / "repo"
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=repo, check=True)
+    git("checkout", "-qb", "try/ann/big-sweep")
+    (repo / "notes").mkdir()
+    (repo / "notes/big-sweep.md").write_text("Ceiling: 4.0\nCriteria: \n")
+    git("add", "notes")
+    git("commit", "-qm", "notes")
+    p = gpu("--dry-run", "--", "echo", "hi")
+    assert p.returncode == 2 and "Criteria:" in p.stderr, p.stdout + p.stderr
+    (repo / "notes/big-sweep.md").write_text("Ceiling: 4.0\nCriteria:\n- success: dev score above 4.0, valid\n")
+    git("commit", "-qam", "criteria")
+    p = gpu("--dry-run", "--", "echo", "hi")
+    assert p.returncode == 0, p.stdout + p.stderr
+
