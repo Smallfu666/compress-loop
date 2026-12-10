@@ -374,6 +374,13 @@ def seal(rec):
             r["score"] = None
 
 
+def reject(rec):
+    """Print the verdict and what to do next: a rejected try is still open, so every exit says so."""
+    print(f"REJECTED {rec['reason']}")
+    print('next: fix it and run ./x land again, or close the try with ./x drop "<what killed it>"')
+    sys.exit(4)
+
+
 def write_record(wt, rec, message):
     path = wt / "results" / f"{rec['id']}.json"
     path.parent.mkdir(exist_ok=True)
@@ -624,8 +631,7 @@ def cmd_judge(a):
             rec.update(verdict="rejected", failure="contract", stage="tests",
                        reason="solution tests fail: " + ", ".join(tests["failed"]))
             push_record(ROOT, rec)
-            print(f"REJECTED {rec['reason']}")
-            sys.exit(4)
+            reject(rec)
         print(f"tests  {tests['passed']} passed")
     rec["solution"] = full("HEAD:solution")
     prior = json.loads(a.prior.read_text()) if a.prior and a.prior.exists() else {}
@@ -684,19 +690,18 @@ def cmd_judge(a):
         else:
             rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {bar:.4f}, needs +{gain:.1%}")
     else:
+        suffix = f"; also a repair for {', '.join(main_tests['failed'])}" if repair else ""
         if baseline:
-            reason = f"baseline: the first record on this task version, gate {rec['gate']['score']:.4f}"
+            reason = f"baseline: the first record on this task version, gate {rec['gate']['score']:.4f}{suffix}"
         elif bar is None:
-            reason = f"first landing on this task version, no baseline recorded: gate {rec['gate']['score']:.4f}"
+            reason = (f"first landing on this task version, no baseline recorded: "
+                      f"gate {rec['gate']['score']:.4f}{suffix}")
         else:
-            reason = f"gate {bar:.4f} -> {rec['gate']['score']:.4f}" + (
-                f"; also a repair for {', '.join(main_tests['failed'])}" if repair else "")
+            reason = f"gate {bar:.4f} -> {rec['gate']['score']:.4f}{suffix}"
         rec.update(verdict="landed", reason=reason)
     if rec["verdict"] == "rejected":
         push_record(ROOT, rec)
-        print(f"REJECTED {rec['reason']}")
-        print('next: fix it and run ./x land again, or close the try with ./x drop "<what killed it>"')
-        sys.exit(4)
+        reject(rec)
     msg = write_record(ROOT, rec, f"land {rec['slug']}: {rec['reason']}")
     git("commit", "-q", "--amend", "-m", msg)
     if not push_main(ROOT, main):

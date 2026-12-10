@@ -61,6 +61,11 @@ def run(cwd, *cmd, ok=True, **env):
     return p.stdout + p.stderr
 
 
+def rc(cwd, *cmd, **env):
+    """The exit code alone, for the tests that pin a specific one."""
+    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, env={**os.environ, **env}).returncode
+
+
 @pytest.fixture
 def team(tmp_path, monkeypatch):
     for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t").items():
@@ -511,6 +516,7 @@ def test_a_baseline_record_has_no_gate_comparison(team):
     run(attempt(team, "ann", "baseline", {"notes/baseline.md": FILLED}), "./x", "land")
     rec = records(team)[0]
     assert rec["gate_queries"] == 1 and rec["gate"]["score"] == 1.0, rec
+    assert rec["reason"].startswith("baseline:"), rec
     assert "vs best" not in rec["reason"] and "->" not in rec["reason"], rec
 
 
@@ -520,6 +526,7 @@ def test_eval_refuses_a_stale_task(team):
     run(wt, "git", "commit", "-qam", "a judge of my own")
     out = run(wt, "./x", "eval", ok=False)
     assert "task/ differs from origin/main" in out, out
+    assert rc(wt, "./x", "eval") == 2
     assert not (wt / ".runs").exists(), "a refused eval must not leave a result behind"
 
 
@@ -529,6 +536,7 @@ def test_eval_refuses_an_untracked_task_file(team):
     (wt / "task/data/dev/new.txt").write_text("a text main does not have\n")
     out = run(wt, "./x", "eval", ok=False)
     assert "task/ differs from origin/main" in out and "new.txt" in out, out
+    assert rc(wt, "./x", "eval") == 2
 
 
 def test_land_refuses_when_no_test_is_marked_solution(team):
@@ -539,6 +547,7 @@ def test_land_refuses_when_no_test_is_marked_solution(team):
     run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
     out = run(attempt(team, "ann", "unjudged", {"solution/score.txt": "2.0"}), "./x", "land", ok=False)
     assert "no test marked solution" in out, out
+    assert rc(attempt(team, "bob", "unjudged-too", {"solution/score.txt": "2.0"}), "./x", "land") == 3
     assert records(team) == [], records(team)
 
 
@@ -547,3 +556,28 @@ def test_rejected_prints_the_next_step(team):
     out = run(attempt(team, "bob", "worse", {"solution/score.txt": "1.5"}), "./x", "land", ok=False)
     assert "REJECTED" in out and "next: fix it and run ./x land again" in out, out
     assert "try/bob/worse" in run(team / "ann", "./x", "board")
+    # the other rejection exit: a try that breaks a test marked solution
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    (team / "ann/tests").mkdir()
+    (team / "ann/tests/test_solution.py").write_text(
+        "import pathlib\nimport pytest\n\n\n@pytest.mark.solution\ndef test_not_nine():\n"
+        "    assert pathlib.Path('solution/score.txt').read_text().strip() != '9.0'\n")
+    run(team / "ann", "git", "add", "tests")
+    run(team / "ann", "git", "commit", "-q", "-m", "a test marked solution")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(attempt(team, "ann", "breaks", {"solution/score.txt": "9.0"}), "./x", "land", ok=False)
+    assert "REJECTED solution tests fail" in out and "next: fix it and run ./x land again" in out, out
+
+
+def test_a_repair_without_an_incumbent_keeps_its_repair_reason(team):
+    (team / "ann/tests").mkdir()
+    (team / "ann/tests/test_solution.py").write_text(
+        "import pathlib\nimport pytest\n\n\n@pytest.mark.solution\ndef test_not_broken():\n"
+        "    assert pathlib.Path('solution/broken.txt').exists()\n")
+    run(team / "ann", "git", "add", "tests")
+    run(team / "ann", "git", "commit", "-q", "-m", "a test main fails")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(attempt(team, "ann", "fix", {"solution/broken.txt": "x"}), "./x", "land")
+    assert "LANDED" in out and "also a repair" in out, out
+    assert "also a repair" in records(team)[0]["reason"], records(team)[0]
