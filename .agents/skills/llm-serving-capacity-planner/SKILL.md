@@ -75,7 +75,7 @@ docker exec <container> nvidia-smi --query-gpu=index,memory.used,memory.free --f
 ### Step 3: Run the analyzer
 
 ```bash
-python3 skills/llm-serving-capacity-planner/scripts/capacity_analyzer.py \
+python3 .agents/skills/llm-serving-capacity-planner/scripts/capacity_analyzer.py \
   --log-file /path/to/sglang.log \
   --nvidia-smi-file /path/to/smi.txt \
   --gpu h200 \
@@ -85,7 +85,7 @@ python3 skills/llm-serving-capacity-planner/scripts/capacity_analyzer.py \
 For JSON output (automation):
 
 ```bash
-python3 skills/llm-serving-capacity-planner/scripts/capacity_analyzer.py \
+python3 .agents/skills/llm-serving-capacity-planner/scripts/capacity_analyzer.py \
   --log-file /path/to/sglang.log \
   --format json
 ```
@@ -125,7 +125,7 @@ in one round. Sum target plus distinct draft-owner summaries per rank; a new
 target summary resets the round. VA upper bounds reserve address space rather
 than physical bytes. Keep independent pools and recurrent state separate.
 Use final logged capacity and
-rank-local evidence; see [source contracts](../../docs/upstream-source-contracts.md).
+rank-local evidence; see the upstream source contracts.
 
 The default is auto-resolved from the hardware and configuration. Read the
 resolved value from `server_args={...}`. A lower value increases runtime

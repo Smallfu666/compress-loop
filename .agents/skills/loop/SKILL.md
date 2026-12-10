@@ -102,7 +102,8 @@ tensors where the author had estimated 0.7 GB. Review only the change.
 
 ## 9. Then the next one
 
-`land` and `drop` end a try, not the session. Go back to §1 and take the next idea until the stop time the person gave
+`land` ends a try when it lands, and `drop` ends it by hand; a REJECTED try is still open, so fix it and land
+again or drop it. None of that ends the session. Go back to §1 and take the next idea until the stop time the person gave
 you, the budget runs out, or §7 says to ask. Without a stop time, stop after six tries and report.
 
 ## 10. Stop cleanly

@@ -11,12 +11,15 @@ actual model, framework revision, phase, device/rank and parallelism before
 choosing a fast path. Existing traces need no GPU or framework installation.
 The Python analyzers use the standard library.
 
-Read [source contracts](../../docs/upstream-source-contracts.md) for dated
+Read the upstream source contracts for dated
 source inspections and version-sensitive profiler APIs. Apply the general
 [dispatch and numerical principles](references/heuristics.md#establish-dispatch-and-numerical-contracts)
 to every model. The [fusion catalog](references/fuse-overlap-catalog.md)
 contains concrete operator families, eligibility examples and storage contracts;
 the [overlap catalog](references/overlap-catalog.md) covers scheduling.
+**Do not read either catalog whole** (1.25 MB and 351 KB): search it and read the rows you find, e.g.
+`rg -n 'paged_kv|sparse_mla|fp8_blockscale' references/fuse-overlap-catalog.md` or
+`rg -n 'overlap|idle gap' references/overlap-catalog.md`. Each row names a kernel, a file and the evidence PR.
 Consult the model-history knowledge base when detailed PR evidence is needed.
 Source checks and historical captures are not fresh GPU validation.
 
@@ -204,7 +207,7 @@ Load only relevant references:
 - [vllm-torch-compile-fusions.md](references/vllm-torch-compile-fusions.md):
   current pass registration, platform gates and source patterns.
 - [fuse-overlap-catalog.md](references/fuse-overlap-catalog.md) and
-  [overlap-catalog.md](references/overlap-catalog.md): historical precedents;
+  [overlap-catalog.md](references/overlap-catalog.md): historical precedents, to be searched rather than read;
   recheck a PR's current state and target revision before borrowing code.
   The overlap catalog also covers GPU idle gaps, scheduler overlap, phase
   graphs, metadata glue graphs, replay streams, PDL and collective dispatch.

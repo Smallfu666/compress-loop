@@ -758,6 +758,31 @@ def skill_hits(text, n=3):
     return [s for _, _, s in sorted(scored)[:n]]
 
 
+LINK_TARGET = re.compile(r"\]\(([^)\s]+)\)")
+SKILL_PATH = re.compile(r"(?<![\w/.-])((?:\.agents/)?skills/[a-z0-9-]+/(?:references|scripts|assets)/[\w.-]+)")
+SKILL_REF = re.compile(r"(?<![\w/.-])((?:references|scripts|assets)/[\w.-]+\.\w+)")
+
+
+def skill_links(skill_dir):
+    """Every link and referenced file under a skill directory, resolved where the text says it lives.
+
+    A markdown link resolves against the file that holds it; a `skills/<id>/scripts/...` command path resolves
+    against the repo root. Both spellings appear in the vendored skills, and a file that is not there is a dead end
+    for the agent that follows it.
+    """
+    out = []
+    for md in sorted(skill_dir.rglob("*.md")):
+        text = md.read_text()
+        for target in sorted(set(LINK_TARGET.findall(text)) | set(SKILL_PATH.findall(text)) | set(SKILL_REF.findall(text))):
+            if target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            path = target.split("#", 1)[0]
+            if any((base / path).resolve().is_file() for base in (md.parent, skill_dir, ROOT)):
+                continue
+            out.append(f"{md.relative_to(ROOT)}: {target} does not exist")
+    return out
+
+
 def skills_problems():
     try:
         index = skills_index()
@@ -773,6 +798,7 @@ def skills_problems():
                 out.append(f"{s['id']}: {rel} does not exist")
         if not s.get("triggers"):
             out.append(f"{s['id']}: no triggers")
+        out += skill_links(SKILLS / s["id"])
     return out
 
 
