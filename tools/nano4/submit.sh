@@ -62,6 +62,17 @@ EOF
 echo "nano4_submit: request=${req_su} SU worst case; committed=${committed}; today=${today}; cap=${CAP_SU}"
 [ "$verdict" = OK ] || die "REFUSED: $verdict"
 
+# The Slurm per-user job limit counts every job of the login, including work outside this repo.
+if [ -n "${MAX_JOBS:-}" ]; then
+  [[ $MAX_JOBS =~ ^[0-9]+$ ]] || die "MAX_JOBS must be a whole number (got '$MAX_JOBS')" 2
+  tasks=$(python3 -I -c 'import json,sys;print(json.load(sys.stdin)["tasks"])' <<<"$req")
+  jobs=$("${SSH[@]}" 'echo N4BEGIN; squeue -h -r -u "$USER" -o %i' </dev/null) \
+    || die "squeue over ssh failed (no retry; see the nano4 skill, Access)" 4
+  jobs=$(printf '%s\n' "$jobs" | awk 'f && NF {n++} /^N4BEGIN$/ {f=1} END {print n+0}')
+  echo "nano4_submit: jobs of this login queued or running=$jobs; this request=$tasks; MAX_JOBS=$MAX_JOBS"
+  [ $((jobs + tasks)) -le "$MAX_JOBS" ] || die "REFUSED: $jobs job(s) already queued or running + $tasks > MAX_JOBS $MAX_JOBS"
+fi
+
 q=$(printf ' %q' "$@")
 "${SSH[@]}" "test -f $(printf %q "$REMOTE_DIR")/$(printf %q "$SCRIPT")" </dev/null \
   || die "remote script not found: $REMOTE_DIR/$SCRIPT (SCRIPT is relative to REMOTE_DIR)" 6

@@ -34,6 +34,7 @@ def cluster(tmp_path):
                  '  *-j*) echo "${FAKE_STATE:-COMPLETED}|1|30";;\n'
                  'esac',
         "nvidia-smi": 'echo "GPU 0: fake"',
+        "squeue": 'printf "%s" "${FAKE_SQUEUE:-}"',
     }
     for n, body in stubs.items():
         (bin_ / n).write_text("#!/bin/bash\n" + body + "\n")
@@ -79,6 +80,16 @@ def test_cap_refuses_before_submitting(cluster):
     gpu, tmp = cluster
     p = gpu("--gpus", "1", "--time", "01:00:00", "--", "true")
     assert p.returncode == 9 and "per-job cap" in p.stdout + p.stderr and not (tmp / "work/args").exists()
+
+
+def test_max_jobs_counts_every_job_of_the_login(cluster):
+    gpu, tmp = cluster
+    with open(tmp / "nano4.env", "a") as f:
+        f.write("MAX_JOBS=4\n")
+    p = gpu("--", "true", FAKE_SQUEUE="11\n12\n13\n14\n")
+    assert p.returncode == 9 and "MAX_JOBS 4" in p.stdout + p.stderr and not (tmp / "work/args").exists()
+    p = gpu("--pull", str(tmp / "got"), "--", "true", FAKE_SQUEUE="11\n12\n13\n")
+    assert p.returncode == 0, p.stdout + p.stderr
 
 
 def test_pull_works_without_a_banner(cluster):
