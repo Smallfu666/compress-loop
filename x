@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
 import re
 import secrets
 import shlex
@@ -189,14 +190,26 @@ def measure_key(root, solution, judged):
         p = sol / name
         h.update(name.encode() + b"\0" + (os.readlink(p) if p.is_symlink() else file_hash(p)).encode() + b"\n")
     h.update(json.dumps([task_content(root), file_hash(root / "x"), file_hash(root / "uv.lock"), file_hash(root / "pyproject.toml"),
-                         "nano4" if os.environ.get("X_EVAL_ON") == "nano4" else "local", judged],
-                        sort_keys=True).encode())
+                         env_info(root)["on"], fingerprint(), judged], sort_keys=True).encode())
     return h.hexdigest()[:32]
+
+
+def fingerprint():
+    """Which machine and thread limits measured a score, as a hash: a record is committed, so never a hostname.
+
+    Two machines with the same solution, task and lock still differ here, so a dev+gate measured on one cannot be
+    handed to the other: the 30 s per-item limit and an out-of-memory are properties of the machine, not the codec.
+    """
+    threads = [os.environ.get(k, "") for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                                              "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS")]
+    raw = json.dumps([platform.node(), platform.machine(), os.cpu_count(), threads], sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
 
 def env_info(root):
     return {"on": "nano4" if os.environ.get("X_EVAL_ON") == "nano4" else "local",
-            "device": task_conf(root).get("device"), "lock": file_hash(root / "uv.lock")[:12]}
+            "device": task_conf(root).get("device"), "lock": file_hash(root / "uv.lock")[:12],
+            "fingerprint": fingerprint()}
 
 
 def common_root():
@@ -307,13 +320,18 @@ def full(ref):
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+def run_name():
+    """One dev run's file name: distinct within a second, and between two runs started in one worktree."""
+    return f"{now():%Y%m%dT%H%M%S%f}-{os.getpid()}-{git('rev-parse', '--short', 'HEAD')}"
+
+
 def cmd_eval(a):
     git("fetch", "-q", "--prune", "origin")
     if git("diff", "--name-only", "origin/main", "--", "task", check=False).stdout.strip():
         print("x: task/ differs from origin/main; merge main or undo your edit. `land` will use main's copy.", file=sys.stderr)
     runs = ROOT / ".runs"
     runs.mkdir(exist_ok=True)
-    out = runs / f"{now():%Y%m%dT%H%M%S}-{git('rev-parse', '--short', 'HEAD')}.json"
+    out = runs / f"{run_name()}.json"
     task = task_hash("origin/main")
     hist = history()
     b, _ = standing(hist, task, solution_tree("origin/main"))

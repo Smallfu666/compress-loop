@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import hashlib
+import importlib.metadata
 import json
 import os
 import pathlib
@@ -222,13 +223,24 @@ class Refs(dict):
             pass
 
 
+def _installed(name):
+    """The version actually imported: an updated environment must not keep an old reference NLL."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "absent"
+
+
 def cache_key(split, device):
-    """What the reference NLL depends on: the model, the split's texts, the device, and this judge."""
+    """What the reference NLL depends on: the model, the split's texts, the device, this judge, and the environment."""
     h = hashlib.sha256()
     h.update(json.dumps([CONF["model"], CONF["revision"], CONF["prefix_tokens"], CONF["continuation_tokens"],
                          split, device]).encode())
     h.update((HERE / "task.json").read_bytes())
     h.update((HERE / "eval.py").read_bytes())
+    lock = HERE.parent / "uv.lock"
+    h.update(lock.read_bytes() if lock.is_file() else b"no uv.lock")
+    h.update(json.dumps([_installed(n) for n in ("torch", "transformers", "numpy")]).encode())
     for p in sorted((HERE / "data" / split).glob("*.txt")):
         h.update(p.name.encode() + b"\0" + hashlib.sha256(p.read_bytes()).digest())
     return h.hexdigest()[:32]

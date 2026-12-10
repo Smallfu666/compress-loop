@@ -13,6 +13,11 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(git rev-parse --show-toplevel)"
+# Job metadata lives in the clone, not in the tree that invoked it: ./x land runs this from a throwaway worktree
+# and deletes it, and the job keeps running and billing after that. Results still go to the invoking tree.
+COMMON="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+STATE="$ROOT/.runs"
+[ -n "$COMMON" ] && STATE="$(dirname "$COMMON")/.runs"
 CONF="${NANO4_CONF:-$HOME/.config/compress-loop/nano4.env}"
 CHUNK=90000
 MAX_B64=20000000
@@ -77,7 +82,7 @@ finish() {
 
 if [ -n "$RESUME" ]; then
   [[ "$RESUME" =~ ^[0-9]+$ ]] || die "resume needs a numeric job id" 2
-  INFO="$ROOT/.runs/gpu-$RESUME/job"
+  INFO="$STATE/gpu-$RESUME/job"
   [ -f "$INFO" ] || die "no saved job $RESUME (looked for $INFO)" 2
   RUSER=$(sed -n 's/^user=//p' "$INFO")
   RD=$(sed -n 's/^remote=//p' "$INFO")
@@ -152,6 +157,6 @@ redact < "$TMP/submit.log"
 JOB=$(tail -n 1 "$TMP/submit.log")
 [[ "$JOB" =~ ^[0-9]+$ ]] || die "unexpected sbatch output: $JOB" 5
 
-mkdir -p "$ROOT/.runs/gpu-$JOB"
-printf 'jobid=%s\nremote=%s\nuser=%s\nsha=%s\n' "$JOB" "$RD" "$RUSER" "$SHA" > "$ROOT/.runs/gpu-$JOB/job"
+mkdir -p "$STATE/gpu-$JOB"
+printf 'jobid=%s\nremote=%s\nuser=%s\nsha=%s\n' "$JOB" "$RD" "$RUSER" "$SHA" > "$STATE/gpu-$JOB/job"
 finish "$JOB" "$RD"

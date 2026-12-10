@@ -51,7 +51,8 @@ def cluster(tmp_path):
             "NANO4_CONF": str(conf), "NANO4_STATE": str(tmp_path / "state"), "USER": "someone"}
 
     def gpu(*args, **env):
-        return subprocess.run(["bash", ROOT / "tools/nano4/gpu.sh", *args], cwd=repo, env={**base, **env},
+        cwd = env.pop("cwd", repo)
+        return subprocess.run(["bash", ROOT / "tools/nano4/gpu.sh", *args], cwd=cwd, env={**base, **env},
                               text=True, capture_output=True)
 
     return gpu, tmp_path
@@ -229,3 +230,14 @@ def test_a_try_needs_criteria_before_a_job(cluster):
     p = gpu("--dry-run", "--", "echo", "hi")
     assert p.returncode == 0, p.stdout + p.stderr
 
+
+
+def test_a_job_keeps_its_state_outside_the_worktree_that_submitted_it(cluster):
+    gpu, tmp = cluster
+    repo, wt = tmp / "repo", tmp / "wt"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(wt)], check=True)
+    p = gpu("--", "bash", "-c", "echo hi > out/r.txt", cwd=wt)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert (repo / ".runs/gpu-4242/job").is_file(), "the job record must outlive the worktree that submitted it"
+    assert not (wt / ".runs/gpu-4242/job").exists()
+    assert (wt / ".runs/gpu-4242/r.txt").read_text() == "hi\n", "results still land in the tree that asked"

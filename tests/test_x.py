@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -398,6 +399,36 @@ def test_record_names_do_not_collide_within_one_second(team):
     recs = [xmod.base_record("try/ann/same", head, head, team / "ann") for _ in range(5)]
     assert len({r["id"] for r in recs}) == 5 and len({r["attempt"] for r in recs}) == 5
     assert all(r["id"].startswith(r["attempt"]) for r in recs)
+
+
+def test_two_machines_do_not_share_a_measure_key(team, monkeypatch):
+    wt = attempt(team, "ann", "machine", {"solution/score.txt": "2.0"})
+    loader = importlib.machinery.SourceFileLoader("xmod", str(wt / "x"))
+    xmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("xmod", loader))
+    loader.exec_module(xmod)
+    here = xmod.measure_key(wt, wt / "solution", {"dev": "a"})
+    monkeypatch.setattr(xmod.platform, "node", lambda: "another-box")
+    assert xmod.measure_key(wt, wt / "solution", {"dev": "a"}) != here
+    monkeypatch.setattr(xmod.os, "cpu_count", lambda: 2)
+    assert xmod.measure_key(wt, wt / "solution", {"dev": "a"}) != here
+
+
+def test_a_record_does_not_carry_the_hostname(team):
+    run(attempt(team, "ann", "first", {"solution/score.txt": "2.0"}), "./x", "land")
+    rec = records(team)[0]
+    assert len(rec["env"]["fingerprint"]) == 12, rec["env"]
+    assert platform.node() not in json.dumps(rec), "a committed record must not name the machine"
+
+
+def test_two_runs_in_one_second_get_different_names(team, monkeypatch):
+    loader = importlib.machinery.SourceFileLoader("xmod", str(ROOT / "x"))
+    xmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("xmod", loader))
+    loader.exec_module(xmod)
+    xmod.now = lambda: dt.datetime(2026, 1, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(xmod.os, "getpid", lambda: 1)
+    one = xmod.run_name()
+    monkeypatch.setattr(xmod.os, "getpid", lambda: 2)
+    assert xmod.run_name() != one
 
 
 def test_a_second_land_of_the_same_measurement_is_refused_without_scoring(team):

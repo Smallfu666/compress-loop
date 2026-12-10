@@ -388,3 +388,29 @@ def test_a_cuda_device_without_cuda_is_an_evaluator_error(tmp_path):
                        capture_output=True, text=True)
     assert p.returncode != 0 and "not available" in p.stderr + p.stdout, p.stdout + p.stderr
     assert not (tmp_path / "r.json").exists()
+
+
+def _task_tree(root):
+    (root / "task/data/dev").mkdir(parents=True)
+    (root / "task/task.json").write_text("{}")
+    (root / "task/eval.py").write_text("")
+    (root / "task/data/dev/a.txt").write_text("hello")
+
+
+def test_the_reference_cache_key_follows_the_lock(monkeypatch, tmp_path):
+    _task_tree(tmp_path)
+    (tmp_path / "uv.lock").write_text("a")
+    monkeypatch.setattr(judge, "HERE", tmp_path / "task")
+    before = judge.cache_key("dev", "cpu")
+    (tmp_path / "uv.lock").write_text("b")
+    assert judge.cache_key("dev", "cpu") != before
+
+
+def test_the_reference_cache_key_follows_an_installed_version(monkeypatch, tmp_path):
+    _task_tree(tmp_path)
+    (tmp_path / "uv.lock").write_text("a")
+    monkeypatch.setattr(judge, "HERE", tmp_path / "task")
+    before = judge.cache_key("dev", "cpu")
+    real = judge._installed
+    monkeypatch.setattr(judge, "_installed", lambda name: "9.9.9" if name == "torch" else real(name))
+    assert judge.cache_key("dev", "cpu") != before
