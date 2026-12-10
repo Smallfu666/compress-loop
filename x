@@ -337,7 +337,7 @@ def alive(pid):
 
 def prune_land_worktrees():
     """Remove worktrees of a land that died: ours by name, and only when the owning process is gone."""
-    tmp = pathlib.Path(tempfile.gettempdir())
+    tmp = pathlib.Path(tempfile.gettempdir()).resolve()  # macOS: /var is a symlink to /private/var, git reports the real path
     for line in git("worktree", "list", "--porcelain", check=False).stdout.splitlines():
         if not line.startswith("worktree "):
             continue
