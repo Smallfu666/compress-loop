@@ -8,8 +8,7 @@ recommendations or a newly completed review of every PR.
 
 Source-refreshed catalog: PR states below belong to their dated audit, not a
 live status feed. Recheck head/base, merge status and actual caller guards before
-using a row. Current source contracts and general analysis principles are maintained in
-the upstream source contracts and
+using a row. Current source contracts and general analysis principles are maintained upstream and in
 [dispatch and numerical contracts](heuristics.md#establish-dispatch-and-numerical-contracts). Mainline availability is not proof
 that a given deployment executes the path. A split trace is an eligibility or
 dispatch hypothesis: verify shape, dtype, platform and actual caller guards
