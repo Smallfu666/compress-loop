@@ -581,3 +581,12 @@ def test_a_repair_without_an_incumbent_keeps_its_repair_reason(team):
     out = run(attempt(team, "ann", "fix", {"solution/broken.txt": "x"}), "./x", "land")
     assert "LANDED" in out and "also a repair" in out, out
     assert "also a repair" in records(team)[0]["reason"], records(team)[0]
+
+
+def test_eval_ignores_a_prose_change_in_task(team):
+    wt = attempt(team, "ann", "prose", {"solution/score.txt": "1.5"})
+    (wt / "task/TASK.md").write_text("the task, in prose\n")
+    run(wt, "git", "add", "task/TASK.md")
+    run(wt, "git", "commit", "-qm", "a prose edit")
+    out = run(wt, "./x", "eval")
+    assert "dev    score" in out, out

@@ -172,10 +172,14 @@ def judged_items(root, split, one):
 
 
 def task_drift(root):
-    """The files under task/ this tree would judge with that origin/main does not have: edited and new ones."""
+    """The task files this tree would judge with that origin/main does not have: edited and new ones, prose aside.
+
+    `.md` is left out because it is left out everywhere else: `task_hash` names a task version by the other files,
+    and `task_content` measures the same ones, so a prose edit cannot change a score.
+    """
     changed = git("diff", "--name-only", "origin/main", "--", "task", cwd=root, check=False).stdout.split()
     new = git("ls-files", "--others", "--exclude-standard", "--", "task", cwd=root, check=False).stdout.split()
-    return sorted(set(changed) | set(new))
+    return sorted(n for n in set(changed) | set(new) if not n.endswith(".md"))
 
 
 def task_content(root):
