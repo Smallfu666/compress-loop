@@ -56,7 +56,6 @@ def task_conf(root):
 
 
 def solution_tree(commit, cwd=ROOT):
-    """The solution/ a commit carries, by tree object."""
     return git("rev-parse", f"{commit}:solution", cwd=cwd, check=False).stdout.strip()
 
 
@@ -196,7 +195,6 @@ def measure_key(root, solution, judged):
 
 
 def env_info(root):
-    """Where a measurement ran and against which environment."""
     return {"on": "nano4" if os.environ.get("X_EVAL_ON") == "nano4" else "local",
             "device": task_conf(root).get("device"), "lock": file_hash(root / "uv.lock")[:12]}
 
