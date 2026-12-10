@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
     --resume) RESUME=$2; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --) shift; break ;;
-    *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; [ "$1" = --help ] && exit 0; exit 2 ;;
+    *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [ "$1" = --help ] && exit 0; exit 2 ;;
   esac
 done
 [ -n "$RESUME" ] || [ $# -ge 1 ] || { echo "gpu: no command after --" >&2; exit 2; }

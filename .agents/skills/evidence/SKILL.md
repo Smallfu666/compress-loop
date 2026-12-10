@@ -11,7 +11,7 @@ A number whose criteria were written afterwards is a story, not evidence. `loop`
 ## Workflow
 
 1. Before a run whose numbers will be quoted, write and commit the prereg — question, falsifier, claim ceiling,
-   criteria — in `notes/<slug>.md` → `references/prereg.md` §1–§2. `tools/nano4/gpu.sh` refuses a dirty tree, so the
+   criteria — in `notes/<slug>.md`, criteria under its `Criteria:` line (`./x gpu` checks it) → `references/prereg.md` §1–§2. `tools/nano4/gpu.sh` refuses a dirty tree, so the
    prereg is committed anyway; the criteria block inside it is what a reviewer scores against.
 2. A bug claim: falsify it by running HEAD against the patch through the real entry point →
    `references/verify-a-claim.md`.

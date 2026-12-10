@@ -1,0 +1,6 @@
+# Reference skills for people and agents on this machine; a GPU job never needs them, so ./x gpu does not ship them.
+.agents/skills/llm-torch-profiler-analysis export-ignore
+.agents/skills/llm-pipeline-analysis export-ignore
+.agents/skills/torch-profiler-layer-track export-ignore
+.agents/skills/llm-serving-capacity-planner export-ignore
+.agents/skills/model-compute-simulation export-ignore

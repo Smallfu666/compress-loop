@@ -574,10 +574,10 @@ def safe_index():
 
 def skill_hits(text, n=3):
     """Skills whose triggers occur in `text` as whole words, best first: a lookup, never a gate."""
-    q = " ".join(re.findall(r"[a-z0-9+./-]+", text.lower()))
+    q = " ".join(re.findall(r"[a-z0-9_+./-]+", text.lower()))
     scored = []
     for s in safe_index():
-        hits = sum(bool(re.search(rf"(?<![a-z0-9]){re.escape(t.lower())}(?![a-z0-9])", q)) for t in s["triggers"])
+        hits = sum(bool(re.search(rf"(?<![a-z0-9_]){re.escape(t.lower())}(?![a-z0-9_])", q)) for t in s["triggers"])
         hits += s["id"] in q.split()
         if hits:
             scored.append((-hits, s["id"], s))
@@ -585,7 +585,6 @@ def skill_hits(text, n=3):
 
 
 def skills_problems():
-    """Index and directories must agree, and every path the index names must exist."""
     try:
         index = skills_index()
     except (OSError, ValueError, KeyError) as e:

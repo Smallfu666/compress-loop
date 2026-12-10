@@ -1,6 +1,6 @@
 ---
 name: perf
-description: Prove a change is faster without fooling yourself: ceiling, frozen arms, ABBA, noise, proof the path ran.
+description: "Prove a change is faster without fooling yourself: ceiling, frozen arms, ABBA, noise, proof the path ran."
 ---
 
 # Performance A/B for a code change

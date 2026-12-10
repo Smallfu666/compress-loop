@@ -324,10 +324,12 @@ def x_in(tmp_path, index, dirs):
 
 def test_skills_names_the_skill_by_whole_words(tmp_path):
     x = x_in(tmp_path, [{"id": "nano4", "path": "SKILL.md", "triggers": ["su", "gpu job"]},
-                        {"id": "evidence", "path": "SKILL.md", "triggers": ["noise floor"]}], ["nano4", "evidence"])
+                        {"id": "evidence", "path": "SKILL.md", "triggers": ["noise floor"]},
+                        {"id": "task-day", "path": "SKILL.md", "triggers": ["min_gain"]}], ["nano4", "evidence", "task-day"])
     assert x("what", "is", "the", "noise", "floor").startswith("evidence")
     assert "no match" in x("measure", "the", "result")
     assert x("SU", "left?").startswith("nano4")
+    assert x("raise", "min_gain").startswith("task-day")
 
 
 def test_the_skills_check_fails_when_the_index_and_the_directories_disagree(tmp_path):

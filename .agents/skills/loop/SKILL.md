@@ -26,6 +26,8 @@ description: >
 - The score has a hard floor, `raw / (packed + non-.py bytes in solution/)` (`task/TASK.md`): fewest bits per value the
   transform can produce plus metadata (scales, header, tables). Code is capped, not scored. Below `min_gain`, stop.
 - Write what would make you drop it now. If nothing would, you are not testing a hypothesis.
+- Both go in `notes/<slug>.md` as the `Ceiling:` and `Drop-if:` lines `./x new` put there; `./x drop` refuses
+  while either is empty.
 - Quality: aim for a dev mean dNLL at most half the limit. dev and gate differ by about as much as the limit itself
   (five landings in the 12/07 rehearsal moved the mean by −0.003 to +0.008 against a 0.01 limit), so a try measured at
   0.009 on dev is a coin flip at the gate, not a pass.

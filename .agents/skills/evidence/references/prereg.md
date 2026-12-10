@@ -1,6 +1,7 @@
 # Pre-registered experiments
 
-**Core rule: the criteria are committed to git before the run starts.** A number produced by a run whose criteria were
+**Core rule: the criteria are committed to git before the run starts**, as the `Criteria:` line of `notes/<slug>.md`
+(a list may follow it). `./x gpu` on a try refuses while that line is empty. A number produced by a run whose criteria were
 written afterwards is not evidence — it is a story.
 
 **Scale the ceremony to the run.** A cheap run gets one review pass and basic preflight (imports, entry point,
