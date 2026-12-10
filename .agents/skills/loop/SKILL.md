@@ -65,7 +65,8 @@ description: >
 
 ## 5. notes/<slug>.md
 
-Written before the run and corrected after: the idea in one line; ceiling and expected gain with the arithmetic; what
+`./x new` writes the template. Fill `Ceiling:` and `Drop-if:` before coding (`drop` refuses without them) and
+`Criteria:` before any GPU job (`./x gpu` refuses without it). Written before the run and corrected after: the idea in one line; ceiling and expected gain with the arithmetic; what
 changed; the numbers with their command and commit (dev score, worst per-item dNLL, bytes, seconds); the fact learned;
 the next step or the DEAD line. Rewrite a wrong paragraph instead of striking it through, and commit it in the try.
 

@@ -16,7 +16,8 @@ your reasoning, `results/` holds the judge's records.
    before starting.
 2. `./x new <slug> "<one sentence: what changes, and why the score should move>"` — claims the idea, pushes
    `try/<who>/<slug>` and makes your worktree. Work there, not in the clone.
-3. Change `solution/`; write `notes/<slug>.md`.
+3. Change `solution/`; fill `notes/<slug>.md`, which `./x new` wrote: `drop` refuses without its `Ceiling:` and
+   `Drop-if:` lines, and `./x gpu` on a try refuses without `Criteria:`.
 4. `./x eval` — dev-split score, unlimited use. Prints your score, main's best and every limit.
 5. `./x land` — merges your branch into main's tree, runs the tests marked `solution` in `tests/` on the merged tree,
    scores dev + gate with main's own evaluator, and keeps the merge only if gate beats the best by `min_gain`. Prints
@@ -75,12 +76,8 @@ then ask the person.
 
 ## Skills
 
-| Open | When |
-|---|---|
-| `loop` | working unattended for hours, try after try |
-| `task-day` | the real problem is announced, or the task or evaluator must change |
-| `nano4` | before any `./x gpu`, and when a job fails |
-| `compression` | before choosing an idea: what is known about tensor and KV compression |
+`./x skills <words about the problem>` names the skill to read and what it costs; the index is
+`.agents/skills/INDEX.json`. Unsure: `loop`. The task changes: `task-day`. Before `./x gpu`: `nano4`.
 
 ## Rules grow from mistakes
 
