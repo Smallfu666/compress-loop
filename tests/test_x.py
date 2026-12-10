@@ -489,10 +489,61 @@ def test_an_invalid_result_without_a_failure_field_is_a_contract_failure(team):
 
 def test_the_measure_key_sees_the_task_files_that_really_run(team):
     wt = attempt(team, "ann", "task-edit", {"solution/score.txt": "2.0"})
-
-    def key():
-        return re.search(r"measure (\w+)", run(wt, "./x", "eval")).group(1)
-    before = key()
+    loader = importlib.machinery.SourceFileLoader("xmod", str(wt / "x"))
+    xmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("xmod", loader))
+    loader.exec_module(xmod)
+    before = xmod.measure_key(wt, wt / "solution", {"dev": "a"})
     conf = wt / "task/task.json"
     conf.write_text(conf.read_text().replace('"max_dnll": 0.01', '"max_dnll": 0.5'))
-    assert key() != before
+    assert xmod.measure_key(wt, wt / "solution", {"dev": "a"}) != before
+
+
+def test_a_baseline_lands_without_a_solution_change(team):
+    out = run(attempt(team, "ann", "baseline", {"notes/baseline.md": FILLED}), "./x", "land")
+    assert "LANDED" in out and "baseline" in out, out
+    rec = records(team)[0]
+    assert rec["verdict"] == "landed" and rec["gate"]["score"] == 1.0, rec
+    assert on_main(team, "solution/score.txt") == "1.0"
+    assert "LANDED" in run(attempt(team, "bob", "better", {"solution/score.txt": "2.0"}), "./x", "land")
+
+
+def test_a_baseline_record_has_no_gate_comparison(team):
+    run(attempt(team, "ann", "baseline", {"notes/baseline.md": FILLED}), "./x", "land")
+    rec = records(team)[0]
+    assert rec["gate_queries"] == 1 and rec["gate"]["score"] == 1.0, rec
+    assert "vs best" not in rec["reason"] and "->" not in rec["reason"], rec
+
+
+def test_eval_refuses_a_stale_task(team):
+    wt = attempt(team, "ann", "stale", {"solution/score.txt": "1.5"})
+    (wt / "task/eval.py").write_text((wt / "task/eval.py").read_text() + "\n# edited\n")
+    run(wt, "git", "commit", "-qam", "a judge of my own")
+    out = run(wt, "./x", "eval", ok=False)
+    assert "task/ differs from origin/main" in out, out
+    assert not (wt / ".runs").exists(), "a refused eval must not leave a result behind"
+
+
+def test_eval_refuses_an_untracked_task_file(team):
+    wt = attempt(team, "ann", "sneaky", {"solution/score.txt": "1.5"})
+    (wt / "task/data/dev").mkdir(parents=True)
+    (wt / "task/data/dev/new.txt").write_text("a text main does not have\n")
+    out = run(wt, "./x", "eval", ok=False)
+    assert "task/ differs from origin/main" in out and "new.txt" in out, out
+
+
+def test_land_refuses_when_no_test_is_marked_solution(team):
+    (team / "ann/tests").mkdir()
+    (team / "ann/tests/test_plain.py").write_text("def test_plain():\n    assert True\n")
+    run(team / "ann", "git", "add", "tests")
+    run(team / "ann", "git", "commit", "-q", "-m", "tests without a solution marker")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(attempt(team, "ann", "unjudged", {"solution/score.txt": "2.0"}), "./x", "land", ok=False)
+    assert "no test marked solution" in out, out
+    assert records(team) == [], records(team)
+
+
+def test_rejected_prints_the_next_step(team):
+    run(attempt(team, "ann", "first", {"solution/score.txt": "2.0"}), "./x", "land")
+    out = run(attempt(team, "bob", "worse", {"solution/score.txt": "1.5"}), "./x", "land", ok=False)
+    assert "REJECTED" in out and "next: fix it and run ./x land again" in out, out
+    assert "try/bob/worse" in run(team / "ann", "./x", "board")

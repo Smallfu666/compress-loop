@@ -171,6 +171,13 @@ def judged_items(root, split, one):
     return [names[int(one)] if one.isdigit() and int(one) < len(names) else one]
 
 
+def task_drift(root):
+    """The files under task/ this tree would judge with that origin/main does not have: edited and new ones."""
+    changed = git("diff", "--name-only", "origin/main", "--", "task", cwd=root, check=False).stdout.split()
+    new = git("ls-files", "--others", "--exclude-standard", "--", "task", cwd=root, check=False).stdout.split()
+    return sorted(set(changed) | set(new))
+
+
 def task_content(root):
     """The task files as they are on disk, prose aside; the gate by its tree object, so its texts are not read."""
     rows = [[n, file_hash(root / "task" / n)] for n in shipped(root / "task")
@@ -309,8 +316,11 @@ def full(ref):
 
 def cmd_eval(a):
     git("fetch", "-q", "--prune", "origin")
-    if git("diff", "--name-only", "origin/main", "--", "task", check=False).stdout.strip():
-        print("x: task/ differs from origin/main; merge main or undo your edit. `land` will use main's copy.", file=sys.stderr)
+    drift = task_drift(ROOT)
+    if drift:
+        shown = ", ".join(drift[:3]) + (f" and {len(drift) - 3} more" if len(drift) > 3 else "")
+        die(f"task/ differs from origin/main ({shown}): merge main or undo your edit and run ./x eval again. "
+            f"A score from another task version is not comparable, and `land` judges main's copy", 2)
     runs = ROOT / ".runs"
     runs.mkdir(exist_ok=True)
     out = runs / f"{now():%Y%m%dT%H%M%S}-{git('rev-parse', '--short', 'HEAD')}.json"
@@ -552,7 +562,8 @@ def run_solution_tests(root):
         die(f"the tests that concern solution/ did not finish in {TEST_TIMEOUT} s; not a score", 3)
     out = p.stdout + p.stderr
     if p.returncode == 5:
-        return None
+        die(f"tests/ has no test marked solution, so a codec that breaks one would land unjudged. "
+            f"Mark the tests that concern solution/ with @pytest.mark.solution, or remove tests/", 3)
     if p.returncode not in (0, 1):
         print(out[-3000:], file=sys.stderr)
         die(f"the tests that concern solution/ could not run (pytest rc={p.returncode}); not a score", 3)
@@ -588,12 +599,15 @@ def cmd_judge(a):
         die("main's solution/ matches no landed record on this task version (a revert or a hand edit left it "
             "without one), so there is no best to compare with. Nothing was scored: a person has to say which "
             "record is the best, or land a baseline again", 3)
-    if not any(p.startswith("solution/") for p in changed):
+    touches_solution = any(p.startswith("solution/") for p in changed)
+    baseline = b is None and not repair and not touches_solution
+    if not touches_solution:
         if b:
             die(f"solution/ is already the best on main ({b['slug']} by {b['who']}, gate {b['gate']['score']:.4f}); "
                 f"a teammate's landing contains your change, so there is nothing to land. Drop this try and take "
                 f"another idea")
-        die("nothing in solution/ changed")
+        if not baseline:
+            die("nothing in solution/ changed")
     conf = task_conf(ROOT)
     rec["measure_key"] = measure_key(ROOT, ROOT / "solution",
                                      {"dev": judged_items(ROOT, "dev", None), "gate": "*"})
@@ -670,12 +684,18 @@ def cmd_judge(a):
         else:
             rec.update(verdict="rejected", reason=f"gate {rec['gate']['score']:.4f} vs best {bar:.4f}, needs +{gain:.1%}")
     else:
-        rec.update(verdict="landed", reason=f"gate {bar or 0:.4f} -> {rec['gate']['score']:.4f}"
-                                             + (f"; also a repair for {', '.join(main_tests['failed'])}"
-                                                if repair else ""))
+        if baseline:
+            reason = f"baseline: the first record on this task version, gate {rec['gate']['score']:.4f}"
+        elif bar is None:
+            reason = f"first landing on this task version, no baseline recorded: gate {rec['gate']['score']:.4f}"
+        else:
+            reason = f"gate {bar:.4f} -> {rec['gate']['score']:.4f}" + (
+                f"; also a repair for {', '.join(main_tests['failed'])}" if repair else "")
+        rec.update(verdict="landed", reason=reason)
     if rec["verdict"] == "rejected":
         push_record(ROOT, rec)
         print(f"REJECTED {rec['reason']}")
+        print('next: fix it and run ./x land again, or close the try with ./x drop "<what killed it>"')
         sys.exit(4)
     msg = write_record(ROOT, rec, f"land {rec['slug']}: {rec['reason']}")
     git("commit", "-q", "--amend", "-m", msg)
