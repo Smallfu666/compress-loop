@@ -2,12 +2,15 @@
 import importlib
 import os
 import sys
+import traceback
 
 sys.dont_write_bytecode = True
 mode, solution, src, dst = sys.argv[1:]
 HERE = os.path.dirname(os.path.abspath(__file__))
 CWD = os.getcwd()
-sys.path[:] = [solution] + [p for p in sys.path if os.path.abspath(p or ".") not in (HERE, CWD)]
+sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") not in (HERE, CWD)]
+
+import numpy as np  # noqa: E402  (trusted, and loaded before the hook so the hook cannot slow the interpreter down)
 
 READ = tuple(os.path.realpath(p) for p in (CWD, solution, os.path.abspath(__file__), sys.base_prefix, sys.prefix)) + (
     "/proc", "/sys", "/dev", "/etc", "/usr", "/lib", "/lib64", "/opt")
@@ -54,20 +57,29 @@ def _hook(event, args):
         _deny(event)
 
 
-import numpy as np  # noqa: E402  (loaded before the hook so the hook cannot slow the interpreter down)
-
+open("started", "w").close()  # from here on any exit is the codec's, even os._exit
+sys.path.insert(0, solution)
 sys.addaudithook(_hook)
+
+
+def _fail(code, message):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
 try:
     codec = importlib.import_module("codec")
     if mode == "encode":
         blob = codec.encode(np.load(src))
         if not isinstance(blob, (bytes, bytearray)):
-            sys.exit("encode must return bytes")
-        open(dst, "wb").write(blob)
+            raise TypeError("encode must return bytes")
+        with open(dst, "wb") as f:
+            f.write(blob)
     else:
         np.save(dst, np.asarray(codec.decode(open(src, "rb").read()), dtype=np.float32))
-except BaseException:
+except BaseException as e:
     if not bad:
-        raise
+        traceback.print_exc()
+        _fail(44 if isinstance(e, MemoryError) else 42, f"{type(e).__name__}: {e}")
 if bad:
-    sys.exit(f"sandbox refused {bad[0]}")
+    _fail(43, f"sandbox refused {bad[0]}")

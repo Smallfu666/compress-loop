@@ -1,7 +1,11 @@
 """The landing rules, on throwaway clones with a fake evaluator that reads solution/score.txt."""
+import datetime as dt
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +28,16 @@ if os.environ.get("X_TEST_ARGV"):
 hook = s / "race.sh"
 if hook.exists() and a.split == "gate":
     subprocess.run(["bash", str(hook.resolve())], check=True)
+mode = s / "resource.txt"
+if mode.exists() and a.split == "gate":
+    words = mode.read_text().split()
+    if words[0] == "always" or not pathlib.Path(words[1]).exists():
+        if words[0] == "once":
+            pathlib.Path(words[1]).write_text("1")
+        pathlib.Path(a.out).write_text(json.dumps(dict(
+            score=None, valid=False, failure="resource", stage="timeout",
+            reasons=["encode took longer than 30 s"], metrics={})))
+        sys.exit()
 invalid = (s / "invalid.txt").exists()
 metrics = dict(packed_bytes=1234, mean_dnll=0.02 if invalid else 0.001, worst_dnll=0.03, max_encode_s=0.4,
                max_decode_s=0.3)
@@ -265,7 +279,7 @@ def test_a_drop_from_an_old_branch_keeps_a_teammates_newer_note(team):
     assert on_main(team, "notes/stale.md") == FILLED + "bob's own\n"
 
 
-def test_the_idea_line_can_be_replaced_after_a_rejection(team):
+def test_a_replaced_idea_line_does_not_buy_another_judge_pass(team):
     run(attempt(team, "ann", "first", {"solution/score.txt": "2.0"}), "./x", "land")
     wt = attempt(team, "bob", "knob", {"solution/score.txt": "1.5"})
     run(wt, "./x", "land", ok=False)
@@ -274,8 +288,9 @@ def test_the_idea_line_can_be_replaced_after_a_rejection(team):
     run(wt, "git", "push", "-q", "origin", "HEAD")
     open_line = [ln for ln in run(team / "ann", "./x", "board").splitlines() if "try/bob/knob" in ln]
     assert open_line and "knob 8 -> 12 with the same layout" in open_line[0], open_line
-    run(wt, "./x", "land", ok=False)
-    assert [r for r in records(team) if r["slug"] == "knob"][-1]["idea"] == "knob 8 -> 12 with the same layout"
+    out = run(wt, "./x", "land", ok=False)
+    assert "already rejected" in out and "1.5000" in out, out
+    assert [r for r in records(team) if r["slug"] == "knob"][-1]["idea"] == "idea of knob"
 
 
 def test_the_judge_never_reads_the_reference_cache(team):
@@ -341,3 +356,143 @@ def test_the_skills_check_fails_when_the_index_and_the_directories_disagree(tmp_
 
 def test_the_repo_skills_index_is_complete():
     assert subprocess.run([sys.executable, str(ROOT / "x"), "skills", "--check"], cwd=ROOT).returncode == 0
+
+
+def eval_key(wt, *args):
+    shutil.rmtree(wt / ".runs", ignore_errors=True)
+    run(wt, "./x", "eval", *args)
+    (f,) = list((wt / ".runs").glob("*.json"))
+    return json.loads(f.read_text())["measure_key"]
+
+
+def test_eval_records_the_measure_key_of_the_files_it_scores(team):
+    wt = attempt(team, "ann", "one", {"solution/score.txt": "2.0"})
+    plain = eval_key(wt)
+    assert plain, "the eval result carries no measure key"
+    first, second = eval_key(wt, "--one", "0"), eval_key(wt, "--one", "1")
+    assert len({plain, first, second}) == 3, (plain, first, second)
+    (wt / "solution/score.txt").write_text("2.5")
+    assert eval_key(wt) != plain, "an uncommitted change kept the key of the committed files"
+    elsewhere = team / "elsewhere"
+    elsewhere.mkdir(exist_ok=True)
+    (elsewhere / "codec.py").write_text("def encode(kv):\n    return b''\n")
+    (elsewhere / "score.txt").write_text("3.0")
+    assert eval_key(wt, "--solution", str(elsewhere)) != plain
+
+
+def test_a_record_carries_the_v2_fields(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    rec = [r for r in records(team) if r["slug"] == "one"][0]
+    assert rec["v"] == 2 and rec["attempt"] in rec["id"], rec
+    assert rec["measure_key"] and rec["gate_queries"] == 1, rec
+    assert rec["failure"] is None and rec["stage"] is None, rec
+    assert rec["env"]["on"] == "local" and rec["env"]["lock"], rec
+
+
+def test_record_names_do_not_collide_within_one_second(team):
+    loader = importlib.machinery.SourceFileLoader("xmod", str(ROOT / "x"))
+    xmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("xmod", loader))
+    loader.exec_module(xmod)
+    xmod.now = lambda: dt.datetime(2026, 1, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
+    head = run(team / "ann", "git", "rev-parse", "HEAD").strip()
+    recs = [xmod.base_record("try/ann/same", head, head, team / "ann") for _ in range(5)]
+    assert len({r["id"] for r in recs}) == 5 and len({r["attempt"] for r in recs}) == 5
+    assert all(r["id"].startswith(r["attempt"]) for r in recs)
+
+
+def test_a_second_land_of_the_same_measurement_is_refused_without_scoring(team):
+    run(attempt(team, "ann", "first", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "knob", {"solution/score.txt": "1.5"})
+    assert "REJECTED" in run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert count.read_text().split() == ["dev", "gate"]
+    run(wt, "git", "commit", "-q", "--allow-empty", "-m", "an empty commit is not a change")
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already rejected" in out and "commit a change first" in out, out
+    (wt / "notes").mkdir(exist_ok=True)
+    (wt / "notes/why.md").write_text("only a note\n")
+    run(wt, "git", "add", "notes/why.md")
+    run(wt, "git", "commit", "-q", "-m", "only a note")
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already rejected" in out, out
+    assert count.read_text().split() == ["dev", "gate"], count.read_text()
+    assert len([r for r in records(team) if r["slug"] == "knob"]) == 1
+
+
+def test_a_person_revert_makes_an_old_rejection_land_without_a_second_gate_query(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "same-measurement", {"solution/score.txt": "2.1", "solution/add/b.txt": "0.0\n"})
+    run(attempt(team, "ann", "two", {"solution/score.txt": "2.1"}), "./x", "land")
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "REJECTED" in out and "needs +1.0%" in out, out
+    assert count.read_text().split() == ["dev", "gate"], count.read_text()
+    landing = run(team / "hub.git", "git", "log", "--first-parent", "--merges", "-1", "--format=%H", "main").strip()
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    run(team / "ann", "git", "revert", "--no-edit", "-m", "1", landing)
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
+    assert "reused" in out and "LANDED" in out, out
+    assert count.read_text().split() == ["dev", "gate"], count.read_text()
+    rec = [r for r in records(team) if r["slug"] == "same-measurement"][-1]
+    assert rec["verdict"] == "landed" and rec["gate_queries"] == 0, rec
+
+
+def test_a_changed_lock_is_a_different_measurement(team):
+    run(attempt(team, "ann", "best", {"solution/score.txt": "2.0"}), "./x", "land")
+    count = team / "count"
+    wt = attempt(team, "bob", "worse", {"solution/score.txt": "1.5"})
+    run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert count.read_text().split() == ["dev", "gate"]
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    lock = (team / "ann/uv.lock").read_text()
+    (team / "ann/uv.lock").write_text(lock + "# a different lock\n")
+    run(team / "ann", "git", "commit", "-qam", "a person changes the lock")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already rejected" not in out, out
+    assert count.read_text().split() == ["dev", "gate", "dev", "gate"], (count.read_text(), out)
+    assert len({r["measure_key"] for r in records(team) if r["slug"] == "worse"}) == 2
+
+
+def test_a_resource_failure_is_retried_once_in_the_same_land(team):
+    count, flag = team / "count", team / "flag"
+    wt = attempt(team, "ann", "slow", {"solution/score.txt": "2.0", "solution/resource.txt": f"once {flag}\n"})
+    out = run(wt, "./x", "land", X_TEST_COUNT=str(count))
+    assert "LANDED" in out and "retrying once" in out, out
+    assert count.read_text().split() == ["dev", "gate", "gate"], count.read_text()
+    rec = [r for r in records(team) if r["slug"] == "slow"][0]
+    assert rec["verdict"] == "landed" and rec["gate_queries"] == 2, rec
+
+
+def test_a_resource_failure_does_not_block_the_next_land(team):
+    count = team / "count"
+    wt = attempt(team, "ann", "timeout", {"solution/score.txt": "2.0", "solution/resource.txt": "always x\n"})
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "REJECTED" in out, out
+    rec = [r for r in records(team) if r["slug"] == "timeout"][0]
+    assert rec["failure"] == "resource" and rec["stage"] == "timeout" and rec["verdict"] == "rejected", rec
+    assert count.read_text().split() == ["dev", "gate", "gate"], count.read_text()
+    out = run(wt, "./x", "land", ok=False, X_TEST_COUNT=str(count))
+    assert "already rejected" not in out, out
+    assert count.read_text().split() == ["dev", "gate", "gate", "dev", "gate", "gate"], count.read_text()
+
+
+def test_an_invalid_result_without_a_failure_field_is_a_contract_failure(team):
+    wt = attempt(team, "ann", "too-lossy", {"solution/score.txt": "4.0", "solution/invalid.txt": "x"})
+    run(wt, "./x", "land", ok=False)
+    rec = [r for r in records(team) if r["slug"] == "too-lossy"][0]
+    assert rec["failure"] == "contract" and rec["stage"] == "dev", rec
+
+
+def test_the_measure_key_sees_the_task_files_that_really_run(team):
+    wt = attempt(team, "ann", "task-edit", {"solution/score.txt": "2.0"})
+
+    def key():
+        return re.search(r"measure (\w+)", run(wt, "./x", "eval")).group(1)
+    before = key()
+    conf = wt / "task/task.json"
+    conf.write_text(conf.read_text().replace('"max_dnll": 0.01', '"max_dnll": 0.5'))
+    assert key() != before

@@ -13,11 +13,13 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FAKE_EVAL = """
-import argparse, json, pathlib, time
+import argparse, json, os, pathlib, time
 ap = argparse.ArgumentParser()
 for o in ("--solution", "--split", "--out"): ap.add_argument(o)
 a = ap.parse_args()
 s = pathlib.Path(a.solution)
+if os.environ.get("X_TEST_COUNT"):
+    open(os.environ["X_TEST_COUNT"], "a").write(a.split + "\\n")
 mode = s / "mode.txt"
 if mode.exists() and mode.read_text().strip().startswith("sleep"):
     time.sleep(float(mode.read_text().split()[1]))
@@ -176,3 +178,51 @@ def test_an_invalid_result_is_never_recorded_as_a_score(team):
     run(attempt(team, "bob", "broken", {"solution/score.txt": "-1"}), "./x", "land", ok=False)
     rec = [r for r in records(team) if r["slug"] == "broken"][0]
     assert rec["dev"]["score"] is None and rec["dev"]["metrics"]["score_if_valid"] == -1.0, rec
+
+
+def push_as_person(team, rec, files=None):
+    """A person's commit straight to main: a hand-written record, the way a reverted or edited one arrives."""
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    for name, text in (files or {}).items():
+        (team / "ann" / name).parent.mkdir(parents=True, exist_ok=True)
+        (team / "ann" / name).write_text(text)
+    path = team / "ann/results" / f"{rec['id']}.json"
+    path.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    run(team / "ann", "git", "add", "-A")
+    run(team / "ann", "git", "commit", "-q", "-m", "a person writes a record")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+
+
+def v1_record(task, slug, gate, when):
+    """A record from before v2: no v, attempt, failure, stage, measure key, env or gate count."""
+    scored = {"score": gate, "valid": True, "reasons": [], "metrics": {}}
+    return dict(id=f"{when[:10]}-{slug}", time=when, who="ann", slug=slug, branch=f"try/ann/{slug}",
+                sha="0" * 40, main="0" * 40, task=task, verdict="landed", dev=dict(scored), gate=dict(scored),
+                reason=f"gate 0.0000 -> {gate:.4f}")
+
+
+def test_the_best_is_the_latest_in_history_not_the_latest_clock(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    run(attempt(team, "bob", "two", {"solution/score.txt": "2.1"}), "./x", "land")
+    task = [r for r in records(team) if r["slug"] == "two"][0]["task"]
+    push_as_person(team, v1_record(task, "hand-written", 3.0, "2020-01-01T00:00:00+00:00"))
+    board = run(team / "bob", "./x", "board")
+    assert "gate 3.0000" in board and "hand-written" in board, board
+    out = run(attempt(team, "bob", "almost", {"solution/score.txt": "3.01"}), "./x", "land", ok=False)
+    assert "REJECTED" in out and "vs best 3.0000" in out, out
+    assert on_main(team, "solution/score.txt") == "2.1"
+
+
+def test_a_hand_edited_solution_without_a_record_stops_the_land(team):
+    run(attempt(team, "ann", "one", {"solution/score.txt": "2.0"}), "./x", "land")
+    run(team / "ann", "git", "fetch", "-q")
+    run(team / "ann", "git", "reset", "-q", "--hard", "origin/main")
+    (team / "ann/solution/score.txt").write_text("2.5")
+    run(team / "ann", "git", "commit", "-qam", "a person edits solution/ without a record")
+    run(team / "ann", "git", "push", "-q", "origin", "main", X_HUMAN="1")
+    count = team / "count"
+    out = run(attempt(team, "bob", "after", {"solution/score.txt": "2.6"}), "./x", "land", ok=False,
+              X_TEST_COUNT=str(count))
+    assert "matches no landed record" in out and "a person" in out, out
+    assert not count.exists(), count.read_text()
