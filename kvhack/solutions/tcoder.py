@@ -1,7 +1,9 @@
-"""Interleaved rANS for a quantised coefficient matrix, vectorised over S streams.
+"""Interleaved rANS over a flat symbol stream, vectorised across S streams.
 
-Every step advances all streams by one symbol, so the Python loop runs ceil(n*r/S) times. A stream is one rANS
-coder: state in int64 (32-bit range), at most one 16-bit word renormalised per symbol, 12-bit probabilities.
+Every symbol carries its own table id; each step advances all S streams by one symbol, so the Python loop runs
+ceil(N/S) times and only touches S elements. States are 32 bit in int64, probabilities have 12 bits, and a symbol
+renormalises at most one 16-bit word. Words are kept as int16 bit patterns because torch 2.11 CUDA cannot
+advanced-index 16-bit unsigned tensors.
 """
 import math
 
@@ -31,134 +33,176 @@ def _normalise(counts):
     return f.to(torch.int32)
 
 
-def _slot_table(freq):
-    """[G, K] frequencies summing to _M -> [G, _M] symbol per slot."""
-    g, k = freq.shape
-    sym = torch.arange(k, device=freq.device).repeat(g)
-    return torch.repeat_interleave(sym, freq.reshape(-1)).to(torch.uint8).reshape(g, _M)
+def _geometry(alpha, used):
+    """Per-group alphabet size, flat table offset and flat slot-table offset (all int32 [G])."""
+    size = torch.where(used, 2 * alpha.long() + 2, torch.zeros_like(alpha.long()))
+    off = size.cumsum(0) - size
+    rank = used.long().cumsum(0) - 1
+    soff = torch.where(used, rank * _M, torch.zeros_like(rank))
+    return size.to(torch.int32), off.to(torch.int32), soff.to(torch.int32)
 
 
-def encode(q, group, streams=0):
-    n, r = q.shape
-    dev = q.device
-    total = n * r
-    g = group.to(device=dev, dtype=torch.int64)
-    if g.numel() != r:
-        raise ValueError("group must have one entry per column")
-    ng = int(g.max()) + 1 if r else 1
-    qf = q.reshape(-1)
-    a = min(max(int(qf.max()), -int(qf.min())), 127) if total else 0
-    esc = 2 * a + 1
-    nal = 2 * a + 2
-    outside = (qf < -a) | (qf > a)
-    ev = qf[outside].to(torch.int16)
-    sym = (qf.clamp(-a, a) + a).to(torch.uint8)
-    sym[outside] = esc
+def _symbols(v, g, alpha):
+    a = alpha[g]
+    return torch.clamp(v, -a, a) + a, (v < -a) | (v > a), a
 
-    counts = torch.zeros((ng, nal), dtype=torch.int64, device=dev)
-    s2 = sym.reshape(n, r)
-    for t in range(ng):
-        cols = (g == t).nonzero(as_tuple=True)[0]
-        if cols.numel():
-            counts[t] = torch.bincount(s2.index_select(1, cols).reshape(-1), minlength=nal)
-    f = _normalise(counts)
-    cum = f.cumsum(1) - f
 
+def encode(sym, grp, ngroups, streams=0):
+    n = sym.numel()
+    if grp.numel() != n:
+        raise ValueError("grp must have one id per symbol")
+    dev = sym.device
+    grp = grp.to(dev)
     s = int(streams)
     if s <= 0:
-        s = 1 << int(round(math.log2(max(1, total // 1500)))) if total else 256
-        s = min(max(s, 256), 65536)
+        s = 1 << int(round(math.log2(max(1, n // 3000)))) if n else 256
+        s = min(max(s, 256), 131072)
     if s < 1:
         raise ValueError("streams must be positive")
-    k = (total + s - 1) // s
+    steps = (n + s - 1) // s
+    vbuf = torch.zeros(s, dtype=torch.int32, device=dev)
+    gbuf = torch.zeros(s, dtype=torch.int32, device=dev)
+    alpha = torch.zeros(ngroups, dtype=torch.int32, device=dev)
+    for step in range(steps):
+        lo = step * s
+        cnt = min(s, n - lo)
+        vbuf[:cnt] = sym[lo:lo + cnt]
+        gbuf[:cnt] = grp[lo:lo + cnt]
+        alpha.scatter_reduce_(0, gbuf[:cnt].long(), vbuf[:cnt].abs(), reduce="amax")
+    alpha8 = alpha.clamp(max=127).to(torch.uint8)
+    alpha32 = alpha8.to(torch.int32)
 
-    j0 = torch.arange(s, device=dev) % r if r else torch.zeros(s, dtype=torch.int64, device=dev)
-    pad = f.argmax(1)[g] if r else torch.zeros(0, dtype=torch.int32, device=dev)
-    syms = torch.empty(k * s, dtype=torch.uint8, device=dev)
-    syms[:total] = sym
-    if k * s > total:
-        p = torch.arange(total, k * s, device=dev)
-        syms[total:] = pad[p % r]
-    ff = f.reshape(-1)
-    cc = cum.reshape(-1)
+    counts = torch.zeros((ngroups, 256), dtype=torch.int64, device=dev)
+    flat = counts.reshape(-1)
+    ones = torch.ones(s, dtype=torch.int64, device=dev)
+    for step in range(steps):
+        lo = step * s
+        cnt = min(s, n - lo)
+        vbuf[:cnt] = sym[lo:lo + cnt]
+        gbuf[:cnt] = grp[lo:lo + cnt]
+        sy, out, a = _symbols(vbuf[:cnt], gbuf[:cnt], alpha32)
+        sy = torch.where(out, 2 * a + 1, sy)
+        flat.scatter_add_(0, (gbuf[:cnt] * 256 + sy).long(), ones[:cnt])
+    used = counts.sum(1) > 0
+    size, off, _ = _geometry(alpha8, used)
+    total = int(size.sum())
+    freq_full = _normalise(counts)
+    tab = torch.empty(total, dtype=torch.int16, device=dev)
+    u = used.nonzero().flatten()
+    for t in u.tolist():
+        nt = int(size[t])
+        tab[off[t]:off[t] + nt] = freq_full[t, :nt].to(torch.int16)
+    tab32 = tab.to(torch.int32)
+    pref = tab32.cumsum(0) - tab32
+    rep = torch.repeat_interleave(off[u], size[u].long())
+    cum = pref - pref[rep]
+    pg = int(u[0]) if u.numel() else 0
+    pad_sym = int(freq_full[pg].argmax()) if u.numel() else 0
+
     x = torch.full((s,), _LOW, dtype=torch.int64, device=dev)
+    gbuf.fill_(pg)
+    rows = min(steps, max(1, n // s)) if n else 1
+    buf = torch.empty((rows, s), dtype=torch.int16, device=dev)
+    mask = torch.empty((rows, s), dtype=torch.bool, device=dev)
     parts = []
-    for step in range(k - 1, -1, -1):
-        j = j0 + (step * s) % r
-        j = torch.where(j >= r, j - r, j)
-        gt = g[j]
-        idx = gt * nal + syms[step * s:(step + 1) * s].long()
-        fq = ff[idx].to(torch.int64)
-        cq = cc[idx].to(torch.int64)
-        emit = x >= fq * _THRESH
-        parts.append((x & 0xFFFF).to(torch.uint16)[emit])
-        x = torch.where(emit, x >> 16, x)
-        x = (x // fq) * _M + (x % fq) + cq
-    # encoder emits step k-1 first; the decoder consumes step 0 first, so reverse the per-step chunks
-    words = torch.cat(parts[::-1]) if parts else torch.zeros(0, dtype=torch.uint16, device=dev)
-
-    if ng <= 256:
-        gs = g.to(torch.uint8)
-    elif ng <= 32768:
-        gs = g.to(torch.int16)
-    else:
-        gs = g.to(torch.int32)
+    esc_parts = []
+    for end in range(steps, 0, -rows):
+        start = max(0, end - rows)
+        m = end - start
+        for step in range(end - 1, start - 1, -1):
+            lo = step * s
+            cnt = min(s, n - lo)
+            vbuf[:cnt] = sym[lo:lo + cnt]
+            gbuf[:cnt] = grp[lo:lo + cnt]
+            gbuf[cnt:] = pg
+            sy, out, a = _symbols(vbuf, gbuf, alpha32)
+            out[cnt:] = False
+            if u.numel():
+                esc_parts.append(vbuf[out].to(torch.int16))
+            sy = torch.where(out, 2 * a + 1, sy)
+            sy[cnt:] = pad_sym
+            idx = off[gbuf] + sy
+            fq = tab32[idx].to(torch.int64)
+            cq = cum[idx].to(torch.int64)
+            emit = x >= fq * _THRESH
+            buf[step - start] = ((((x & 0xFFFF) + 32768) & 0xFFFF) - 32768).to(torch.int16)
+            mask[step - start] = emit
+            x = torch.where(emit, x >> 16, x)
+            x = (x // fq) * _M + (x % fq) + cq
+        parts.append(buf[:m][mask[:m]])
+    words = torch.cat(parts[::-1]) if parts else torch.empty(0, dtype=torch.int16, device=dev)
+    ev = torch.cat(esc_parts[::-1]) if esc_parts else torch.empty(0, dtype=torch.int16, device=dev)
     return {
         "n": int(n),
-        "r": int(r),
-        "freq": f.to(torch.int16),
-        "group": gs,
+        "freq": tab,
+        "alpha": alpha8,
+        "used": used.to(torch.uint8),
         "states": x.to(torch.int32),
         "words": words,
         "esc": ev,
     }
 
 
-def decode(obj):
+def decode(obj, grp):
     n = int(obj["n"])
-    r = int(obj["r"])
+    if grp.numel() != n:
+        raise ValueError("grp must match the encoded length")
     freq = obj["freq"]
     dev = freq.device
-    g = obj["group"].to(device=dev, dtype=torch.int64)
-    ev = obj["esc"].to(device=dev, dtype=torch.int16)
-    words = obj["words"].to(device=dev)
-    x = obj["states"].to(device=dev, dtype=torch.int64)
-    ng, nal = freq.shape
-    f = freq.to(torch.int32)
-    cum = f.cumsum(1) - f
-    s2s = _slot_table(f)
-    s = x.numel()
-    total = n * r
-    k = (total + s - 1) // s
-    j0 = torch.arange(s, device=dev) % r if r else torch.zeros(s, dtype=torch.int64, device=dev)
-    ff = f.reshape(-1)
-    cc = cum.reshape(-1)
-    ss = s2s.reshape(-1)
+    grp = grp.to(dev)
+    alpha8 = obj["alpha"].to(dev)
+    used = obj["used"].to(dev).to(torch.bool)
+    words = obj["words"].to(dev)
+    ev = obj["esc"].to(dev)
+    states = obj["states"].to(dev)
+    size, off, soff = _geometry(alpha8, used)
+    tab32 = freq.to(torch.int32)
+    pref = tab32.cumsum(0) - tab32
+    u = used.nonzero().flatten()
+    rep = torch.repeat_interleave(off[u], size[u].long())
+    cum = pref - pref[rep]
+    ids = torch.arange(tab32.numel(), device=dev) - rep
+    s2s = torch.repeat_interleave(ids, tab32.long()).to(torch.uint8)
+    alpha32 = alpha8.to(torch.int32)
+    s = states.numel()
+    steps = (n + s - 1) // s
+    pg = int(u[0]) if u.numel() else 0
+    gbuf = torch.full((s,), pg, dtype=torch.int32, device=dev)
+    out = torch.empty(n, dtype=torch.int16, device=dev)
+    x = states.to(torch.int64)
     nw = words.numel()
-    syms = torch.empty(k * s, dtype=torch.uint8, device=dev)
+    ne = ev.numel()
     ptr = torch.zeros((), dtype=torch.int64, device=dev)
-    for step in range(k):
-        j = j0 + (step * s) % r
-        j = torch.where(j >= r, j - r, j)
-        gt = g[j]
+    eptr = torch.zeros((), dtype=torch.int64, device=dev)
+    for step in range(steps):
+        lo = step * s
+        cnt = min(s, n - lo)
+        gbuf[:cnt] = grp[lo:lo + cnt]
+        gbuf[cnt:] = pg
         slot = x & (_M - 1)
-        sy = ss[gt * _M + slot]
-        syms[step * s:(step + 1) * s] = sy
-        idx = gt * nal + sy.long()
-        fq = ff[idx].to(torch.int64)
-        cq = cc[idx].to(torch.int64)
-        x = fq * (x >> _PREC) + slot - cq
+        slot32 = slot.to(torch.int32)
+        a = alpha32[gbuf]
+        sy = s2s[soff[gbuf] + slot32].to(torch.int32)
+        val = sy - a
+        idx = off[gbuf] + sy
+        fq = tab32[idx]
+        cq = cum[idx]
+        x = fq.to(torch.int64) * (x >> _PREC) + slot - cq.to(torch.int64)
         need = x < _LOW
         cs = torch.cumsum(need.to(torch.int64), 0)
-        take = (ptr + cs - 1).clamp(min=0, max=nw - 1) if nw else cs
-        x = torch.where(need, (x << 16) | words[take].to(torch.int64), x) if nw else x
+        if nw:
+            take = (ptr + cs - 1).clamp(min=0, max=nw - 1).to(torch.int32)
+            w = words[take].to(torch.int32) & 0xFFFF
+            x = torch.where(need, (x << 16) | w.to(torch.int64), x)
         ptr = ptr + cs[-1]
-    if int(ptr) != nw or not bool((x == _LOW).all()):
+        esc = sy > 2 * a
+        esc[cnt:] = False
+        if ne:
+            ecs = torch.cumsum(esc.to(torch.int64), 0)
+            eidx = (eptr + ecs - 1).clamp(min=0, max=ne - 1).to(torch.int32)
+            val = torch.where(esc, ev[eidx].to(torch.int32), val)
+            eptr = eptr + ecs[-1]
+        out[lo:lo + cnt] = val[:cnt].to(torch.int16)
+    if int(ptr) != nw or int(eptr) != ne or not bool((x == _LOW).all()):
         raise ValueError("corrupt rANS stream")
-    sym = syms[:total]
-    out = sym.to(torch.int16) - (nal // 2 - 1)
-    esc = nal - 1
-    m = sym == esc
-    if bool(m.any()):
-        out[m] = ev
-    return out.reshape(n, r)
+    return out
