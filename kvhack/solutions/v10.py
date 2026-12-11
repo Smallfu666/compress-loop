@@ -8,7 +8,7 @@ below the step is not coded at all, since rounding it to zero is already its che
 Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap scorer and the fitted basis as int8
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
-KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_ROWNORM, KVH_ASSETS, KVH_LOG.
+KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_ASSETS, KVH_LOG.
 """
 import json
 import math
@@ -180,6 +180,14 @@ class KVCompressor:
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
         self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
+        self.rnd = float(os.environ.get("KVH_RND", "0.5"))
+        shrink = os.environ.get("KVH_SHRINK", "0")
+        self.auto_shrink = shrink == "auto"
+        self.shrink = 0.0 if self.auto_shrink else float(shrink)
+        if not 0 <= self.rnd <= 0.5 or not 0 <= self.shrink < 0.5:
+            raise ValueError("v10 requires 0 <= KVH_RND <= 0.5 and 0 <= KVH_SHRINK < 0.5 or auto")
+        # Fractions in [0.5, 1) sit on a 2^-24 grid in float32. Round the entry threshold up to that grid.
+        self.round_cut = 1 - math.floor(self.rnd * 2**24) / 2**24
         self.rownorm = os.environ.get("KVH_ROWNORM", "0") == "1"
         self.log = os.environ.get("KVH_LOG", "")
         if model is not None:
@@ -296,44 +304,56 @@ class KVCompressor:
                 factor = self.mult[l][j] if self.mult is not None else 1.0
                 step, tail = steps[j] * factor, tstep[j] * factor
                 cb, gb, ct, gt = self._groups(var[l, j].view(nvec, -1), step, tail, 25 if j else 0)
-                # how many columns each head codes, and where its slice of the compacted group vector starts
-                ncb, nct = torch.stack([cb.sum(-1), ct.sum(-1)]).tolist()
+                stepr = torch.where(body, torch.tensor(step, device=dev), torch.tensor(tail, device=dev))
                 recs.append(dict(rows=rows, head=head, body=body, Rl=Rl, spans=spans, cb=cb, ct=ct,
-                                 gb=gb, gt=gt, ncb=ncb, nct=nct, step=step, tail=tail,
-                                 gb_at=[sum(ncb[:h]) for h in range(nvec)], gt_at=[sum(nct[:h]) for h in range(nvec)]))
+                                 gb=gb, gt=gt, stepr=stepr))
             out.append(recs)
         return out
 
-    def _codes(self, rec):
-        """One (layer, K/V) block's coded-column mask and per-row step."""
+    def _code_mask(self, rec):
+        """One (layer, K/V) block's coded-column mask."""
         nrow, dev = rec["head"].numel(), rec["head"].device
         cmask = torch.empty((nrow, rec["cb"].shape[1]), dtype=torch.bool, device=dev)
         for h, (a, m, b) in enumerate(rec["spans"]):
             cmask[a:m] = rec["cb"][h]  # a broadcast row, not a gather: a head's rows are contiguous
             cmask[m:b] = rec["ct"][h]
-        stepr = torch.where(rec["body"], torch.tensor(rec["step"], device=dev),
-                            torch.tensor(rec["tail"], device=dev))
-        return cmask, stepr
+        return cmask
 
     def _grps(self, rec):
         """The group id of every symbol, in the order the column mask flattens the block (head -> row -> column)."""
+        cb, ct = rec["cb"], rec["ct"]
+        ncb, nct = torch.stack([cb.sum(-1), ct.sum(-1)]).tolist()
+        gb, gt = rec["gb"][cb].split(ncb), rec["gt"][ct].split(nct)
         parts = []
         for h, (a, m, b) in enumerate(rec["spans"]):
-            cb, ct = rec["gb_at"][h], rec["gt_at"][h]
-            parts += [rec["gb"][cb:cb + rec["ncb"][h]].repeat(m - a),
-                      rec["gt"][ct:ct + rec["nct"][h]].repeat(b - m)]
+            parts += [gb[h].repeat(m - a), gt[h].repeat(b - m)]
         return torch.cat(parts)
 
     def _groups(self, var, step, tstep, base):
-        # bin = half-octaves between a coordinate's fixed spread and the step; below BIN_LO rounding is always zero.
+        # The fixed spread cutoff drops low-variance coordinates. Actual samples can exceed the fitted spread.
         # Every op is elementwise in float64, so taking a layer's heads together keeps each value's bits.
         v = var.double().clamp_min(1e-24).sqrt()
         b = (2 * (v / step).log2()).round().long()
         t = (2 * (v / tstep).log2()).round().long()
         cb, ct = b >= BIN_LO, t >= BIN_LO
-        gb = (b.clamp(BIN_LO, BIN_HI) + 4 + base)[cb].to(torch.uint8)
-        gt = (t.clamp(BIN_LO, BIN_HI) + 4 + base)[ct].to(torch.uint8)
+        gb = (b.clamp(BIN_LO, BIN_HI) + 4 + base).to(torch.uint8)
+        gt = (t.clamp(BIN_LO, BIN_HI) + 4 + base).to(torch.uint8)
         return cb, gb, ct, gt
+
+    def _quantize(self, scaled, body):
+        q = scaled.round()
+        if self.rnd != 0.5:
+            magnitude = scaled.abs()
+            whole = magnitude.floor()
+            deadzone = (whole + (magnitude - whole >= self.round_cut)).copysign(scaled)
+            q = torch.where(body[:, None], deadzone, q)
+        return q.clamp_(-32767, 32767)
+
+    @staticmethod
+    def _reconstruct(q, rec, shrink):
+        if shrink is not None:
+            q = q - q.sign() * (rec["body"][:, None] * shrink)
+        return q * rec["stepr"][:, None]
 
     @staticmethod
     def _read_steps(header):
@@ -354,13 +374,15 @@ class KVCompressor:
         steps, tstep = self.step, (self.step[0] * self.tailstep, self.step[1] * self.tailstep)
         try:
             header = torch.tensor([round(x * 1e4) for x in (*steps, self.tailstep)], dtype=torch.int64)
-            if self.mult is not None:
-                # Apply the fitted factors to exactly the base steps the decoder reads.
+            if self.mult is not None or self.rnd != 0.5 or self.auto_shrink or self.shrink:
+                # Use exactly the base steps the decoder reads.
                 steps, tstep = self._read_steps(header)
                 if min(*steps, *tstep) <= 0:
                     raise ValueError("v10 needs positive steps at the header's 1e-4 precision")
             mask = self._select(self._scores(kv), nsink, nbody, ntail)
             layout = self._layout(mask, ntail, steps, tstep, H, var)
+            columns = torch.zeros_like(var, dtype=torch.bool) if self.rnd != 0.5 and nbody > ntail else None
+            fitted = torch.zeros((L, 2), dtype=torch.float16, device=dev) if self.auto_shrink and nbody > ntail else None
             hm = hadamard(d).to(dev)
             cos, sin = rope_cos_sin(n, d, dev)
             mus, ss, sk, sv, rn, syms, grps = [], [], [], [], [], [], []
@@ -390,7 +412,6 @@ class KVCompressor:
                     nrow = rec["rows"].numel()
                     if nrow == 0:
                         continue
-                    cmask, stepr = self._codes(rec)
                     x0 = xs[j][rec["rows"], rec["head"]] if self.unit == "head" \
                         else xs[j][rec["rows"]].reshape(nrow, dv)
                     xr, g = x0, None
@@ -405,11 +426,25 @@ class KVCompressor:
                     for h, (a, m, b) in enumerate(rec["spans"]):
                         if b > a:
                             y[a:b] = xr[a:b] @ (B[l, j, h] if self.unit == "head" else B[l, j])
-                    q = (y / stepr[:, None]).round().clamp(-32767, 32767)
+                    scaled = y / rec["stepr"][:, None]
+                    q = self._quantize(scaled, rec["body"])
+                    if columns is not None:
+                        live = torch.stack([q[a:m].ne(0).any(0) for a, m, _ in rec["spans"]])
+                        rec["cb"] &= live
+                        columns[l, j] = rec["cb"].view_as(columns[l, j])
+                    cmask = self._code_mask(rec)
                     syms.append(q[cmask].to(torch.int16))
                     grps.append(self._grps(rec))
+                    shrink = self.shrink or None
+                    if fitted is not None:
+                        use = cmask & rec["body"][:, None] & (q != 0)
+                        residual = (q.abs() - scaled.abs()).masked_fill_(~use, 0)
+                        d_fit = residual.sum() / use.sum().clamp_min(1)
+                        # Largest fp16 below 0.5. Both processes use the stored value.
+                        fitted[l, j] = d_fit.clamp(0, 0.499755859375)
+                        shrink = fitted[l, j].float()
                     if self.log:
-                        e = (q * stepr[:, None] - y).pow(2)
+                        e = (self._reconstruct(q.masked_fill(~cmask, 0), rec, shrink) - y).pow(2)
                         if g is not None:
                             e = e * g[:, None].pow(2)
                         s_f, mu_f = sl[j].float(), ml[j].float()
@@ -428,6 +463,10 @@ class KVCompressor:
                        mu=torch.stack(mus), s=torch.stack(ss), sink=dict(k=sk, v=sv),
                        rn=torch.cat(rn) if rn else None,
                        steps=header)
+            if columns is not None:
+                obj["columns"] = pack_mask(columns.reshape(-1, dv))
+            if fitted is not None or self.shrink:
+                obj["shrink"] = fitted if fitted is not None else self.shrink
             if self.log:
                 rel = (err / den.clamp_min(1e-12)).tolist()
                 with open(self.log, "a") as f:
@@ -435,7 +474,7 @@ class KVCompressor:
                         n=n, kept=float(mask.float().mean()) if mask.numel() else 0.0,
                         rans=_nbytes(obj["rans"]), mask=_nbytes(obj["mask"]),
                         ms=_nbytes(obj["mu"]) + _nbytes(obj["s"]), sink=_nbytes(obj["sink"]),
-                        rn=_nbytes(obj["rn"]), other=0,
+                        rn=_nbytes(obj["rn"]), other=_nbytes(obj.get("columns")) + _nbytes(fitted),
                         rel_k=rel[0], rel_v=rel[1])) + "\n")
             return obj
         finally:
@@ -458,13 +497,17 @@ class KVCompressor:
         mask = unpack_mask(c["mask"], nrows, nbody)
         mask = mask.view(L, H, nbody) if self.unit == "head" else mask.view(L, nbody)
         layout = self._layout(mask, ntail, steps, tstep, H, var)
+        columns = unpack_mask(c["columns"], var.numel() // dv, dv).view_as(var) if "columns" in c else None
+        shrink = c.get("shrink")
         grps, at = [], 0
         for l in range(L):
             for j in (0, 1):
                 rec = layout[l][j]
-                cmask, stepr = self._codes(rec)
+                if columns is not None:
+                    rec["cb"] &= columns[l, j].view_as(rec["cb"])
+                cmask = self._code_mask(rec)
                 grp = self._grps(rec)
-                rec.update(cmask=cmask, stepr=stepr, at=at, nsym=grp.numel())
+                rec.update(cmask=cmask, at=at, nsym=grp.numel())
                 grps.append(grp)
                 at += rec["nsym"]
         sym = tcoder.decode(c["rans"], torch.cat(grps)).to(dev) if at else \
@@ -487,7 +530,8 @@ class KVCompressor:
                 y = torch.zeros(nrow, dv, device=dev)
                 if rec["nsym"]:
                     y[rec["cmask"]] = sym[rec["at"]:rec["at"] + rec["nsym"]].float()
-                    y = y * rec["stepr"][:, None]  # zeros stay zero, so the dense block carries the coded rows
+                    d_fit = shrink[l, j].float() if isinstance(shrink, torch.Tensor) else shrink
+                    y = self._reconstruct(y, rec, d_fit)
                 x = torch.empty(nrow, dv, device=dev)
                 for h, (a, m, b) in enumerate(rec["spans"]):
                     if b > a:
