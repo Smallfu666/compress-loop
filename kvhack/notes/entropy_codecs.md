@@ -1,6 +1,25 @@
 # Lossless entropy first, then measured RMS8 (#33)
 
-Status: planned; no LZMA/RMS8 result yet and no candidate. Parent is `research/kimi-lead`.
+Status: first LZMA smoke failed descriptively and fixed; structural review required before retry. Parent is `research/kimi-lead`.
+
+## Instrument failure and repaired decoder
+
+Job `1012473` exited rc 1 after 89 allocated seconds (1.48 SU) on its first LZMA item. The packed symbol stream
+uses a dict wrapper when raw LZMA2 wins. For a 3-bit sign plane, its raw byte payload is a 1-D tensor while
+`unpack_bits` expects a two-dimensional `[1, bytes]` tensor. `decode_codes` therefore raised
+`IndexError: tuple index out of range` and the candidate output stayed empty. Empty identity and Huff files confirm
+this happened only on the new coder, so empty LZMA output cannot be interpreted as a method-quality result.
+
+Local reproduction used a deliberately repeated sign code to exercise the wrapper. Both v6 and v9 failed identically
+before the change. Commit `2703cc1` changes only dict-wrapped sign plane decoding to `reshape(1, -1)`; raw-sign and Huff
+paths, their artifact bytes and output tensors are unchanged. The regression explicitly asserts that this wrapper is
+used and that full code values roundtrip in both files. Complete suite after the correction: **51/51 tests pass in
+8.625 s**, two CPU threads. It includes coder cases that previous smoke iterations had skipped because LZMA did not win
+on those particular payload shapes. A new adversarial review must precede any retried structural smoke.
+
+## Original preregistration below
+
+Status before the bug was fixed: planned; no LZMA/RMS8 result yet and no candidate. Parent is `research/kimi-lead`.
 
 ## Question and preregistration
 
