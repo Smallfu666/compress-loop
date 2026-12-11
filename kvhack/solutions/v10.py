@@ -2,9 +2,12 @@
 
 Selection is v8's (a KVzap-Linear score per (head, token) slot, sink and tail forced, a global top fraction).
 A kept row loses RoPE, is centered and scaled per head, projected onto the fitted basis, rounded at a uniform step
-(a smaller one for the tail) and entropy-coded by tcoder; a coordinate whose fixed spread sits far below the step is
-not coded at all, since rounding it to zero is already its cheapest code.  Env: KVH_KEEP, KVH_UNIT (head|layer),
-KVH_FIT (all|kept), KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_ROWNORM, KVH_KLT, KVH_ASSETS, KVH_LOG.
+(a smaller one for the tail) and entropy-coded by an interleaved rANS coder; a coordinate whose fixed spread sits far
+below the step is not coded at all, since rounding it to zero is already its cheapest code.
+
+Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap scorer and the fitted basis as int8
+with one scale per column, which is re-orthonormalised after loading.  Env, frozen to literals in the packed file:
+KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_ROWNORM, KVH_ASSETS, KVH_LOG.
 """
 import json
 import math
@@ -122,68 +125,85 @@ def _nbytes(x):
 
 
 def load_assets(path):
-    # The scorer's weights are fixed parameters, so they live in assets.pt (built by tools/make_kvzap_assets.py)
-    # rather than being recomputed: __init__ has to be deterministic in both judge processes.
+    # Every fixed parameter is in one file (built by tools/pack_v10.py) rather than recomputed: __init__ has to be
+    # deterministic in both judge processes, and the judge allows exactly one assets file.
     if not os.path.isfile(path):
         raise FileNotFoundError(
-            f"v10 scores with KVzap-Linear, so it needs the weights at {path}; run kvhack/tools/make_kvzap_assets.py "
-            "to write them from the pinned nvidia/KVzap-linear-Qwen3-8B revision, or set KVH_ASSETS to that file")
+            f"v10 needs its fixed parameters at {path}; build them with kvhack/tools/pack_v10.py, or set KVH_ASSETS "
+            "to that assets.pt")
     a = torch.load(path, map_location="cpu", weights_only=True)
     w, b = a["w"].float().contiguous(), a["b"].float().contiguous()
     if w.dim() != 3 or b.shape != w.shape[:2]:
         raise ValueError(f"{path}: expected w [layers, kv_heads, hidden] and b [layers, kv_heads], "
                          f"got {tuple(w.shape)} and {tuple(b.shape)}")
-    return w, b
+    q, scale, var, unit = a["q"], a["scale"], a["var"], a["unit"]
+    if q.dtype != torch.int8 or q.dim() not in (4, 5) or q.shape[1] != 2 or q.shape[-1] != q.shape[-2]:
+        raise ValueError(f"{path}: q must be int8 [layers, 2, (heads), dim, dim], "
+                         f"got {q.dtype} {tuple(q.shape)}")
+    if unit not in ("head", "layer") or (unit == "head") != (q.dim() == 5):
+        raise ValueError(f"{path}: unit {unit!r} does not match q {tuple(q.shape)}")
+    if tuple(scale.shape) != tuple(q.shape[:-2]) + (q.shape[-1],):
+        raise ValueError(f"{path}: scale must hold one value per column, got {tuple(scale.shape)} "
+                         f"for q {tuple(q.shape)}")
+    if tuple(var.shape) != tuple(q.shape[:-1]):
+        raise ValueError(f"{path}: var must be [layers, 2, (heads), dim], got {tuple(var.shape)}")
+    if q.shape[0] != w.shape[0]:
+        raise ValueError(f"{path}: {w.shape[0]} scorer layers but {q.shape[0]} basis layers")
+    return dict(w=w, b=b, q=q, scale=scale.float(), var=var.float(), unit=unit)
+
+
+def orthonormal(q, scale, dev):
+    """int8 basis * per-column scale, re-orthonormalised one matrix at a time.
+
+    QR turns the rounded copy back into an exactly orthonormal basis, and flipping the columns whose R diagonal is
+    negative pins the direction, so the two judge processes build the same basis from the same file.
+    """
+    B = q.to(device=dev).float() * scale.to(device=dev).float().unsqueeze(-2)
+    flat = B.reshape(-1, B.shape[-2], B.shape[-1])
+    out = torch.empty_like(flat)
+    for i in range(flat.shape[0]):
+        Q, R = torch.linalg.qr(flat[i].double())
+        out[i] = Q.to(torch.float32) * torch.where(R.diagonal() < 0, -1.0, 1.0).to(torch.float32)
+    return out.view(B.shape)
 
 
 class KVCompressor:
     query_window = 1
 
     def __init__(self, model, tokenizer):
-        env = os.environ.get
-        self.keep = float(env("KVH_KEEP", "0.2"))
-        self.unit = env("KVH_UNIT", "head")
-        self.fit = env("KVH_FIT", "all")
-        self.step = (float(env("KVH_STEP_K", "0.5")), float(env("KVH_STEP_V", "0.7")))
-        self.tailstep = float(env("KVH_TAILSTEP", "0.5"))
-        self.rownorm = env("KVH_ROWNORM", "0") == "1"
-        self.log = env("KVH_LOG", "")
-        if self.unit not in ("head", "layer"):
-            raise ValueError(f"KVH_UNIT must be head or layer, not {self.unit!r}")
-        if self.fit not in ("all", "kept"):
-            raise ValueError(f"KVH_FIT must be all or kept, not {self.fit!r}")
+        self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
+        self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
+        self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
+        self.rownorm = os.environ.get("KVH_ROWNORM", "0") == "1"
+        self.log = os.environ.get("KVH_LOG", "")
         if model is not None:
             cfg = model.config
             theta = getattr(cfg, "rope_theta", None) or cfg.rope_parameters["rope_theta"]
             if float(theta) != THETA:
                 raise ValueError(f"the transform assumes RoPE theta {THETA}, this model uses {float(theta)}")
-        self.w, self.b = load_assets(env("KVH_ASSETS", "") or
-                                     os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt"))
-        path = env("KVH_KLT", "") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "klt.pt")
-        store = torch.load(path, map_location="cpu", weights_only=True)
-        key = f"{'head' if self.unit == 'head' else 'lay'}_{self.fit}"
-        if key not in store:
-            raise ValueError(f"{path} has no {key!r} basis; it holds {sorted(store)}")
-        self.kbasis, self.kvar = store[key]  # [layers, 2, (heads), dim, dim] fp16 and [layers, 2, (heads), dim] fp32
+        path = os.environ.get("KVH_ASSETS", "")
+        if not path:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
+        a = load_assets(path)
+        self.w, self.b, self.unit = a["w"], a["b"], a["unit"]
+        self.q, self.scale, self.var = a["q"], a["scale"], a["var"]  # int8 [layers, 2, (heads), dim, dim]
         self._on, self._B, self._V = None, None, None
         self.seen = {}  # layer -> scores [kv_heads, n] of the last prefill, dropped by compress()
 
     def _dev(self, dev):
-        # Only the group this instance uses is ever loaded, and it is widened once per device.
+        # Only the group this instance uses is ever built, once per device.
         if self._on != dev:
-            self._B = self.kbasis.to(dev).float()
-            self._V = self.kvar.to(dev).float()
+            self._B = orthonormal(self.q, self.scale, dev)
+            self._V = self.var.to(dev).float()
             self._on = dev
         return self._B, self._V
 
     def _check(self, L, H, d):
-        if self.unit == "head":
-            want_b, want_v = (L, 2, H, d, d), (L, 2, H, d)
-        else:
-            want_b, want_v = (L, 2, H * d, H * d), (L, 2, H * d)
-        if tuple(self.kbasis.shape) != want_b or tuple(self.kvar.shape) != want_v:
-            raise ValueError(f"the basis holds {tuple(self.kbasis.shape)} and {tuple(self.kvar.shape)}, "
-                             f"this cache needs {want_b} and {want_v}")
+        want_q = (L, 2, H, d, d) if self.unit == "head" else (L, 2, H * d, H * d)
+        want_v = (L, 2, H, d) if self.unit == "head" else (L, 2, H * d)
+        if tuple(self.q.shape) != want_q or tuple(self.var.shape) != want_v:
+            raise ValueError(f"assets.pt holds {tuple(self.q.shape)} and {tuple(self.var.shape)}, "
+                             f"this cache needs {want_q} and {want_v}")
 
     @torch.no_grad()
     def observe_prefill(self, layer_idx, hidden_states, queries, keys, values):
@@ -361,7 +381,8 @@ class KVCompressor:
         nsink, ntail = c["nsink"], c["ntail"]
         nbody = n - nsink
         if bool(c["unit"]) != (self.unit == "layer"):
-            raise ValueError(f"the object was written with KVH_UNIT={'layer' if c['unit'] else 'head'}")
+            raise ValueError(f"the object was written for unit {'layer' if c['unit'] else 'head'}, "
+                             f"the assets hold {self.unit}")
         self._check(L, H, d)
         B, var = self._dev(dev)
         st = c["steps"].float()

@@ -34,8 +34,8 @@ SINK, TAIL = 2, 8
 def small(monkeypatch):
     monkeypatch.setattr(v10, "SINK", SINK)
     monkeypatch.setattr(v10, "TAIL", TAIL)
-    for k in ("KVH_KEEP", "KVH_UNIT", "KVH_FIT", "KVH_STEP_K", "KVH_STEP_V", "KVH_TAILSTEP", "KVH_ROWNORM",
-              "KVH_KLT", "KVH_ASSETS", "KVH_LOG"):
+    for k in ("KVH_KEEP", "KVH_STEP_K", "KVH_STEP_V", "KVH_TAILSTEP", "KVH_ROWNORM",
+              "KVH_ASSETS", "KVH_LOG"):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -58,11 +58,19 @@ def basis_store(seed=0):
     return store
 
 
+def assets_dict(store, unit="head", fit="all"):
+    """The packed format: the fitted basis as int8 plus one scale per column, and the same variance."""
+    basis, var = store[f"{'head' if unit == 'head' else 'lay'}_{fit}"]
+    scale = basis.float().abs().amax(-2, keepdim=True).clamp_min(1e-30) / 127
+    q = (basis.float() / scale).round().clamp(-127, 127).to(torch.int8)
+    return dict(w=torch.zeros(L, H, 8), b=torch.zeros(L, H), q=q, scale=scale.squeeze(-2), var=var.float(),
+                unit=unit)
+
+
 def build(tmp_path, monkeypatch, unit="head", keep=1.0, step=(0.01, 0.01), tailstep=1.0, rownorm=False, store=None):
-    klt, assets = tmp_path / "klt.pt", tmp_path / "kvzap.pt"
-    torch.save(store or basis_store(), klt)
-    torch.save(dict(w=torch.zeros(L, H, 8), b=torch.zeros(L, H)), assets)
-    env = dict(KVH_KLT=str(klt), KVH_ASSETS=str(assets), KVH_UNIT=unit, KVH_KEEP=str(keep),
+    assets = tmp_path / "assets.pt"
+    torch.save(assets_dict(store or basis_store(), unit), assets)
+    env = dict(KVH_ASSETS=str(assets), KVH_KEEP=str(keep),
                KVH_STEP_K=str(step[0]), KVH_STEP_V=str(step[1]), KVH_TAILSTEP=str(tailstep),
                KVH_ROWNORM="1" if rownorm else "0")
     for k, v in env.items():
