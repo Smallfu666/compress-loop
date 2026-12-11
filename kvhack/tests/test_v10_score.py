@@ -135,3 +135,16 @@ def test_replay_matches_dense_and_packed_archive(tmp_path, monkeypatch, prefill,
     restored = mod.KVCompressor(None, None).decompress(obj)
     assert sum(int(valid.sum()) for _, _, valid in restored) == int(mask.sum()) + L * H * nsink
     assert all(k.isfinite().all() and v.isfinite().all() for k, v, _ in restored)
+
+
+def test_union_rank_keeps_the_top_of_either():
+    g = torch.Generator().manual_seed(3)
+    a, b = torch.randn(3, 4, 50, generator=g), torch.randn(3, 4, 50, generator=g)
+    pa, pb = v10._pct(a), v10._pct(b)
+    assert torch.equal(pa.flatten().sort().values, torch.arange(600) / 600)
+    u = torch.maximum(pa, pb).flatten()
+    m = 100
+    keep = torch.zeros(600, dtype=torch.bool)
+    keep[u.argsort(descending=True)[:m]] = True
+    t = u.sort(descending=True).values[m - 1]
+    assert torch.equal(keep, (pa.flatten() >= t) | (pb.flatten() >= t))

@@ -197,6 +197,14 @@ def _row_lse(q, k, causal, scale):
     return torch.cat(parts, dim=1)
 
 
+def _pct(s):
+    # Global rank as a fraction in [0, 1), so two score scales compare slot by slot.
+    flat = s.reshape(-1)
+    r = torch.empty_like(flat)
+    r[flat.argsort()] = torch.arange(flat.numel(), device=flat.device, dtype=flat.dtype) / flat.numel()
+    return r.view_as(s)
+
+
 def _replay_max(attn, hidden, position_embeddings, keys, weighted):
     heads, n, dim = keys.shape
     m = hidden.shape[1]
@@ -238,8 +246,8 @@ class KVCompressor:
 
     def __init__(self, model, tokenizer):
         self.score = os.environ.get("KVH_SCORE", "kvzap")
-        if self.score not in ("kvzap", "kvzip", "kvzip+"):
-            raise ValueError("KVH_SCORE must be kvzap, kvzip or kvzip+")
+        if self.score not in ("kvzap", "kvzip", "kvzip+", "union"):
+            raise ValueError("KVH_SCORE must be kvzap, kvzip, kvzip+ or union")
         self.model, self.tok = model, tokenizer
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
         self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
@@ -300,7 +308,7 @@ class KVCompressor:
 
     @torch.no_grad()
     def observe_prefill(self, layer_idx, hidden_states, queries, keys, values):
-        if self.score != "kvzap":
+        if self.score not in ("kvzap", "union"):
             return
         # KVzap's linear head reads one token's hidden state alone, so the score can be taken here instead of
         # keeping 36 layers of hidden states (4.8 GB at 16k) alive until compress().
@@ -614,7 +622,11 @@ class KVCompressor:
                 steps, tstep = self._read_steps(header)
                 if min(*steps, *tstep) <= 0:
                     raise ValueError("v10 needs positive steps at the header's 1e-4 precision")
-            scores = self._scores(kv) if self.score == "kvzap" else self._recon_scores(kv, info)
+            if self.score == "union":
+                # A slot is kept when either selector ranks it high: KVzip holds RULER, KVzap holds MRCR (#71).
+                scores = torch.maximum(_pct(self._scores(kv)), _pct(self._recon_scores(kv, info)))
+            else:
+                scores = self._scores(kv) if self.score == "kvzap" else self._recon_scores(kv, info)
             mask = self._select(scores, nsink, nbody, ntail)
             layout = self._layout(mask, ntail, steps, tstep, H, var)
             if self.tiers:
