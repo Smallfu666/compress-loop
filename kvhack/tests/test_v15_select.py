@@ -193,6 +193,26 @@ def test_default_mode_is_kvzap(tmp_path, monkeypatch):
     assert comp.mode == "kvzap" and comp.look == 64
 
 
+def test_kvzap_matches_v10_on_the_v10_fixtures(tmp_path, monkeypatch):
+    # test_v10.py's own fixtures: three layers, n=302, its fitted basis, its keep pattern.
+    from test_v10 import assets_dict, basis_store, make_kv as fixture_kv, pattern_scores as fixture_scores
+    store = basis_store()
+    for unit in ("head", "layer"):
+        path = tmp_path / f"fixture_{unit}.pt"
+        torch.save(assets_dict(store, unit), path)
+        for key, value in (("KVH_ASSETS", str(path)), ("KVH_KEEP", "0.3"), ("KVH_STEP_K", "0.01"),
+                           ("KVH_STEP_V", "0.01"), ("KVH_TAILSTEP", "1.0")):
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("KVH_SELECT", "kvzap")
+        old, new = v10.KVCompressor(None, None), v15.KVCompressor(None, None)
+        kv, scores = fixture_kv(seed=5), fixture_scores(first=82)
+        for comp in (old, new):
+            comp.seen = {l: scores[l].clone() for l in range(scores.shape[0])}
+        a, b = old.compress(kv, None, {}), new.compress(kv, None, {})
+        same(a, b)
+        assert hashlib.sha256(archive(a)).hexdigest() == hashlib.sha256(archive(b)).hexdigest(), unit
+
+
 def test_decompress_is_v10s_and_ignores_keep(tmp_path, monkeypatch):
     # The decoder never sees the selector, the mode or the keep fraction: it is v10's method, unchanged.
     assert v15.KVCompressor.decompress is v10.KVCompressor.decompress
