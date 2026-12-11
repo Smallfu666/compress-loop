@@ -94,6 +94,14 @@ timing evidence. The prototype has none of them, and the arithmetic above is not
   the packed-index map so the decoded block is read in `v10.decompress` order. `mu/s` and the KLT domain
   stay the codec's full-body values; sampling restricts the sample, not the transform. `collect` also
   passes `logits_to_keep=1`, and refuses a plan whose HEAD does not equal the codec's `nsink`.
+- **Absolute raw indexing.** `_layer_coeffs` reads the clean cache at `nsink + row` (rows are
+  body-relative, `raw` is the full cache) while the packed decoded block stays at `nsink + pick`. The
+  regression test uses `nsink=4` and body rows 0/4/7 (absolute 4/8/11) so token 0 cannot stand in for
+  token 4; RoPE uses the same absolute positions for both reads.
+- **Coverage denominators keep zero-row pairs.** Group coverage sums every held-out
+  `(transition, head)` target row, including a pair whose common rows are empty. Such a pair contributes
+  no R^2, but its target rows stay in the unscored denominator; a per-pair row still shows that pair's
+  own ratio. The regression is 2/10 global against a positive-numerator-only 2/4.
 - **Conditional R^2 is labelled and fenced.** The score is only over shared selected positions. If any
   held-out pair has rows but no fitted matrix, `run_probe` raises instead of pooling the remaining pairs
   into an "overall" number. Every group reports `n` and coverage; `by_kind` and `by_transition` carry the
@@ -107,6 +115,10 @@ The tool measures a conditional upper bound on shared positions, not an archive.
 actual archive bytes, P or time: the residual coder, the per-item selected-map pack and the missing-row
 fallback all need their own budget. Sparse selected maps make the conditional coverage smaller and the
 fallback larger; that trade still has to be rebudgeted. No quality claim is made.
+
+A small GPU smoke can validate the device plumbing and measure compress/decompress time, but a few
+segments leave far fewer than 128 shared rows per pair, so its R^2 is not evidence. The full sampled
+budget is needed before any R^2 or termination decision.
 
 ## Termination candidates for the next (GPU) probe
 

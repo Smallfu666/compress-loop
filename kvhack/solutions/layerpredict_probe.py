@@ -480,20 +480,25 @@ def _quantiles(values):
             "max": vals[-1], "mean": sum(vals) / len(vals)}
 
 
-def _coverage_fields(rows, coverage):
-    """Shared-row counts for the (transition, head) pairs a group of rows covers; K and V share the rows."""
+def _coverage_fields(coverage, transitions=None):
+    """Shared-row counts over every held-out pair in scope, including pairs with no common rows.
+
+    A pair with an empty held-out row set still owns target rows.  Leaving it out would shrink the
+    denominator and make a group's coverage look better than the run's.  K and V share the selected rows,
+    so a kind's denominator is the same as the overall one; the per-pair row keeps its own coverage.
+    """
     if not coverage:
         return {"n_common": 0, "n_target": 0, "coverage": None, "unscored_rows": 0, "unscored_fraction": None}
-    keys = {(r["transition"], r["head"]) for r in rows}
-    common = sum(coverage[k][0] for k in keys if k in coverage)
-    target = sum(coverage[k][1] for k in keys if k in coverage)
+    keys = [k for k in coverage if transitions is None or k[0] in transitions]
+    common = sum(coverage[k][0] for k in keys)
+    target = sum(coverage[k][1] for k in keys)
     return {"n_common": common, "n_target": target,
             "coverage": None if target == 0 else common / target,
             "unscored_rows": target - common,
             "unscored_fraction": None if target == 0 else 1 - common / target}
 
 
-def _pool(rows, coverage=None):
+def _pool(rows, coverage=None, transitions=None):
     e = sum(r["e"] for r in rows)
     denom = sum(r["denom"] for r in rows)
     denom_c = sum(r["denom_centered"] for r in rows)
@@ -502,7 +507,7 @@ def _pool(rows, coverage=None):
            "r2": None if denom <= 0 else 1 - e / denom,
            "r2_centered": None if denom_c <= 0 else 1 - e / denom_c}
     if coverage is not None:
-        out.update(_coverage_fields(rows, coverage))
+        out.update(_coverage_fields(coverage, transitions))
     return out
 
 
@@ -515,13 +520,14 @@ def summarise(rows, coverage=None):
     out = {"overall": _pool(rows, coverage), "by_kind": {}, "by_transition": {}, "quantiles": {}}
     for j, kind in enumerate(KINDS):
         sub = [r for r in rows if r["kind"] == kind]
-        out["by_kind"][kind] = _pool(sub, coverage)
+        out["by_kind"][kind] = _pool(sub, coverage)  # same shared-row denominator as the overall group
         out["quantiles"][kind] = _quantiles([r["r2"] for r in sub])
-    for t in sorted({r["transition"] for r in rows}):
+    transitions = {r["transition"] for r in rows} | {k[0] for k in (coverage or {})}
+    for t in sorted(transitions):
         sub = [r for r in rows if r["transition"] == t]
-        out["by_transition"][str(t)] = {kind: _pool([r for r in sub if r["kind"] == kind], coverage)
+        out["by_transition"][str(t)] = {kind: _pool([r for r in sub if r["kind"] == kind], coverage, {t})
                                         for kind in KINDS}
-        out["by_transition"][str(t)]["coverage"] = _coverage_fields(sub, coverage)
+        out["by_transition"][str(t)]["coverage"] = _coverage_fields(coverage, {t})
     return out
 
 
@@ -670,7 +676,7 @@ def _layer_coeffs(v10, raw, decoded, mu, scale, basis, rows, packed, nsink, cos,
             if p.numel() and int(p.max()) >= decoded[j].shape[1] - nsink:
                 raise ValueError(f"kind {KINDS[j]} head {h}: packed pick beyond the decoded block")
             pos = nsink + r
-            clean = raw[j][r, h]  # [rows, dim], post-RoPE for K
+            clean = raw[j][pos, h]  # absolute token position: r is body-relative, raw is the full cache
             packed_rows = decoded[j][h, nsink + p]  # decompress packs kept rows after the sinks
             if j == 0:
                 clean = v10.rope(clean, cos[pos, 0], sin[pos, 0], inverse=True)

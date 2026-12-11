@@ -269,7 +269,7 @@ def test_decoded_cache_path_uses_the_packed_tensor_and_real_rope():
         t = torch.zeros(heads, n, d)
         for h, r in enumerate(rows):
             pos = nsink + r
-            kept = raw[kind][r, h]
+            kept = raw[kind][pos, h]
             if kind == 0:  # add the offset before RoPE, then rotate: the inverse leaves exactly +1
                 kept = v10.rope(kept, cos[pos, 0], sin[pos, 0], inverse=True) + 1.0
                 kept = v10.rope(kept, cos[pos, 0], sin[pos, 0])
@@ -281,7 +281,7 @@ def test_decoded_cache_path_uses_the_packed_tensor_and_real_rope():
     out = lp._layer_coeffs(v10, raw, tuple(dec), mu, scale, basis, rows, picks, nsink, cos, sin)
     for kind in (0, 1):
         for h, r in enumerate(rows):
-            clean = raw[kind][r, h]
+            clean = raw[kind][nsink + r, h]
             if kind == 0:
                 clean = v10.rope(clean, cos[nsink + r, 0], sin[nsink + r, 0], inverse=True)
             assert torch.allclose(out["clean"][kind][h], clean, atol=1e-6)
@@ -403,3 +403,56 @@ def test_tiny_cpu_collect_smoke(monkeypatch, tmp_path):
     # a plan that samples from a different offset than the codec's sinks must not be silently accepted
     with pytest.raises(ValueError, match="sinks"):
         lp.collect(model, comp, segs[:1], str(path), head=3)
+
+
+def test_nsink_offset_clean_and_decoded_use_absolute_positions():
+    """nsink=4, selected body rows 0/4/7 (absolute 4/8/11): token 0 must not stand in for token 4."""
+    import solutions.v10 as v10
+
+    n, heads, d, nsink = 16, 1, 4, 4
+    rows = [torch.tensor([0, 4, 7])]
+    mu = torch.zeros(2, heads, d)
+    scale = torch.ones(2, heads)
+    basis = torch.eye(d).expand(2, heads, d, d).contiguous()
+    cos, sin = v10.rope_cos_sin(n, d, "cpu")
+    base = torch.arange(n, dtype=torch.float32)[:, None].repeat(1, d)  # de-rotated value = absolute position
+    raw_k = v10.rope(base, cos[:, 0], sin[:, 0])  # [n, d] post-RoPE
+    raw = (raw_k[:, None, :], base[:, None, :])
+    picks = [torch.arange(rows[0].numel())]
+    dec = []
+    for src in (raw_k, base):
+        t = torch.zeros(heads, n, d)
+        t[0, nsink:nsink + rows[0].numel()] = src[nsink + rows[0]]  # decoded kept rows, packed after the sinks
+        dec.append(t)
+    out = lp._layer_coeffs(v10, raw, tuple(dec), mu, scale, basis, rows, picks, nsink, cos, sin)
+    expected = base[nsink + rows[0]]  # 4, 8, 11
+    for kind in (0, 1):
+        assert torch.allclose(out["clean"][kind][0], expected, atol=1e-5)
+        assert torch.allclose(out["decoded"][kind][0], expected, atol=1e-5)
+    # the body-relative reads 0, 4, 7 are not what a correct absolute-position read returns
+    assert not torch.allclose(out["clean"][0][0], base[rows[0]], atol=1e-5)
+
+
+def test_zero_row_pairs_keep_their_target_rows_in_group_coverage():
+    g = torch.Generator().manual_seed(4)
+    x = torch.randn(2, D, generator=g)
+    st = lp.Stats(D).add(x, x @ P)
+    fit = {(0, 0, 0): {"clean": copy.deepcopy(st), "decoded": copy.deepcopy(st)},
+           (0, 1, 0): {"clean": copy.deepcopy(st), "decoded": copy.deepcopy(st)}}
+    hold = {(0, 0, 0): {"clean": copy.deepcopy(st), "decoded": copy.deepcopy(st)},
+            (0, 1, 0): {"clean": copy.deepcopy(st), "decoded": copy.deepcopy(st)},
+            (0, 1, 1): {"clean": lp.Stats(D), "decoded": lp.Stats(D)}}  # no held-out common rows
+    cov = {(0, 0): [2, 4], (0, 1): [0, 6]}
+    report = lp.run_probe(fit, copy.deepcopy(fit), hold, dim=D, layers=2, heads=2, coverage=cov)
+    assert report["coverage"]["overall"]["fraction"] == pytest.approx(0.2)
+    assert report["coverage"]["overall"]["unscored_rows"] == 8
+    summary = report["variants"]["clean"]["summary"]
+    for kind in lp.KINDS:
+        assert summary["by_kind"][kind]["coverage"] == pytest.approx(0.2)  # not the positive-numerator 0.5
+        assert summary["by_kind"][kind]["unscored_rows"] == 8
+        assert summary["by_kind"][kind]["n"] == 2
+        assert summary["by_transition"]["0"][kind]["coverage"] == pytest.approx(0.2)
+        assert summary["by_transition"]["0"][kind]["unscored_rows"] == 8
+    assert summary["by_transition"]["0"]["coverage"]["n_target"] == 10
+    assert report["variants"]["clean"]["pairs"][0]["coverage"] == pytest.approx(0.5)  # that pair's own coverage
+    assert report["unscored"]["rows"] == 8 and report["unscored"]["fraction"] == pytest.approx(0.8)
