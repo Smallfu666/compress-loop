@@ -122,6 +122,28 @@ the same code/config and new time margin. Reuse the complete identity, K3 and K2
 paired accounting; do not burn another three model invocations just to regenerate the controls. Any dev2 still needs
 actual candidate evidence and will not follow automatically.
 
+## Final result: channel-RMS rejected
+
+Missing arms completed with marker rc 0 after 1,233 allocated seconds (20.55 SU). Across smoke, partial dev
+and missing arms the direction spent **47.37 SU**, under its 60 SU cap. All four arms have complete 78-row data.
+
+| arm | P | ratio |
+|---|---:|---:|
+| uniform K3/V2 | 97.305 | 50.749 |
+| uniform K2/V2 | 79.963 | 62.120 |
+| channel-RMS 16xK4 + 112xK2 | 84.477 | 56.891 |
+| same-profile shuffle | 81.829 | 56.812 |
+
+RMS versus shuffle saves 0.1397% fewer bytes, validly inside the nominal matched-profile threshold. RMS is +2.649 P
+points over shuffle, but that is nowhere near a rescue of its 12.83-point loss to uniform K3. Its 16k performance is
+72.66 versus the K3 baseline's 98.33; multikey_3 is 33.3 versus 100. A small smoke ratio gain does not survive to a
+candidate, and equivalent-byte ratio gains are not enough to delegate this to dev2.
+
+Decision: **DEAD**. No more permutations, wider channels, MIX or dev2. This evidence says this particular RMS profile
+costs too much retrieval quality; it does not prove all channel-mixed compression impossible. The ratio target above
+56x is not an excuse for losing usable P. Uniform K2 is separately excluded despite its 62.12x ratio. Full data,
+per-task length losses, and raw accounting live in `runs/B/channel-dev/` (`analysis.json`, `final_manifest.md`).
+
 ### Budget
 
 At most 60 SU for the entire direction, including smoke, dev and only a warranted dev2. Existing baseline/reference
