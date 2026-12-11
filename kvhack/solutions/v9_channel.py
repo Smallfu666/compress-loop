@@ -25,6 +25,7 @@ CENTER = os.environ.get("KVH_CENTER", "1") == "1"  # subtract the per-head mean 
 LLOYD = os.environ.get("KVH_LLOYD", "1") == "1"  # Gaussian Lloyd-Max levels for <= 4 bits
 STATS = os.environ.get("KVH_STATS", "0") == "1"  # print the resolved configuration and the memory peak
 CHANNEL = os.environ.get("KVH_CHANNEL", "off")  # off | rms | rms-shuffle: per-layer/head K4:K2 = 16:112
+CHANNEL_SPLIT = (16, 112)
 
 
 def choice(name, value, allowed):
@@ -242,9 +243,9 @@ def dequant_rows(d, b, m, device, width=128):
 
 
 def channel_order(x, mode):
-    # Compute importance in the original K channel coordinates, before mean removal or Hadamard rotation.
+    # Compute importance in the same centered/rotated coordinates used by the quantizer.
     if mode == "rms":
-        return x.pow(2).mean(1).argsort(dim=-1, descending=True)
+        return x.pow(2).mean(1).argsort(dim=-1, descending=True, stable=True)
     # Deterministic permutation for the same 16:112 profile without content-dependent channel ordering.
     return (torch.arange(128, device=x.device) * 37 % 128)[None].expand(x.shape[0], -1)
 
@@ -254,7 +255,7 @@ def channel_quant_rows(x, order, heads):
         return dict(order=torch.zeros(0, 128, dtype=torch.int16, device=x.device),
                     groups={str(b): quant_rows(x, b) for b in (4, 2)})
     out = {"groups": {}}
-    for b, part in ((4, slice(0, 16)), (2, slice(16, 128))):
+    for b, part in ((4, slice(0, CHANNEL_SPLIT[0])), (2, slice(CHANNEL_SPLIT[0], 128))):
         cols = order[heads.clone(), part]
         out["groups"][str(b)] = quant_rows(x.gather(1, cols), b)
     return out
@@ -270,10 +271,8 @@ def dequant_selected(d, b, m, counts, device):
     if not torch.equal(order.flatten().sort().values, expected):
         raise ValueError("channel order must be a permutation of 0..127 for every head")
     heads = torch.repeat_interleave(torch.arange(order.shape[0], device=device), counts)
-    if heads.numel() > 1 and not bool((heads[1:] >= heads[:-1]).all()):
-        raise ValueError("channel rows must be head-sorted")
     out = torch.zeros(m, 128, device=device)
-    for bits, part in ((4, slice(0, 16)), (2, slice(16, 128))):
+    for bits, part in ((4, slice(0, CHANNEL_SPLIT[0])), (2, slice(CHANNEL_SPLIT[0], 128))):
         cols = order[heads.clone(), part]
         width = cols.shape[1]
         out.scatter_(1, cols, dequant_rows(d["groups"][str(bits)], bits, m, device, width))
@@ -496,7 +495,7 @@ class KVCompressor:
                   f"flash={SEEN['flash']} fallback={SEEN['fallback']}", file=sys.stderr, flush=True)
         obj = dict(layers=layers)
         if CHANNEL != "off":
-            obj["channel_profile"] = dict(mode=CHANNEL, split=[16, 112], tiers=TIERS)
+            obj["channel_profile"] = dict(mode=CHANNEL, split=list(CHANNEL_SPLIT), tiers=TIERS)
         return obj
 
     @torch.no_grad()
@@ -505,7 +504,7 @@ class KVCompressor:
             profile = c.get("channel_profile")
             if profile is None:
                 raise ValueError("missing channel_profile in active artifact")
-            if (profile["mode"] != CHANNEL or profile["split"] != [16, 112]
+            if (profile["mode"] != CHANNEL or profile["split"] != list(CHANNEL_SPLIT)
                     or profile["tiers"] != TIERS):
                 raise ValueError("channel_profile mismatch in artifact")
         out = []
