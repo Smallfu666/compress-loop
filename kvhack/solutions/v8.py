@@ -9,11 +9,14 @@ import torch.nn.functional as F
 # instead of our own reconstruction replay. Everything downstream (tier edges, Lloyd-Max quantisation, the
 # artifact layout, the full-length output with a mask) is v7's, so a given score tensor produces v7's bytes.
 # TIERS: "frac:bits,frac:bits,..." from most to least important; tokens past the last tier are evicted.
-# Fractions are of all (head, token) slots of a layer; the window and sink tokens always go to the first tier.
+# Fractions are of all (head, token) slots of the scope (the whole model by default); the window and sink tokens
+# always go to the first tier.
 # A tier is "frac:bits" or "frac:kbits/vbits".
 TIERS = [(float(f), tuple(int(x) for x in (b.split("/") * 2)[:2]))
-         for f, b in (t.split(":") for t in os.environ.get("KVH_TIERS", "0.25:3/2").split(","))]
-SCOPE = os.environ.get("KVH_SCOPE", "layer")  # head: same count per head; layer: heads share a layer budget; global: one budget
+         for f, b in (t.split(":") for t in os.environ.get("KVH_TIERS", "0.125:3/2").split(","))]
+# global: one budget for the whole model, which was the best dev result so far (heads and layers compete, so the
+# forced sinks and tail are what keeps every (layer, head) alive); layer and head keep the budget local instead.
+SCOPE = os.environ.get("KVH_SCOPE", "global")
 ROTATE = os.environ.get("KVH_ROTATE", "1") == "1"
 CENTER = os.environ.get("KVH_CENTER", "1") == "1"  # subtract the per-head mean K/V before rotation
 LLOYD = os.environ.get("KVH_LLOYD", "1") == "1"  # Gaussian Lloyd-Max levels for <= 4 bits
@@ -208,11 +211,14 @@ class KVCompressor:
             raise ValueError(f"assets.pt holds {self.w.shape[0]} layers, so it cannot score layer {layer_idx}")
         if h.shape[-1] != self.w.shape[2]:
             raise ValueError(f"assets.pt scores hidden size {self.w.shape[2]}, this model's is {h.shape[-1]}")
-        w = self.w[layer_idx].to(h.device)
-        b = self.b[layer_idx].to(h.device)
+        # Upstream casts the linear to the hidden dtype (kvzap_press.py:81), so the score of the judge is a bf16
+        # matmul result; running it any other way would rank different slots. Widening to float32 afterwards only
+        # keeps the stored scores exact, it does not change their order.
+        w = self.w[layer_idx].to(device=h.device, dtype=h.dtype)
+        b = self.b[layer_idx].to(device=h.device, dtype=h.dtype)
         out = torch.empty(h.shape[1], w.shape[0], dtype=torch.float32, device=h.device)
         for a in range(0, h.shape[1], 4096):
-            out[a:a + 4096] = h[0, a:a + 4096].float() @ w.T + b
+            out[a:a + 4096] = F.linear(h[0, a:a + 4096], w, b).float()
         self.seen[int(layer_idx)] = out.T.contiguous()
 
     def zap_scores(self, kv):
@@ -235,8 +241,8 @@ class KVCompressor:
         # Per-tier keep masks [layers, kv_heads, n], one per entry of TIERS.
         if SELECT == "threshold":
             # Upstream DMSPress evicts every slot whose score is below the threshold, except the last
-            # sliding_window_size tokens; there is no upstream rule for splitting bits among the kept slots,
-            # so all of them use tier 0's widths and the later tiers stay empty.
+            # sliding_window_size tokens, and protects nothing else (dms_press.py:99-106); there is no upstream rule
+            # for splitting bits among the kept slots, so all of them use tier 0's widths and later tiers stay empty.
             keep = S >= THR
             keep[:, :, max(0, n - SW):] = True
             return [keep] + [torch.zeros_like(keep) for _ in range(len(TIERS) - 1)]
@@ -256,8 +262,11 @@ class KVCompressor:
             S = self.zap_scores(kv)  # [layers, heads, n]
             if POOL > 1:
                 S = F.max_pool1d(S, POOL, 1, POOL // 2)
-            S[:, :, :SINK] = float("inf")
-            S[:, :, n - TAIL:] = float("inf")
+            # Tiers mode forces the sinks and the tail into tier 0. Threshold mode is upstream DMS's rule, which
+            # protects only its sliding window, so forcing sinks there would keep slots upstream evicts.
+            if SELECT == "tiers":
+                S[:, :, :SINK] = float("inf")
+                S[:, :, n - TAIL:] = float("inf")
             sels = self.selection(S, n)
             del S
             Hm = self.H.to(kv[0][0].device)

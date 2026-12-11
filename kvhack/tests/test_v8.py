@@ -8,6 +8,9 @@ tools/make_kvzap_assets.py) skip when that file is absent.
 import importlib.util
 import io
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,19 +39,27 @@ class NoCuda:
 
 def load(name, **env):
     """Import a solution module with a fresh environment: both read their constants at import."""
+    return load_env(name, BASE_ENV, **env)
+
+
+def load_env(name, base, **env):
     saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("KVH_")}
-    os.environ.update(BASE_ENV)
+    os.environ.update(base)
     os.environ.update({k: str(v) for k, v in env.items()})
     try:
         modname = f"kvhack_{name}_{abs(hash((name, tuple(sorted(env.items())))))}"
-        spec = importlib.util.spec_from_file_location(modname, SOL / f"{name}.py")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
+        return load_path(SOL / f"{name}.py", modname)
     finally:
         for k in [k for k in os.environ if k.startswith("KVH_")]:
             del os.environ[k]
         os.environ.update(saved)
+
+
+def load_path(path, modname="kvhack_module"):
+    spec = importlib.util.spec_from_file_location(modname, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def write_assets(path, layers=2, heads=2, dim=512, seed=0):
@@ -151,30 +162,29 @@ class V8Tests(unittest.TestCase):
             self.assertEqual(k8.shape[2], N)  # v7's full length, not the kept count
 
     def test_scores_match_the_upstream_linear(self):
-        # kvpress/presses/kvzap_press.py:80-83 is `layers[i] = nn.Linear(input_dim, output_dim)` applied to the
-        # attention layer's hidden states and transposed to [batch, kv_heads, seq].
+        # kvpress/presses/kvzap_press.py:80-83 casts layers[i] to the hidden dtype and applies it to the attention
+        # layer's hidden states, transposed to [batch, kv_heads, seq].
         comp = self.compressor()
         self.observe(comp)
         kv = self.kv_copy()
         S = comp.zap_scores(kv)
         self.assertEqual(tuple(S.shape), (len(kv), 2, N))
+        lin = torch.nn.Linear(512, 2)
+        lin.weight.data, lin.bias.data = self.w[0], self.b[0]
         for li in range(len(kv)):
-            lin = torch.nn.Linear(512, 2)
             lin.weight.data, lin.bias.data = self.w[li], self.b[li]
             ref = lin(self.hidden[li].float()).transpose(1, 2)[0]
-            self.assertTrue(torch.allclose(S[li], ref, rtol=1e-5, atol=1e-5), li)
-        # the judge's hidden states are bf16 and upstream runs the linear in that dtype (kvzap_press.py:81); we
-        # keep float32, which moves the values by less than bf16's own resolution and not the ranking
-        h = self.hidden[0]
-        comp.observe_prefill(0, h.bfloat16(), None, None, None)
-        s16 = comp.zap_scores([(torch.zeros(1, 2, N, 128), torch.zeros(1, 2, N, 128))] * 2)[0]
-        lin = torch.nn.Linear(512, 2).to(torch.bfloat16)
-        lin.weight.data, lin.bias.data = self.w[0].bfloat16(), self.b[0].bfloat16()
-        ref16 = lin(h.bfloat16()).transpose(1, 2)[0].float()
-        self.assertLess(float((S[0] - ref16).abs().max().detach()), 0.05)
-        k = N // 5
-        self.assertTrue(torch.equal(S[0].topk(k, -1).indices.sort(-1).values,
-                                    ref16.topk(k, -1).indices.sort(-1).values))
+            self.assertTrue(torch.allclose(S[li], ref, rtol=1e-6, atol=1e-6), li)
+        # the judge's hidden states are bf16 and upstream runs the linear in that dtype, so the score is the bf16
+        # one: the stored value must be exactly what nn.Linear in bf16 returns, widened to float32
+        h16 = (self.hidden[0] / self.hidden[0].pow(2).mean(-1, keepdim=True).sqrt()).bfloat16()
+        comp.observe_prefill(0, h16, None, None, None)
+        lin16 = torch.nn.Linear(512, 2).to(torch.bfloat16)
+        lin16.weight.data, lin16.bias.data = self.w[0].bfloat16(), self.b[0].bfloat16()
+        ref16 = lin16(h16).transpose(1, 2)[0].float()
+        self.assertTrue(torch.equal(comp.seen[0], ref16))
+        self.assertTrue(torch.equal(comp.seen[0], comp.seen[0].bfloat16().float()))  # not a float32 matmul
+        self.assertGreater(float(ref16.std()), 1e-3)
 
     def test_scores_do_not_depend_on_the_other_tokens(self):
         comp = self.compressor()
@@ -239,11 +249,12 @@ class V8Tests(unittest.TestCase):
             # no model at all: decompress must not need one
             out = mod.KVCompressor(None, None).decompress(obj)
             kept = 0
+            floor = mod.SINK + mod.TAIL if select == "tiers" else min(N, mod.SW)
             for k, v, mask in out:
                 self.assertEqual((k.shape, k.shape[2], k.dtype), (v.shape, N, torch.bfloat16), select)
                 self.assertEqual((mask.dtype, tuple(mask.shape)), (torch.bool, (1, H, N)), select)
                 self.assertTrue(torch.isfinite(k).all() and torch.isfinite(v).all(), select)
-                self.assertGreaterEqual(int(mask.sum(-1).min()), mod.SINK + mod.TAIL, select)
+                self.assertGreaterEqual(int(mask.sum(-1).min()), floor, select)
                 kept += int(mask.sum())
             if select == "tiers":
                 self.assertEqual(kept, round(sum(f for f, _ in mod.TIERS) * L * H * N))
@@ -252,23 +263,23 @@ class V8Tests(unittest.TestCase):
                 self.assertGreaterEqual(kept, L * H * mod.SW)
 
     def test_threshold_mode_keeps_the_upstream_rule(self):
-        # DMSPress evicts slots with score < threshold but never the last sliding_window_size tokens
-        # (kvpress/presses/dms_press.py:63,103-108); there is no upstream tier split, so all kept slots use tier 0
+        # DMSPress evicts slots with score < threshold but never the last sliding_window_size tokens, and protects
+        # nothing else (kvpress/presses/dms_press.py:63,99-106); there is no upstream tier split, so all kept slots
+        # use tier 0. The reference below is built from the raw scores only, not from what compress() stores.
         L, H = len(self.kv), self.kv[0][0].shape[1]
         mod = load("v8", KVH_ASSETS=self.assets, KVH_SELECT="threshold", KVH_THR="-1.5", KVH_SW="32",
                    KVH_TIERS="0.25:3/2,0.5:2/1")
         i = torch.arange(N)
-        fake = (-10 * (i - N / 2).abs() / (N / 2)).expand(L, H, N).clone()  # 0 in the middle, -10 at both ends
-        fake[:, :, :mod.SINK] = float("inf")
-        fake[:, :, N - mod.TAIL:] = float("inf")
-        keep = (fake >= -1.5)
+        raw = (-10 * (i - N / 2).abs() / (N / 2)).expand(L, H, N).clone()  # 0 in the middle, -10 at both ends
+        keep = (raw >= -1.5)
         keep[:, :, N - 32:] = True
         self.assertTrue(bool(keep[0, 0, 100]))  # the threshold keeps a slot outside the window
         self.assertFalse(bool(keep[0, 0, 140]))  # neither rule keeps the middle of the second half
+        self.assertFalse(bool(keep[0, 0, 0]))  # a low-scoring sink is evicted: upstream protects no sink
         comp = mod.KVCompressor(self.model, None)
-        comp.zap_scores = lambda kv: fake.clone()
+        comp.zap_scores = lambda kv: raw.clone()
         obj = torch.load(io.BytesIO(self.compress(comp)), weights_only=False)
-        out = mod.KVCompressor(self.model, None).decompress(obj)
+        out = mod.KVCompressor(None, None).decompress(obj)
         for li in range(L):
             cnt = [obj["layers"][li][j + 1]["cnt"] for j in range(len(mod.TIERS))]
             self.assertTrue(torch.equal(cnt[0].long(), keep[li].sum(-1)), li)
@@ -295,27 +306,90 @@ class V8Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, word):
                 load("v8", KVH_ASSETS=self.assets, **env)
 
+    def test_defaults_are_the_global_budget(self):
+        mod = load_env("v8", {}, KVH_ASSETS=self.assets)  # no KVH_* at all: the module's own defaults
+        self.assertEqual((mod.SCOPE, mod.POOL, mod.SELECT), ("global", 1, "tiers"))
+        self.assertEqual(mod.TIERS, [(0.125, (3, 2))])
+
+    def test_global_scope_keeps_the_forced_slots_per_head(self):
+        L, H, n = len(self.kv), self.kv[0][0].shape[1], N
+        # a fraction below the forced floor: the whole global budget is the sinks and the tail, so every
+        # (layer, head) keeps them even though layer 0 holds all of the mass
+        mod = load("v8", KVH_ASSETS=self.assets, KVH_SCOPE="global", KVH_TIERS="0.001:3/2")
+        fake = torch.zeros(L, H, n)
+        fake[0] = 1e3
+        comp = mod.KVCompressor(self.model, None)
+        comp.zap_scores = lambda kv: fake.clone()
+        obj = torch.load(io.BytesIO(self.compress(comp)), weights_only=False)
+        out = mod.KVCompressor(None, None).decompress(obj)
+        for li in range(L):
+            self.assertTrue(torch.equal(obj["layers"][li][1]["cnt"].long(),
+                                        torch.full((H,), mod.SINK + mod.TAIL)), li)
+            self.assertTrue(torch.equal(out[li][2][0].sum(-1), torch.full((H,), mod.SINK + mod.TAIL)), li)
+        S = fake.clone()
+        S[:, :, :mod.SINK] = float("inf")
+        S[:, :, n - mod.TAIL:] = float("inf")
+        sel = mod.KVCompressor(None, None).selection(S, n)[0]
+        self.assertTrue(bool(sel[:, :, :mod.SINK].all()) and bool(sel[:, :, n - mod.TAIL:].all()))
+        self.assertTrue(torch.equal(sel.sum(-1), torch.full((L, H), mod.SINK + mod.TAIL)))
+
+    def test_baked_file_and_assets_initialize(self):
+        # a submission is two files: the baked compress.py and the assets.pt next to it
+        out = os.path.join(self.tmp, "sub")
+        os.makedirs(out, exist_ok=True)
+        baked = os.path.join(out, "compress.py")
+        subprocess.run([sys.executable, str(HERE / "tools" / "bake.py"), str(SOL / "v8.py"), baked,
+                        "KVH_TIERS=0.125:3/2"], check=True, capture_output=True)
+        with self.assertRaises(FileNotFoundError):
+            load_path(baked).KVCompressor(None, None)  # the code alone cannot score
+        shutil.copy(self.assets, os.path.join(out, "assets.pt"))
+        mod = load_path(baked)
+        a, b = mod.KVCompressor(None, None), mod.KVCompressor(None, None)
+        self.assertTrue(torch.equal(a.w, b.w) and torch.equal(a.b, b.b))  # __init__ is deterministic
+        self.assertEqual((mod.SCOPE, mod.SELECT, mod.TIERS), ("global", "tiers", [(0.125, (3, 2))]))
+
     @unittest.skipUnless((SOL / "assets.pt").exists(), "run tools/make_kvzap_assets.py to test the real weights")
     def test_real_assets_are_the_pinned_kvzap_linear(self):
-        mod = load("v8", KVH_ASSETS=self.real)
-        comp = mod.KVCompressor(self.model, None)
+        mod = load_env("v8", {}, KVH_ASSETS=self.real)  # the shipped defaults, not the test environment
+        self.assertEqual((mod.SCOPE, mod.POOL, mod.TIERS), ("global", 1, [(0.125, (3, 2))]))
+        comp = mod.KVCompressor(None, None)
         self.assertEqual(tuple(comp.w.shape), (36, 8, 4096))  # 36 layers, 8 kv heads, Qwen3-8B hidden
         self.assertEqual(tuple(comp.b.shape), (36, 8))
         a = torch.load(self.real, map_location="cpu", weights_only=True)
         self.assertEqual(a["source"], "nvidia/KVzap-linear-Qwen3-8B@bfb0a917")
         self.assertEqual(a["sha256"], "5644c68015805da08fea883a39da0ca4ef0102f6e62f0e2ea3fb76b3ad2a36d3")
-        # the real weights against nn.Linear on a hidden state with the shape and scale a layernorm leaves
+        # the real weights on bf16 hidden states with the scale a layernorm leaves, against nn.Linear in bf16
         torch.manual_seed(3)
-        h = torch.randn(1, 40, 4096)
-        h = h / h.pow(2).mean(-1, keepdim=True).sqrt()
-        comp.observe_prefill(5, h, None, None, None)
-        S = comp.seen[5]
-        self.assertEqual(tuple(S.shape), (8, 40))
-        lin = torch.nn.Linear(4096, 8)
-        lin.weight.data, lin.bias.data = a["w"][5], a["b"][5]
-        ref = lin(h).transpose(1, 2)[0]
-        self.assertTrue(torch.allclose(S, ref, rtol=1e-4, atol=1e-4))
+        n = 512
+        h = torch.randn(1, n, 4096)
+        h = (h / h.pow(2).mean(-1, keepdim=True).sqrt()).bfloat16()
+        for li in range(36):
+            comp.observe_prefill(li, h, None, None, None)
+        z = torch.zeros(1, 8, n, 128, dtype=torch.bfloat16)
+        S = comp.zap_scores([(z, z)] * 36)
+        ref = torch.empty(36, 8, n)
+        for li in range(36):
+            lin = torch.nn.Linear(4096, 8).to(torch.bfloat16)
+            lin.weight.data, lin.bias.data = a["w"][li].bfloat16(), a["b"][li].bfloat16()
+            ref[li] = lin(h).transpose(1, 2)[0].float()
+        self.assertTrue(torch.equal(S, ref))
         self.assertGreater(float(ref.detach().std()), 1e-3)  # the comparison is not two constants
+        # the scope of the default config: one budget for the whole model, ranked with topk instead of
+        # argsort + scatter, and no tie on the boundary so the kept set is determined
+        S[:, :, :mod.SINK] = float("inf")
+        S[:, :, n - mod.TAIL:] = float("inf")
+        sel = comp.selection(S, n)[0]
+        flat = S.reshape(-1)
+        k = mod.tier_edges(flat.numel(), n)[1]
+        kth = flat.topk(k).values[-1]
+        self.assertEqual(int(sel.sum()), k)
+        # every slot above the k-th value is kept and none below it, so the kept set is a valid top-k even
+        # though bf16 scores tie in blocks at the boundary
+        above = flat.view_as(sel) > kth
+        self.assertTrue(bool(sel[above].all()) and not bool(sel[flat.view_as(sel) < kth].any()))
+        self.assertLess(int((flat == kth).sum()), k)
+        # one global budget lands unevenly on the layers; a per-layer budget would give every layer the same count
+        self.assertGreater(len({int(c) for c in sel.sum(-1).sum(-1)}), 1)
 
 
 if __name__ == "__main__":
