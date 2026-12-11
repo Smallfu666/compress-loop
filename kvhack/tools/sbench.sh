@@ -26,9 +26,10 @@ arm() {
     lb) cmd="tools/bench2.py --solution $sol --split dev" ;;
     mrcr) cmd="tools/bench2.py --solution $sol --data data/mrcr/mrcr-dev.jsonl" ;;
   esac
-  env CUDA_VISIBLE_DEVICES=$gpu timeout ${SB_TIMEOUT:-3000} python $cmd --revision $KVH_REV --out $out.tmp > $out.log 2>&1
-  local rc=$?; [ $rc = 0 ] && mv $out.tmp $out
-  echo "$set $3 rc=$rc rows=$(grep -c . $out* 2>/dev/null | tail -1) $(date +%H:%M:%S)"
+  env CUDA_VISIBLE_DEVICES=$gpu timeout ${SB_TIMEOUT:-3000} python $cmd --revision $KVH_REV --out $out.tmp.$$ > $out.log 2>&1
+  # a private tmp name: several jobs may fill the same cached identity file at once
+  local rc=$?; [ $rc = 0 ] && mv $out.tmp.$$ $out
+  echo "$set $3 rc=$rc rows=$(cat $out 2>/dev/null | grep -c .) $(date +%H:%M:%S)"
 }
 export -f arm
 i=0
@@ -39,7 +40,7 @@ i=0
   for s in r16 mrcr r8 lb r4; do
     for c in $SB_CANDS; do echo "$i $s ${c%%=*} ${c#*=}/compress.py $KVH_O/${s}_${c%%=*}.jsonl"; i=$((i + 1)); done
   done
-} | xargs -P ${SB_PAR:-$((5 * SB_GPUS))} -L 1 bash -c 'arm "$@"' _
+} | xargs -P ${SB_PAR:-$((4 * SB_GPUS))} -L 1 bash -c 'arm "$@"' _
 python - <<'PY'
 import json, os
 O, B = os.environ["KVH_O"], os.environ["SB_BASE"]
