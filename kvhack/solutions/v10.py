@@ -28,7 +28,7 @@ except ImportError:  # the judge loads this file by path, so its directory is no
 
 THETA = 1_000_000.0
 SINK = 4  # first tokens: v8's 4-bit row quantiser, outside the transform
-TAIL = 128  # last tokens: always kept, coded with a smaller step
+TAIL = int(os.environ.get("KVH_TAIL", "128"))  # last tokens: always kept, coded with a smaller step
 NGRP = 50  # 25 groups per vector kind: clamp(bin, -4, 20) + 4, plus 25 for V
 BIN_LO, BIN_HI = -4, 20
 LM4 = (0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6181, 2.0690, 2.7326)
