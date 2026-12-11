@@ -121,10 +121,16 @@ consecutive instrument failure. Per the registered stop discipline, **no third B
 The correction is recorded for a later explicitly restarted experiment or for another lead; it is not authorization
 to keep retrying. Both failed jobs are VOID-INSTRUMENT and say nothing about soft-merge quality, bytes or latency.
 
+Restart authorization: lead A subsequently ruled on 2026-12-11 that the two causes are understood and explicitly
+reopened this smoke, supplying the exact working environment block used by the successful jobs. This is a separate,
+named restart, not a silent relaxation of the stop rule. The sole retry remains the same two-item off/V-only smoke,
+now with the supplied data-resolution preflight; no full 78-item run is allowed. The earlier stop text remains above
+as the historical decision before that authorization.
+
 ## Next gate
 
-B1 GPU work is stopped after two instrument failures. An explicitly restarted smoke must add the pinned
-data-resolution preflight and pass its structural criteria before a separately preregistered stress screen. K+V,
-pool>1, uniform weights and anchor-preserving reductions remain follow-ups, not simultaneous tuning dimensions.
-Until then this lead proceeds only with zero-SU analysis or a separately reviewed direction. A's card 0 per-item
-files, once available, remain the input to the zero-SU oracle analysis.
+B1 is reopened only for the explicitly authorized two-item smoke using the supplied environment block. Pass its
+structural criteria before even proposing a separately preregistered stress screen; a local smoke still does not
+calibrate the official judge or resolve its position/mask mismatch. K+V, pool>1, uniform weights and
+anchor-preserving reductions remain follow-ups, not simultaneous tuning dimensions. A's card 0 per-item files remain
+the input to the zero-SU oracle analysis, labelled partial where applicable.
