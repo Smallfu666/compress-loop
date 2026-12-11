@@ -1,7 +1,9 @@
 """v16_tail: v10 with the forced tail length as a knob (KVH_TAIL), 128 by default.
 
 This file is solutions/v10.py plus one setting: the number of last body tokens forced into the budget.  With
-KVH_TAIL unset, or set to 128, every byte it writes and every tensor it returns is identical to v10's.  Selection,
+KVH_TAIL unset, or set to 128, every byte it writes and every tensor it returns is identical to v10's.  An explicit
+KVH_TAIL must be strictly smaller than the body (`n - SINK`), because a tail that covers the body forces every slot;
+the default path keeps v10's `min(TAIL, nbody)`.  Selection,
 quantisation, the codec, RoPE, rANS and the sink path are untouched, and KVH_TAILSTEP keeps its v10 meaning (a step
 multiplier for the tail rows, not a count).
 
@@ -187,7 +189,7 @@ class KVCompressor:
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
         self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
-        self.tail = self._tail_len()
+        self.tail, self.tail_set = self._tail_len()
         self.rnd = float(os.environ.get("KVH_RND", "0.5"))
         shrink = os.environ.get("KVH_SHRINK", "0")
         self.auto_shrink = shrink == "auto"
@@ -225,16 +227,17 @@ class KVCompressor:
 
     @staticmethod
     def _tail_len():
+        """(forced tail length, whether KVH_TAIL set it).  Unset or empty keeps v10's TAIL."""
         raw = os.environ.get("KVH_TAIL", "")
         if raw == "":
-            return TAIL
+            return TAIL, False
         try:
             tail = int(raw, 10)
         except ValueError:
             raise ValueError(f"KVH_TAIL must be a whole number of tokens >= 0, got {raw!r}") from None
         if tail < 0:
             raise ValueError(f"KVH_TAIL must be a whole number of tokens >= 0, got {raw!r}")
-        return tail
+        return tail, True
 
     def _check(self, L, H, d):
         want_q = (L, 2, H, d, d) if self.unit == "head" else (L, 2, H * d, H * d)
@@ -394,6 +397,12 @@ class KVCompressor:
         ntail = min(self.tail, nbody)
         steps, tstep = self.step, (self.step[0] * self.tailstep, self.step[1] * self.tailstep)
         try:
+            if self.tail_set and nbody and self.tail >= nbody:
+                # An explicit tail that covers the whole body leaves no selected row and would silently keep every
+                # slot.  The unset default is v10's min(TAIL, nbody), which a short cache may legitimately saturate.
+                raise ValueError(f"KVH_TAIL={self.tail} is not smaller than this cache's {nbody} body tokens; an "
+                                 "explicit tail that covers the whole body forces every slot, so leave KVH_TAIL "
+                                 "unset for v10's min(TAIL, nbody)")
             header = torch.tensor([round(x * 1e4) for x in (*steps, self.tailstep)], dtype=torch.int64)
             if self.mult is not None or self.rnd != 0.5 or self.auto_shrink or self.shrink:
                 # Use exactly the base steps the decoder reads.

@@ -82,6 +82,8 @@ def build(tmp_path, monkeypatch, mod, unit="head", keep=1.0, step=(0.01, 0.01), 
                KVH_TAILSTEP=str(tailstep), KVH_ROWNORM="1" if rownorm else "0")
     if tail is not None:
         env["KVH_TAIL"] = str(tail)
+    else:
+        monkeypatch.delenv("KVH_TAIL", raising=False)  # a previous build in the same test may have set it
     for k, val in env.items():
         monkeypatch.setenv(k, val)
     return mod.KVCompressor(None, None)
@@ -246,8 +248,7 @@ def test_kv_tail_rejects_non_integers(tmp_path, monkeypatch, raw):
         build(tmp_path, monkeypatch, v16, tail=raw)
 
 
-@pytest.mark.parametrize("tail", [0, 32, 128, 4096])
-@pytest.mark.parametrize("n", [2, 6, 30])
+@pytest.mark.parametrize("n,tail", [(2, 0), (2, 4096), (6, 3), (30, 27), (30, 0)])
 def test_short_context_is_safe(tmp_path, monkeypatch, n, tail):
     nbody = max(n - SINK, 0)
     kv = make_kv(n=n, seed=4)
@@ -261,6 +262,28 @@ def test_short_context_is_safe(tmp_path, monkeypatch, n, tail):
         for j in (0, 1):
             assert torch.isfinite(out[l][j]).all()
         assert int(out[l][2].sum()) >= SINK * H
+
+
+def test_explicit_tail_at_or_over_the_body_is_refused(tmp_path, monkeypatch):
+    """An explicit KVH_TAIL >= nbody would force every slot; the unset default keeps v10's min(TAIL, nbody)."""
+    kv = make_kv(seed=6)
+    nbody = N - SINK
+    for tail in (nbody, nbody + 1, 4096):
+        comp = build(tmp_path, monkeypatch, v16, keep=0.5, tail=tail)
+        comp.seen = {l: pattern_scores()[l] for l in range(L)}
+        with pytest.raises(ValueError, match="not smaller than this cache's"):
+            comp.compress(kv, None, {})
+    # one token below the body is legal, and then the whole body is tail rows
+    comp = build(tmp_path, monkeypatch, v16, keep=0.5, tail=nbody - 1)
+    comp.seen = {l: pattern_scores()[l] for l in range(L)}
+    obj = comp.compress(kv, None, {})
+    assert obj["ntail"] == nbody - 1
+    assert int(mask_of(obj, nbody).sum()) == L * H * (nbody - 1)
+    # the default path is unchanged: a 30-token cache saturates at min(TAIL, nbody) without an error
+    kv30 = make_kv(n=30, seed=7)
+    comp = build(tmp_path, monkeypatch, v16, keep=0.5, step=(0.05, 0.05))
+    comp.seen = {l: torch.randn(H, 30) for l in range(L)}
+    assert comp.compress(kv30, None, {})["ntail"] == min(v16.TAIL, 30 - SINK)
 
 
 def test_tailstep_stays_a_step_multiplier(tmp_path, monkeypatch):
