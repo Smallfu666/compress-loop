@@ -42,6 +42,26 @@ failure, not an artificial negative-quality result. No new candidate needs exter
 comparison, no complete 16k timing and no byte result. This is an instrument/time-gate outcome, not
 evidence that unbounded LZMA fails or passes. The 4k smoke is not to be upgraded into a production claim.
 
+## Dedicated 16k timing (`1012897`): bytes valuable, production time-gate failed
+
+The dedicated 16k comparison completed marker COMPLETED in 184 allocated seconds (3.07 SU). Both item hashes,
+protocols, performances and prediction strings match Huff exactly: `niah_multikey_3` is 1.0 with cwe 0.9 in both
+arms; aggregate ratio is 54.26 with raw LZMA2 versus 50.26 Huff (**+7.94%, equivalent saved bytes**).
+This confirms the small path works on the longest tasks, not only on toy bytes. The non-identical byte savings widened
+from 4.179% at 4k to 7.94% at 16k.
+
+The total wall constraint is explicit: max LZMA item total is 32.18 s. `4 × maximum(t_total) + mean(t_compress +
+t_decompress) = **155.49 s**, exceeding the 50 s conservative time budget even though one H200 cold item alone is
+under 60 s. LZMA compression alone dominates this increase (23.97 and 25.68 s on the two 16k inputs), as opposed to
+14.48 and 15.31 s using Huffman. Decompress is 1.81 and 2.09 vs 0.36 s; decode is roughly the same. Peak
+allocation is 23.55 GiB, comparable to the other codec arms, so no memory reclamation trick applies.
+
+Conclusion: the raw LZMA2 data path and byte savings are real and lossless on the two validated long items, but the
+production clock is the hard blocker unless cheaper filters/configurations are attempted. No candidate is renamed
+based on this result and #33 stops locally rather than spending overcome slots on less favourable presets or extra
+passes. No RMS8 switch, dev2 or full leaderboard submission is contemplated. Re-open only if the 60 s/30 s timing
+budget can be proved on the actual evaluation device and dataset. Gate choices cannot replace actual measurements.
+
 ## Preregistration
 
 The following preregistration was ready before any structural smoke and remains unchanged except for explicitly documented repair scope. Parent is `research/kimi-lead`.
