@@ -23,7 +23,7 @@ from transformers.modeling_utils import AttentionInterface
 from tools.compare import load_rows, match_rows
 
 MODEL = "Qwen/Qwen3-8B"
-DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DATA = os.environ.get("KVH_DATA", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 TASKS = ["niah_single_1", "niah_single_2", "niah_single_3", "niah_multikey_1", "niah_multikey_2", "niah_multikey_3",
          "niah_multivalue", "niah_multiquery", "vt", "cwe", "fwe", "qa_1", "qa_2"]
 
@@ -212,22 +212,31 @@ def main():
     ap.add_argument("--skip", type=int, default=0, help="offset into each shuffled task list (dev 0.., test 100..)")
     ap.add_argument("--seed", default="kvh")
     ap.add_argument("--tasks", default="")
+    ap.add_argument("--revision", default="main", help="Hugging Face model/tokenizer revision; pin a commit for comparable runs")
     ap.add_argument("--out", required=True)
     ap.add_argument("--baseline", default="", help="jsonl of the uncompressed run on the same items")
     a = ap.parse_args()
 
-    tok = AutoTokenizer.from_pretrained(MODEL)
-    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16, device_map="cuda",
+    if a.per_task <= 0 or a.skip < 0:
+        ap.error("--per-task must be positive and --skip nonnegative")
+    items = load_items([x if x == "lb" else int(x) for x in a.lengths.split(",")], a.per_task, a.seed, a.skip)
+    if a.tasks:
+        requested = set(a.tasks.split(","))
+        missing = requested - {it["task"] for it in items}
+        if missing:
+            ap.error(f"no items for requested tasks: {sorted(missing)}")
+        items = [it for it in items if it["task"] in requested]
+    if not items:
+        ap.error("no items selected")
+    tok = AutoTokenizer.from_pretrained(MODEL, revision=a.revision)
+    model = AutoModelForCausalLM.from_pretrained(MODEL, revision=a.revision, dtype=torch.bfloat16, device_map="cuda",
                                                  attn_implementation="kvh").eval()
+    revision = getattr(model.config, "_commit_hash", None) or a.revision
+    protocol = f"{PROTOCOL}:model={MODEL}@{revision}"
+    identities = [dict(id=it["id"], item_hash=item_identity(it), protocol=protocol) for it in items]
     comp_c = load_solution(a.solution, model, tok)
     comp_d = load_solution(a.solution, model, tok)
     check_hooks(model)
-    items = load_items([x if x == "lb" else int(x) for x in a.lengths.split(",")], a.per_task, a.seed, a.skip)
-    if a.tasks:
-        items = [it for it in items if it["task"] in a.tasks.split(",")]
-    if not items:
-        ap.error("no items selected")
-    identities = [dict(id=it["id"], item_hash=item_identity(it), protocol=PROTOCOL) for it in items]
     base = {}
     if a.baseline:
         baseline_rows = load_rows(a.baseline)
@@ -248,7 +257,8 @@ def main():
                   f"base={base.get(r['id'], float('nan')):.2f} t={r['t_total']:.1f}s pred={r['pred'][:60]!r}", flush=True)
     ratio = sum(r["orig"] for r in rows) / sum(r["nbytes"] for r in rows)
     s = sum(r["score"] for r in rows)
-    summ = dict(solution=a.solution, protocol=PROTOCOL, items=len(rows), ratio=ratio, score_sum=s,
+    summ = dict(solution=a.solution, protocol=protocol, model_revision=revision, gpu=torch.cuda.get_device_name(),
+                torch_version=torch.__version__, items=len(rows), ratio=ratio, score_sum=s,
                 kept_frac=sum(r["kept_frac"] for r in rows) / len(rows),
                 max_t=max(r["t_total"] for r in rows), peak_gb=max(r["peak_gb"] for r in rows))
     if base:
