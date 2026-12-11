@@ -17,9 +17,26 @@ used and that full code values roundtrip in both files. Complete suite after the
 8.625 s**, two CPU threads. It includes coder cases that previous smoke iterations had skipped because LZMA did not win
 on those particular payload shapes. A new adversarial review must precede any retried structural smoke.
 
-## Original preregistration below
+## Valid structural smoke on 2026-12-11 (`1012643`)
 
-Status before the bug was fixed: planned; no LZMA/RMS8 result yet and no candidate. Parent is `research/kimi-lead`.
+Independent DeepSeek review returned GO on the decoder fix (`2703cc1`), including special paths for real dict-wrapped
+sign planes. A fixed smoke from tree `18bedf4` completed with marker rc 0 in 107 allocated seconds (1.78 SU):
+- Both dev item predictions are **byte-for-byte identical** to the uniform Huff baseline, using K3/V2, global KVzip+,
+  pool 1 and `CHANNEL=off`. There are no incomplete records, and complete-mask counts and logic are preserved.
+- Aggregate ratio is 50.259 for Huff versus **52.451 for raw LZMA2** (+4.36%). Saved bytes drop **4.179%**, clearing
+  the preregistered >=3% threshold rather than merely estimating entropy benefits. This is currently the right kind of
+  win: identical quality, fewer bytes.
+- H200 peak is 18.35 GiB in both configurations. Nevertheless the slowest LZMA item took 10.55 seconds (vs 7.53 Huff).
+  Its compression+decompression takes 3.95 s on niah_multikey and 5.20/0.45 s on cwe. The conservative 4x item-time
+  rule plus mean CPU codec time is 47.18 s at 4k, below 50 s but not a 16k or 5090 guarantee. Full-dev measurements
+  remain necessary before proposing this as a submission candidate, and RMS8 is still not switched on.
+
+These results repair the earlier instrument crash rather than hiding it. The earlier `1012473` rc 1 run stays a
+failure, not an artificial negative-quality result. No new candidate needs external model weights or dataset assets.
+
+## Preregistration
+
+The following preregistration was ready before any structural smoke and remains unchanged except for explicitly documented repair scope. Parent is `research/kimi-lead`.
 
 ## Question and preregistration
 
