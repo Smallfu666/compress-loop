@@ -94,6 +94,19 @@ Wall budget: one GPU job with a 20-minute limit, therefore at most 20 SU. Each o
 timeout; a later arm starts only when the inner command has at least 6 minutes remaining. Outputs are written per
 arm before that gate can fire. Only the two candidate configurations count as comparison arms; identity is reference.
 
+## Smoke execution 1: VOID-INSTRUMENT
+
+Job `1008065` at submitted tree `e4564c5` ended after 7 s with marker `exit_status=2`, `rc_main=2` (about 0.12
+H200 SU by the allocated-seconds formula). The only result file is the successful CUDA/preflight log; identity, off
+and V-only never produced item rows. Before the harness started, the identity command invoked Python with `bash` as
+its script argument and exited because no such file existed. The cause was the shell form
+`env KVH_PYTHON= python bash ...`: an empty assignment followed by the external command `python`. A local minimal
+reproduction returned the same rc 2 and missing-`bash` error; changing only the assignment to `KVH_PYTHON=python`
+invoked Bash with the intended arguments. No venv-fallback failure occurred, and no quality or timing conclusion is
+allowed from this job. This is the registered VOID-INSTRUMENT case, not a method failure. One instrument-only retry
+is allowed with solution `236d042`, the preregistered configuration and only the corrected identity command; the
+submitted tree may add this result note without changing solution or experiment settings.
+
 ## Next gate
 
 The independent review is complete. If the smoke passes its structural criteria, a stress-keep paired screen may
