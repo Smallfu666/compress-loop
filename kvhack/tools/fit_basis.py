@@ -84,6 +84,8 @@ def build(segs, model, layers, heads, dim, hold_every=10):
     D, hd = 2 * layers * heads * dim, heads * dim
     per = segs[0][1].size
     nh = len(range(hold_every - 1, len(segs), hold_every))
+    if nh == 0:
+        raise SystemExit(f"{len(segs)} segments leave nothing to hold out; use at least {hold_every}")
     x = {u: [torch.empty((len(segs) - nh) * per, D, dtype=torch.float16, device=DEV),
              torch.empty(nh * per, D, dtype=torch.float16, device=DEV), 0, 0] for u in (True, False)}
     cv = torch.zeros(layers, heads)

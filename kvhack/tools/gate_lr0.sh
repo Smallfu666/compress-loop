@@ -68,7 +68,7 @@ fail() { tail -20 "$1"; touch $FLAG.failed; wait; exit "$2"; }
 
 # A wrong file name or a shape bug must fail here, in the first minutes, not after the real fit.
 smoke=$TMPDIR/smoke.pt
-HF_HUB_OFFLINE=0 CUDA_VISIBLE_DEVICES=0 python tools/fit_basis.py --segments 3 --per-segment 300 --rank 64 \
+HF_HUB_OFFLINE=0 CUDA_VISIBLE_DEVICES=0 python tools/fit_basis.py --segments 30 --per-segment 300 --rank 64 \
   --out $smoke > $KVH_O/smoke_fit.log 2>&1 || fail $KVH_O/smoke_fit.log 5
 CUDA_VISIBLE_DEVICES=0 KVH_BASIS=$smoke KVH_RANK=64 KVH_BQ=4 KVH_CQ=0.5 KVH_PATCH=2 KVH_LOG=$KVH_O/smoke.energy.jsonl \
   python harness.py solutions/lr0.py --per-task 1 --lengths 4096 --tasks niah_single_1 --revision $KVH_REV \
