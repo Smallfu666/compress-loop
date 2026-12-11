@@ -19,10 +19,12 @@ context ids the harness already hands to compress(); the question, the answer pr
 never read.  decompress() is v10's: pure tensor ops, no queries and no model.
 
 The diagnostic modes run model forwards inside compress().  Each one rebuilds a cache over the *original* context KV
-and feeds only context ids (recon) or tokens generated from them (oracle), so the score is question-agnostic by
-construction.  Hooks are removed in a finally block; the KVH_LOG line keeps every v10 key and gains one "sel" object
-with mode, look, score_s, rows, slots, mem and ctx.  This file needs v10.py beside it, so it is a research harness
-file and not a standalone submission.
+and feeds only context ids (recon) or tokens generated from them (oracle).  That is only question-agnostic under the
+harness's agnostic protocol, so both modes refuse to run unless KVH_AGNOSTIC=1: with the legacy protocol the prefilled
+context also holds the question and the answer prefix.  Hooks are removed in a finally block.  The KVH_LOG line keeps
+every v10 key and gains one "sel" object (mode, agnostic, score_queries, score_s, score_zero_frac, replay_prefix,
+rows, slots, intermediate, ctx, mem_scope); "intermediate" is an estimate of the selector's own intermediates, not a
+GPU peak.  This file needs v10.py beside it, so it is a research harness file and not a standalone submission.
 """
 import json
 import math
@@ -48,6 +50,8 @@ QSUB = 1024  # reconstruction queries scored at once (v6's default)
 CHUNK = 2048  # context tokens replayed per reconstruction pass (v6's default)
 LSE_CAP = 1 << 24  # bound on one log-sum-exp block: q_heads * queries * keys floats
 PROB_CAP = 1 << 27  # bound on one probability block of the reconstruction pass (v6's bound)
+MEM_SCOPE = ("intermediates estimate only: post-RoPE q/k, their fp32 casts, GQA-expanded keys, LSE, PROB block; "
+             "excludes the model, the base KV, the cache and allocator slack; not a GPU peak")
 
 # v6's replay prompt: a generic instruction plus the chat suffix, tokenized separately as KVPress does.
 REPEAT = "\n\nRepeat the previous context exactly."
@@ -111,6 +115,38 @@ def post_rope(mod, hidden, proj, norm, cos, sin):
     return x * cos[:, None] + rot * sin[:, None]
 
 
+def recon_intermediates(H, qh, n, m, d, rows, elem=2):
+    """Bytes of the reconstruction intermediates that are live at once, for one layer (the hook runs per layer).
+
+    Each allocation is counted once: the post-RoPE replay q and k, q's fp32 cast, the two GQA-expanded key copies
+    (repeat_interleave allocates), the fp32 copy of the context keys, two row_lse blocks and the logaddexp result,
+    one PROB_CAP probability block, its per-group max, and the best/best.exp pair.  The model, the base KV, the
+    diagnostic cache, the score tensor v10 already allocates and allocator slack are not counted, which is why this
+    is an estimate of the selector's own intermediates and not a GPU peak.
+    """
+    g = qh // H
+    return (qh * m * d * elem  # post-RoPE queries
+            + H * m * d * elem  # post-RoPE replay keys
+            + qh * m * d * 4  # q.float() * scale
+            + qh * n * d * elem  # GQA-expanded context keys
+            + qh * m * d * elem  # GQA-expanded replay keys
+            + qh * n * d * 4  # fp32 copy of the context keys
+            + 3 * qh * m * 4  # two row_lse blocks and the logaddexp result
+            + qh * rows * n * 4  # one PROB_CAP probability block
+            + H * g * rows * 4  # its per-group max
+            + 2 * H * g * n * 4)  # best and best.exp()
+
+
+def oracle_intermediates(L, H, qh, steps, n, d):
+    """Bytes of the lookahead intermediates: the captured queries of every layer (fp32, held for the whole loop) plus
+    one layer's credit pass: the fp32 q and k casts, the logits and their softmax (both H x g x steps x n) and the
+    mean.  The model, the base KV, the cache, the score tensor and allocator slack are not counted.
+    """
+    g = qh // H
+    held = L * qh * steps * d * 4
+    return held + (qh * steps * d * 4 + H * n * d * 4 + 2 * H * g * steps * n * 4 + H * n * 4)
+
+
 class KVCompressor(v10.KVCompressor):
     """v10's compressor with one of three score sources; the budget rule and the codec stay v10's."""
 
@@ -127,6 +163,12 @@ class KVCompressor(v10.KVCompressor):
             raise ValueError("KVH_LOOK must be an integer") from None
         if self.look < 0:
             raise ValueError(f"KVH_LOOK must be nonnegative, not {self.look}")
+        agnostic = os.environ.get("KVH_AGNOSTIC", "1")
+        if agnostic != "1" and mode != "kvzap":
+            raise ValueError(f"KVH_SELECT={mode} feeds context tokens back through the model, and with "
+                             f"KVH_AGNOSTIC={agnostic} the prefilled context also holds the question and the answer "
+                             "prefix; only the agnostic protocol (KVH_AGNOSTIC=1) may use recon or oracle")
+        self.agnostic = agnostic
         if mode != "kvzap":
             if model is None:
                 raise ValueError(f"KVH_SELECT={mode} scores with forwards over the context, so it needs the model; "
@@ -140,7 +182,9 @@ class KVCompressor(v10.KVCompressor):
     def compress(self, kv, queries, info):
         # v10's compress() is called as it is, so the layout, the symbols, the rANS stream and the header stay v10's.
         self._info = info if info is not None else {}
-        self._sel = dict(mode=self.mode, look=0, score_s=0.0, rows=0, slots=0, mem=0, ctx=0)
+        self._sel = dict(mode=self.mode, agnostic=self.agnostic, score_queries=0, score_s=0.0,
+                         score_zero_frac=None, replay_prefix=None, rows=0, slots=0, intermediate=0, ctx=0,
+                         mem_scope=MEM_SCOPE)
         try:
             return self._log(lambda: v10.KVCompressor.compress(self, kv, queries, info))
         finally:
@@ -191,6 +235,11 @@ class KVCompressor(v10.KVCompressor):
             raise RuntimeError(f"{self.mode} scored {tuple(S.shape)}, the cache holds {(L, H, n)}")
         if not torch.isfinite(S).all():
             raise ValueError(f"{self.mode} produced a non-finite score")
+        zero = int((S == 0).sum()) / S.numel()
+        self._sel["score_zero_frac"] = zero
+        if zero == 1.0:
+            raise ValueError(f"{self.mode} scored every slot as exactly zero: the attention underflowed, every top-k "
+                             "would be a tie and a selection from it would be meaningless")
         return S
 
     def _select(self, S, nsink, nbody, ntail):
@@ -280,7 +329,7 @@ class KVCompressor(v10.KVCompressor):
                     break
                 tok = torch.tensor([[t]], device=dev)
         del cache
-        L, H = len(kv), kv[0][0].shape[1]
+        L, H, d = len(kv), kv[0][0].shape[1], kv[0][0].shape[3]
         qs = [torch.stack(g, 1) for g in got]  # [q_heads, steps, dim] per layer
         for l, q in enumerate(qs):
             if q.shape[1] == 0:
@@ -288,8 +337,10 @@ class KVCompressor(v10.KVCompressor):
         S = torch.empty(L, H, n, dtype=torch.float32, device=dev)
         for l, q in enumerate(qs):
             S[l] = credit(q, kv[l][0][0])  # credit() does the float32 cast of the stored bf16 keys
-        self._sel["look"] = qs[0].shape[1]
-        self._sel["mem"] = sum(q.numel() * q.element_size() for q in qs)
+        steps = qs[0].shape[1]
+        self._sel["score_queries"] = steps  # one captured query per forward; the first is the last context token's
+        self._sel["replay_prefix"] = 0  # the oracle replays nothing, so no context token is dropped
+        self._sel["intermediate"] = oracle_intermediates(L, H, qs[0].shape[0], steps, n, d)
         return S
 
     @torch.no_grad()
@@ -312,6 +363,7 @@ class KVCompressor(v10.KVCompressor):
         scale = 1.0 / math.sqrt(d)
         S = torch.zeros(L, H, n, dtype=torch.float32, device=dev)
         peak = [0]
+        self._sel["replay_prefix"] = prefix  # context tokens the replay drops (the chat prefix)
 
         def score(mod, args, kwargs):
             li = mod.layer_idx
@@ -336,7 +388,7 @@ class KVCompressor(v10.KVCompressor):
                 cur = lg.reshape(H, g, -1, n).amax(2)  # max over the queries of each group
                 best = cur if best is None else torch.maximum(best, cur)
             S[li] = torch.maximum(S[li], best.exp().amax(1))  # max over the query heads of each kv head
-            peak[0] = max(peak[0], (q.numel() + k.numel() + lse.numel()) * 4)
+            peak[0] = max(peak[0], recon_intermediates(H, q.shape[0], n, q.shape[1], d, rows, q.element_size()))
 
         with self._watching(score):
             for a in range(0, body.shape[1], CHUNK):
@@ -345,7 +397,7 @@ class KVCompressor(v10.KVCompressor):
                 pos = torch.arange(n, n + x.shape[1], device=dev)[None]
                 self.model.model(input_ids=x, position_ids=pos, past_key_values=cache, use_cache=True)
                 del cache
-        self._sel["mem"] = peak[0]
+        self._sel["intermediate"] = peak[0]
         return S
 
     def _instruction(self, dev):

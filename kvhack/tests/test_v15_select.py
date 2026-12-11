@@ -251,9 +251,12 @@ def test_oracle_runs_on_a_tiny_qwen(tmp_path, monkeypatch, tiny, tok):
     # decompress() returns v10's compacted mask: sinks first, then the kept rows packed behind them
     assert int(out[0][2].sum()) == SINK * H + int(mask[0].sum()) and out[0][2][0, :, :SINK].all()
     rec = json.loads(log_lines(log)[-1])
-    assert rec["sel"]["mode"] == "oracle" and rec["sel"]["look"] == 5
+    assert rec["sel"]["mode"] == "oracle" and rec["sel"]["score_queries"] == 5
     assert rec["sel"]["score_s"] > 0 and rec["sel"]["rows"] == int(mask.sum())
-    assert rec["sel"]["slots"] == L * H * (N - SINK) and rec["sel"]["mem"] > 0
+    assert rec["sel"]["slots"] == L * H * (N - SINK) and rec["sel"]["intermediate"] > 0
+    assert rec["sel"]["agnostic"] == "1" and rec["sel"]["replay_prefix"] == 0
+    assert 0 <= rec["sel"]["score_zero_frac"] < 1
+    assert "not a GPU peak" in rec["sel"]["mem_scope"]
     assert rec["sel"]["ctx"] == 0, "the diagnostic cache copied the context instead of viewing it"
     assert sorted(p.name for p in tmp_path.glob("*.tmp")) == []
 
@@ -287,7 +290,7 @@ def test_oracle_generates_what_a_manual_loop_generates(tmp_path, monkeypatch, ti
             step_ids = torch.tensor([[t]])
     assert [int(x) for x in fed[1:]] == want[:len(fed) - 1]
     assert len(fed) == min(4, len(want) + 1)  # one forward per lookahead token, and one for the token that stopped it
-    assert comp._sel["look"] == len(fed)  # the log reports the lookahead tokens that were really used
+    assert comp._sel["score_queries"] == len(fed)  # one captured query per forward, the first is a context token
 
 
 def test_oracle_score_is_the_credit_of_its_queries(tmp_path, monkeypatch, tiny, tok):
@@ -553,8 +556,105 @@ def test_log_keeps_v10_keys_and_adds_sel(tmp_path, monkeypatch):
     assert len(lines) == 1
     rec = json.loads(lines[0])
     assert {"n", "kept", "rans", "mask", "ms", "sink", "rn", "other", "rel_k", "rel_v"} <= set(rec)
-    assert rec["sel"]["mode"] == "kvzap" and rec["sel"]["look"] == 0 and rec["sel"]["score_s"] == 0.0
+    assert rec["sel"]["mode"] == "kvzap" and rec["sel"]["score_queries"] == 0 and rec["sel"]["score_s"] == 0.0
     assert rec["sel"]["rows"] == int(v10.unpack_mask(b["mask"], L * H, N - SINK).sum())
     assert rec["sel"]["slots"] == L * H * (N - SINK)
-    assert rec["sel"]["mem"] == 0 and rec["sel"]["ctx"] == 0
+    assert rec["sel"]["intermediate"] == 0 and rec["sel"]["ctx"] == 0
+    assert rec["sel"]["score_zero_frac"] is None and rec["sel"]["replay_prefix"] is None  # kvzap path untouched
+    assert rec["sel"]["agnostic"] == "1"
     assert sorted(p.name for p in tmp_path.glob("*.tmp")) == []
+
+
+def test_legacy_context_is_refused(tmp_path, monkeypatch, tiny, tok):
+    # With KVH_AGNOSTIC=0 the prefilled context also holds the question, so replaying or continuing it would feed the
+    # question back through the model.  recon and oracle must refuse; kvzap must not notice.
+    log = tmp_path / "legacy.jsonl"
+    monkeypatch.setenv("KVH_LOG", str(log))
+    monkeypatch.setenv("KVH_AGNOSTIC", "0")
+    for mode in ("recon", "oracle"):
+        with pytest.raises(ValueError, match="KVH_AGNOSTIC"):
+            build(tmp_path, monkeypatch, v15, mode=mode, look=2, model=tiny, tok=tok)
+    comp = build(tmp_path, monkeypatch, v15, mode="kvzap")
+    comp.seen = {l: pattern_scores()[l] for l in range(L)}
+    a = archive(comp.compress(make_kv(seed=13), None, {}))
+    monkeypatch.setenv("KVH_AGNOSTIC", "1")
+    comp = build(tmp_path, monkeypatch, v15, mode="kvzap")
+    comp.seen = {l: pattern_scores()[l] for l in range(L)}
+    b = archive(comp.compress(make_kv(seed=13), None, {}))
+    assert hashlib.sha256(a).hexdigest() == hashlib.sha256(b).hexdigest()
+    assert [json.loads(line)["sel"]["agnostic"] for line in log_lines(log)] == ["0", "1"]
+
+
+def test_intermediate_estimate_matches_the_shapes(tmp_path, monkeypatch, tiny, tok):
+    # The estimate is recomputed here from the shapes each mode actually ran with, so a field that counts only a few
+    # small tensors (as the old sel.mem did) cannot pass: the PROB_CAP block and the GQA-expanded keys dominate.
+    log = tmp_path / "sel.jsonl"
+    monkeypatch.setenv("KVH_LOG", str(log))
+    qh, g, d, elem = 4, 2, D, 2
+    seen = {}
+    for mode, n in (("recon", 40), ("recon", 80), ("oracle", 40)):
+        comp = build(tmp_path, monkeypatch, v15, mode=mode, look=4, model=tiny, tok=tok)
+        comp.compress(make_kv(n=n), None, {"input_ids": context(n=n)})
+        sel = json.loads(log_lines(log)[-1])["sel"]
+        assert sel["mem_scope"].startswith("intermediates estimate only")
+        if mode == "recon":
+            m = 12 + n - 3  # the stub instruction plus the context after its 3-token chat prefix
+            rows = min(v15.QSUB, v15.PROB_CAP // (qh * n))
+            want = (qh * m * d * elem + H * m * d * elem + qh * m * d * 4 + qh * n * d * elem
+                    + qh * m * d * elem + qh * n * d * 4 + 3 * qh * m * 4 + qh * rows * n * 4
+                    + H * g * rows * 4 + 2 * H * g * n * 4)
+            small = (qh * m * d + H * m * d + qh * m) * 4  # the three tensors the old sel.mem counted
+            assert sel["intermediate"] > 20 * small
+        else:
+            steps = sel["score_queries"]
+            want = L * qh * steps * d * 4 + qh * steps * d * 4 + H * n * d * 4 + 2 * H * g * steps * n * 4 + H * n * 4
+            small = steps * qh * d * 4
+            assert sel["intermediate"] > 10 * small
+        assert sel["intermediate"] == want, (mode, n, sel["intermediate"], want)
+        seen[(mode, n)] = sel["intermediate"]
+    assert seen[("recon", 80)] > 1.8 * seen[("recon", 40)]  # it grows with the context, not just the query count
+
+
+def test_ctx_counts_a_copy_when_views_are_unavailable(tmp_path, monkeypatch, tiny, tok):
+    # sel.ctx means the bytes the diagnostic cache had to copy: 0 for the view path, the context KV size for the
+    # public update() fallback.
+    comp = build(tmp_path, monkeypatch, v15, mode="oracle", look=2, model=tiny, tok=tok)
+    kv = make_kv(seed=12)
+    comp._cache(kv, N)
+    assert comp._sel["ctx"] == 0
+    cfg = tiny.config
+    old, cfg.num_hidden_layers = cfg.num_hidden_layers, 0  # a cache with no layers cannot take the view path
+    try:
+        cache = comp._cache(kv, N)
+    finally:
+        cfg.num_hidden_layers = old
+    want = sum(k[:, :, :N].numel() * k.element_size() + v[:, :, :N].numel() * v.element_size() for k, v in kv)
+    assert comp._sel["ctx"] == want > 0
+    assert cache.get_seq_length() == N
+
+
+def test_zero_share_is_logged_and_all_zero_is_refused(tmp_path, monkeypatch, tiny, tok):
+    log = tmp_path / "zero.jsonl"
+    monkeypatch.setenv("KVH_LOG", str(log))
+    comp = build(tmp_path, monkeypatch, v15, mode="oracle", look=2, model=tiny, tok=tok)
+    S = torch.zeros(L, H, N)
+    S[:, :, : N // 2] = 1.0  # half the slots score, half stay at exactly 0
+    monkeypatch.setattr(comp, "_lookahead_scores", lambda kv: S.clone())
+    obj = comp.compress(make_kv(), None, {"input_ids": context()})
+    assert json.loads(log_lines(log)[-1])["sel"]["score_zero_frac"] == 0.5
+    assert int(v10.unpack_mask(obj["mask"], L * H, N - SINK).sum()) == budget(N, 0.2)
+    # all zero is refused instead of selecting from a tie
+    monkeypatch.setattr(comp, "_lookahead_scores", lambda kv: torch.zeros(L, H, N))
+    with pytest.raises(ValueError, match="every slot as exactly zero"):
+        comp.compress(make_kv(), None, {"input_ids": context()})
+
+
+def test_recon_log_names_the_prefix_and_the_zero_share(tmp_path, monkeypatch, tiny, tok):
+    log = tmp_path / "recon.jsonl"
+    monkeypatch.setenv("KVH_LOG", str(log))
+    comp = build(tmp_path, monkeypatch, v15, mode="recon", model=tiny, tok=tok)
+    comp.compress(make_kv(seed=14), None, {"input_ids": context(first=1)})
+    sel = json.loads(log_lines(log)[-1])["sel"]
+    assert sel["replay_prefix"] == 3 and sel["score_queries"] == 0
+    assert 0 <= sel["score_zero_frac"] < 1 and sel["intermediate"] > 0
+    assert sel["agnostic"] == "1"

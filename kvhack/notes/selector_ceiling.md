@@ -1,7 +1,8 @@
 # v15 select: is the selector the bottleneck at keep .05? (CPU prototype only)
 
 **Status: research prototype, landed on `research/kimi-selector-worker`. No GPU job, no SU, no submission, and no
-quality number. Every claim below is either a CPU test result or arithmetic; none of it is 150x or P evidence.**
+quality number. Every claim below is either a CPU test result or arithmetic; none of it is 150x or P evidence.
+Passing the CPU tests and a fresh review only earns a small smoke, not a candidate.**
 
 The question came from the four-arm request for the 150x rung: keep .20 KVzap, keep .05 KVzap, keep .05 with
 cross-query reconstruction, keep .05 with a future-query oracle.  `kvhack/solutions/v15_select.py` makes those four
@@ -27,6 +28,14 @@ same object and the same `torch.save` bytes as v10 (checked at keep .05/.20/1.0,
 the attention of that sample. `recon` is a cross-query proxy: the queries come from re-reading the context, not from
 a question, so it is not a deployable optimum either. Only the two kvzap arms may be submitted.
 
+## Privacy: the diagnostics only run under the agnostic protocol
+
+With `KVH_AGNOSTIC=1` the harness prefills the chat prefix and the context only, so `info["input_ids"]` is the context
+and nothing else. With the legacy protocol (`KVH_AGNOSTIC=0`) that same tensor also holds the question and the answer
+prefix, and replaying or continuing it would feed both back through the model. v15 therefore raises for `recon` and
+`oracle` unless `KVH_AGNOSTIC` is exactly `1`; `kvzap` is untouched (it reads no ids) and writes the same bytes under
+either value, which a test checks. The log records `sel.agnostic`.
+
 ## Why keep .05 is arithmetic first
 
 At 150x, 16 bits of raw bf16 per original scalar allow `16/150 = 0.107` bits per original scalar. With keep .05 that
@@ -39,7 +48,7 @@ not one step from the 50x reference. That is why the selector question is asked 
 
 ## What the CPU tests establish
 
-`python -m pytest -p no:cacheprovider -q kvhack/tests/test_v15_select.py` (29 tests, ~2.8 s, tiny random Qwen3 on
+`python -m pytest -p no:cacheprovider -q kvhack/tests/test_v15_select.py` (34 tests, ~2.6 s, tiny random Qwen3 on
 CPU, 2 layers, 2 kv heads, head_dim 16, rope theta 1e6):
 
 - `kvzap` is v10 byte for byte: object structure, every tensor and the sha256 of `torch.save`, at keep .05/.20/1.0 and
@@ -52,26 +61,51 @@ CPU, 2 layers, 2 kv heads, head_dim 16, rope theta 1e6):
   fails the suite instead of silently scoring different queries.
 - all three modes select the same number of body rows for the same keep, force the tail, and differ in *which* rows.
 - `info` is read for `input_ids` only: a dict that raises on any other key (question, answer, item) passes through.
+- the legacy protocol is refused: with `KVH_AGNOSTIC=0` both diagnostic modes raise before any forward, while `kvzap`
+  still writes the same bytes and logs `agnostic=0`.
+- the logged `intermediate` is recomputed from the shapes each mode ran with, is 20x the three small tensors the old
+  field counted, and grows with the context; `ctx` is 0 on the view path and the context-KV size on the copy fallback;
+  an all-zero score raises while a partial zero share is only logged.
 - the failures are loud: `KVH_LOOK=0` for oracle, a one-token context, no tokenizer for recon, a context that is all
   chat prefix, no `input_ids`, and a short cache that needs no forward at all.
 
 Not established: any P or ratio, any behaviour at 8B or 16k, any timing, any comparison with h20c. The tiny model has
 random weights, so its scores are meaningless as quality signals; they only exercise the path.
 
-## Memory and time risks (element counts, not a GPU measurement)
+## Memory and time (intermediate estimates, not a GPU measurement)
 
-- `oracle`: `KVH_LOOK` extra decode steps, plus the captured queries held for scoring: 36 layers x 16 query heads x
-  64 steps x 128 dims x 4 B = 18.9 MB at LOOK 64. The decode steps are cheap per token but serial, so on a 16k item
-  they add roughly 64 single-token steps to `t_compress`.
-- `recon`: one full replay of the context in 2048-token chunks, and every chunk attends to all `n` cache keys. The
-  extra attention work is about one extra prefill of the context (the n^2 term), which at 16k is the dominant cost of
-  `compress()` and the likely binding constraint against the 60 s/item limit.
+`sel.intermediate` is an estimate of the selector's own intermediates, computed from the shapes each mode actually ran
+with and counted once per live allocation at the scoring peak. `sel.mem_scope` says what it covers: post-RoPE q/k,
+their fp32 casts, the GQA-expanded key copies, the LSE blocks, the PROB block and the small reduce tensors. It
+excludes the model, the base KV, the diagnostic cache, the score tensor v10 already allocates and allocator slack, so
+it is not a GPU peak. The old `sel.mem` (captured queries only) was removed rather than kept: at 16k it was 18 MB for
+oracle and 24 MB for recon, 12x and 30x below the estimate, which invites misuse.
+
+At 8B (36 layers, 8 kv heads, 16 query heads, dim 128) and 16k:
+
+- `recon`: about 743 MB. The 2^27-float PROB block at 512 rows x 16384 keys x 16 query heads is 512 MB, the fp32 copy
+  of the context keys is 128 MB, and the two GQA-expanded key copies, q/k with their casts and the LSE blocks make up
+  the rest. The last chunk's shapes are what gets logged.
+- `oracle` at `KVH_LOOK=64`: about 211 MB. Two full `H x g x steps x n` fp32 blocks (the logits and their softmax)
+  are 128 MB together, the fp32 copy of the context keys is 64 MB, and the captured queries of all layers are 18 MB.
+- time: `oracle` adds `score_queries` serial decode steps (one per forward); `recon` adds one full replay of the
+  context in 2048-token chunks, and every chunk attends to all `n` cache keys, so the extra attention work is about
+  one extra prefill of the context. At 16k that is the dominant cost and the likely binding constraint against the
+  60 s/item limit.
 - diagnostic cache: `DynamicCache.update()` concatenates with an empty layer and so copies the context KV (2.4 GB at
   16k, 36 layers, bf16) and twice that while it runs. v15 assigns slices as views instead and logs `sel.ctx = 0`; if
-  the pinned transformers ever stops allowing that, the fallback copies and logs the byte count, so a smoke log with
-  `sel.ctx > 0` means the memory claim no longer holds.
-- the score tensor is `L x H x n` fp32 = 18.9 MB at 16k; `recon` also holds one layer's replay q/k and one LSE block
-  at a time (the block sizes are v6's: 1024 queries, 2^27 floats per probability block).
+  a pinned-transformers change stops allowing that, the fallback copies and logs the byte count, so a smoke log with
+  `sel.ctx > 0` means the view claim no longer holds.
+- the score tensor is `L x H x n` fp32 = 18.9 MB at 16k; it is v10's own allocation and not part of the estimate.
+
+## Ties and underflow
+
+`recon` and `oracle` log `score_zero_frac`, the share of slots whose score is exactly 0 after the fp32 softmax, and
+`replay_prefix`, the context tokens the replay drops. If every slot is 0 the mode raises instead of selecting from a
+tie. A large but not total share is only logged, and it matters: once many slots sit at exactly 0 the global top-k
+compares equal values, so the kept set can be decided by sort order and a byte-identical artifact proves nothing
+about which rows a real selector would keep. If most slots are zero, report the arm as inconclusive rather than as a
+selector result.
 
 ## Unproven risks of the two diagnostics
 
@@ -113,14 +147,35 @@ KVH_ASSETS=<h20c assets.pt> KVH_KEEP=0.05 KVH_SELECT=oracle KVH_LOOK=64 python k
 ```
 
 The `KVH_LOG` line keeps v10's keys (`n, kept, rans, mask, ms, sink, rn, other, rel_k, rel_v`) and adds one `sel`
-object: `mode, look` (lookahead tokens really used), `score_s` (0 for kvzap, whose score happens in prefill),
-`rows`/`slots` (selected body rows and body slots), `mem` (bytes of the selector's own tensors), `ctx` (bytes the
-diagnostic cache had to copy; 0 when it took the view path).
+object:
+
+| field | meaning |
+|---|---|
+| `mode`, `agnostic` | `kvzap`/`recon`/`oracle`; the `KVH_AGNOSTIC` value the run used (1 for any diagnostic mode) |
+| `score_queries` | captured decode queries, one per forward; the first is the last context token's |
+| `score_s` | wall time of the score, 0 for kvzap (scored in prefill) |
+| `score_zero_frac` | share of slots whose score is exactly 0; `null` for kvzap (not measured on the v10 path) |
+| `replay_prefix` | context tokens the replay drops; 0 for oracle, `null` for kvzap |
+| `rows`/`slots` | selected body rows and body slots |
+| `intermediate`, `mem_scope` | the estimate above and what it covers; not a GPU peak |
+| `ctx` | bytes the diagnostic cache had to copy; 0 when it took the view path |
+
+`score_queries` and the number of generated continuation tokens are not the same thing: the first captured query
+belongs to the last context token, and EOS can stop the loop early, so `KVH_LOOK=64` does not imply 64 new answer
+tokens and v15 makes no such claim.
+
+## The fields a smoke must read
+
+`sel.agnostic` (must be 1), `sel.mode`, `sel.score_queries`, `sel.score_zero_frac` (a large share means the top-k is
+mostly a tie), `sel.replay_prefix`, `sel.rows`/`sel.slots`, `sel.score_s`, `sel.intermediate` with `sel.mem_scope`,
+`sel.ctx`, plus v10's `kept`, `rans`, `mask`, `rel_k`, `rel_v`, and the harness's ratio, P, worst `t_compress` and
+`peak_gb`.
 
 ## What an independent reviewer should check
 
 - rerun the byte test and diff the two objects, not just the hash;
 - read `_recon_scores` and confirm it can only reach `info["input_ids"]`;
 - check that `_cache` still takes the view path on the pinned transformers (a smoke log with `sel.ctx > 0` voids the
-  memory note) and that no hook is left after a compress that raises;
+  view claim) and that no hook is left after a compress that raises;
+- read `score_zero_frac` and `intermediate` from a smoke log and check neither is degenerate before reading a ratio;
 - decide whether the replay instruction is question-agnostic enough for the claim that recon is a fair proxy.
