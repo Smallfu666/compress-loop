@@ -51,7 +51,7 @@ PROB_CAP = 1 << 27  # bound on one probability block of the reconstruction pass 
 
 # v6's replay prompt: a generic instruction plus the chat suffix, tokenized separately as KVPress does.
 REPEAT = "\n\nRepeat the previous context exactly."
-SUFFIX = "<|im_end|>\n<|im_start|>assistant\n thinking\n\n</think>\n\n"
+SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
 def credit(q, k, causal=False, agg=AGG):

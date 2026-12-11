@@ -320,6 +320,16 @@ def test_oracle_score_is_the_credit_of_its_queries(tmp_path, monkeypatch, tiny, 
     assert torch.isfinite(S).all() and float(S.std()) > 0
 
 
+def test_replay_prompt_is_the_v6_literal():
+    # v6_reconstruction.py:63-65, byte for byte.  Built from parts so that a copy through a tool that strips
+    # HTML-like tags, or a stray space, cannot pass unnoticed.
+    suffix = ("<|im_end|>\n<|im_start|>assistant\n" + "<" + "think" + ">" + "\n\n"
+              + "<" + "/think" + ">" + "\n\n")
+    assert v15.REPEAT == "\n\nRepeat the previous context exactly."
+    assert v15.SUFFIX == suffix
+    assert (len(v15.REPEAT), len(v15.SUFFIX)) == (38, 52)  # the wrong prompt this test caught was two chars longer
+
+
 def test_recon_replays_only_the_context(tmp_path, monkeypatch, tiny, tok):
     comp = build(tmp_path, monkeypatch, v15, mode="recon", model=tiny, tok=tok)
     kv, ids = make_kv(seed=6), context(first=1)  # ids[0, 0] is <|im_start|>, so the chat prefix is 3 tokens

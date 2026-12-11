@@ -39,7 +39,7 @@ not one step from the 50x reference. That is why the selector question is asked 
 
 ## What the CPU tests establish
 
-`python -m pytest -p no:cacheprovider -q kvhack/tests/test_v15_select.py` (28 tests, ~2.7 s, tiny random Qwen3 on
+`python -m pytest -p no:cacheprovider -q kvhack/tests/test_v15_select.py` (29 tests, ~2.8 s, tiny random Qwen3 on
 CPU, 2 layers, 2 kv heads, head_dim 16, rope theta 1e6):
 
 - `kvzap` is v10 byte for byte: object structure, every tensor and the sha256 of `torch.save`, at keep .05/.20/1.0 and
@@ -47,7 +47,9 @@ CPU, 2 layers, 2 kv heads, head_dim 16, rope theta 1e6):
 - the oracle path really decodes: the ids it feeds are the ones an independent greedy loop produces, its score equals
   a hand recomputation of the credit of its own captured queries, and no hook survives `compress()`.
 - the recon path really replays: the forward sees exactly `instruction + context[3:]` and nothing else, and its score
-  equals a dense union-softmax recomputation (max over queries, then over the group's query heads) to 1e-4.
+  equals a dense union-softmax recomputation (max over queries, then over the group's query heads) to 1e-4. The
+  replay prompt (`REPEAT` + `SUFFIX`) is pinned byte for byte to v6's literals by its own test, so a drifted template
+  fails the suite instead of silently scoring different queries.
 - all three modes select the same number of body rows for the same keep, force the tail, and differ in *which* rows.
 - `info` is read for `input_ids` only: a dict that raises on any other key (question, answer, item) passes through.
 - the failures are loud: `KVH_LOOK=0` for oracle, a one-token context, no tokenizer for recon, a context that is all
