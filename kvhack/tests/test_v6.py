@@ -1,8 +1,9 @@
 """CPU contract tests for solutions/v6.py: python -m unittest discover -s kvhack/tests.
 
 No GPU here, so the model is a small randomly initialised Qwen3 (head_dim 128, as the codec assumes) and the
-tokenizer is Qwen3-0.6B's when it is already cached, else a stub with the same two methods. Everything runs in
-float32 so the score reference is exact to fp32 rounding.
+tokenizer is Qwen3-0.6B's when it is already cached, else a stub with the same two methods. The default test
+model is float32, which is what PREC=f32 scores in anyway; one test also builds a bfloat16 model to show the
+precision switch changes the arithmetic.
 """
 import importlib.util
 import io
@@ -18,7 +19,7 @@ HERE = Path(__file__).resolve().parents[1]
 SOL = HERE / "solutions"
 N = 200  # context tokens: four 64-token replay chunks
 BASE_ENV = {"KVH_TIERS": "0.20:3/2", "KVH_SCOPE": "layer", "KVH_SCORE": "kvzip", "KVH_ANCHOR": "0",
-            "KVH_CHUNK": "64"}
+            "KVH_DENOM": "full", "KVH_PREC": "f32", "KVH_ENT": "huff", "KVH_CHUNK": "64", "KVH_POOL": "1"}
 
 
 class StubTok:
@@ -67,7 +68,7 @@ def load(name, **env):
         os.environ.update(saved)
 
 
-def build():
+def build(dtype=torch.float32):
     try:
         tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B", local_files_only=True)
     except OSError:
@@ -77,7 +78,7 @@ def build():
                       num_attention_heads=4, num_key_value_heads=2, head_dim=128, max_position_embeddings=4096,
                       tie_word_embeddings=True)
     cfg._attn_implementation = "eager"  # the reference reads the model's own attention probabilities
-    model = Qwen3ForCausalLM(cfg).eval()
+    model = Qwen3ForCausalLM(cfg).to(dtype).eval()
     gen = torch.Generator().manual_seed(0)
     ids = torch.randint(8, len(tok) - 1, (1, N), generator=gen)
     ids[0, 0] = tok.convert_tokens_to_ids("<|im_start|>")
@@ -104,6 +105,19 @@ def tensors(obj):
             yield from tensors(v)
 
 
+def qk(mod, kwargs):
+    """Post-RoPE q and k of one replay pass, as v6 computes them."""
+    h = kwargs["hidden_states"]
+    cos, sin = kwargs["position_embeddings"]
+    m = h.shape[1]
+    cos, sin = cos[:, None], sin[:, None]
+    q = mod.q_norm(mod.q_proj(h).view(1, m, -1, 128)).transpose(1, 2)
+    k = mod.k_norm(mod.k_proj(h).view(1, m, -1, 128)).transpose(1, 2)
+    q = (q * cos + torch.cat([-q[..., 64:], q[..., :64]], -1) * sin)[0]
+    k = (k * cos + torch.cat([-k[..., 64:], k[..., :64]], -1) * sin)[0]
+    return q, k, h[0]
+
+
 class V6Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -116,19 +130,74 @@ class V6Tests(unittest.TestCase):
         comp = mod.KVCompressor(self.model, self.tok)
         return comp, save_bytes(comp.compress(self.kv_copy(), None, {"input_ids": self.ids}))
 
+    def replay(self, chunk, anchor=False):
+        """Ids fed and (q, k, h) of every layer, per chunk, for the same replay v6 runs."""
+        body = self.ids[:, 3:]
+        comp = load("v6", KVH_CHUNK=chunk, KVH_ANCHOR=int(anchor)).KVCompressor(self.model, self.tok)
+        head = comp.repeat_prompt("cpu")
+        fed, got = [], []
+        def grab(mod, args, kwargs):
+            got.append((mod.layer_idx,) + qk(mod, kwargs))
+        hooks = [layer.self_attn.register_forward_pre_hook(grab, with_kwargs=True) for layer in self.model.model.layers]
+        try:
+            for a in range(0, body.shape[1], chunk):
+                hd = head if not (anchor and a > 0) else comp.anchor_prompt("cpu", body[:, a - 8:a])
+                x = torch.cat([hd, body[:, a:a + chunk]], 1)
+                cache = DynamicCache()
+                for i, (k, v) in enumerate(self.kv):
+                    cache.update(k, v, i)
+                with torch.no_grad():
+                    self.model.model(input_ids=x, position_ids=torch.arange(N, N + x.shape[1])[None],
+                                     past_key_values=cache, use_cache=True)
+                fed.append(x[0].clone())
+                del cache
+        finally:
+            for h in hooks:
+                h.remove()
+        return fed, comp, got
+
+    @torch.no_grad()
+    def manual(self, per_chunk, plus, denom, chunk):
+        """The KVPress formula written out: softmax over the key set of that chunk, then the max over (query, group)."""
+        n = self.kv[0][0].shape[2]
+        L, H = len(self.kv), self.kv[0][0].shape[1]
+        S = torch.zeros(L, H, n)
+        for a, layer_tensors in enumerate(per_chunk):
+            lo, hi = a * chunk, min((a + 1) * chunk, n - 3)
+            for li, q, k, h in layer_tensors:
+                g = q.shape[0] // H
+                kc, v = self.kv[li][0][0], self.kv[li][1][0]
+                sink = min(4, lo) if denom == "local" else 0
+                cols = torch.cat([kc[:, :sink], kc[:, lo:hi]], 1) if denom == "local" else kc
+                keys = torch.cat([cols.repeat_interleave(g, 0), k.repeat_interleave(g, 0)], 1)
+                lg = torch.einsum("hmd,hnd->hmn", q.float(), keys.float()) / (128 ** 0.5)
+                m = q.shape[1]
+                mask = torch.ones(m, keys.shape[1], dtype=torch.bool)
+                mask[:, cols.shape[1]:] = torch.ones(m, m, dtype=torch.bool).tril()
+                p = lg.masked_fill(~mask, float("-inf")).softmax(-1)[:, :, :cols.shape[1]]
+                p = p.view(H, g, m, -1)
+                if plus:
+                    w = self.model.model.layers[li].self_attn.o_proj.weight
+                    w = w.view(w.shape[0], H, g, 128).float()
+                    wov = torch.einsum("j h g i, h t i -> h g t j", w, v.float()).norm(dim=-1)
+                    if denom == "local":
+                        wov = torch.cat([wov[:, :, :sink], wov[:, :, lo:hi]], 2)
+                    p = p / h.float().norm(dim=-1)[None, None, :, None] * wov[:, :, None, :]
+                cur = p.amax(2).amax(1)
+                if denom == "local":
+                    S[li, :, lo:hi] = torch.maximum(S[li, :, lo:hi], cur[:, sink:])
+                else:
+                    S[li] = torch.maximum(S[li], cur)
+        return S
+
     @torch.no_grad()
     def reference(self, comp, plus, chunk):
-        """KVPress's formula from the model's own attention probabilities of the same replay pass.
-
-        p is the softmax over the cache plus the causal repeat tokens, so the denominator is the one v6 uses.
-        KVzip+ divides each query row by ||h_j|| and multiplies each key column by ||W_O v_i|| before the max.
-        """
+        """KVPress's formula from the model's own attention probabilities of the same replay pass."""
         n = self.kv[0][0].shape[2]
         body = self.ids[:, 3:]
         head = comp.repeat_prompt("cpu")
         H = self.kv[0][0].shape[1]
-        L = len(self.kv)
-        S = torch.zeros(L, H, n)
+        S = torch.zeros(len(self.kv), H, n)
         norm, wov = {}, {}
         for li, (k, v) in enumerate(self.kv):
             w = self.model.model.layers[li].self_attn.o_proj.weight
@@ -163,25 +232,106 @@ class V6Tests(unittest.TestCase):
     def test_switches_off_reproduces_v5_bytes(self):
         v5 = load("v5")
         with NoCuda():
-            comp5 = v5.KVCompressor(self.model, self.tok)
-        five = save_bytes(comp5.compress(self.kv_copy(), None, {"input_ids": self.ids}))
-        six = self.compress(load("v6"))[1]
+            five = save_bytes(v5.KVCompressor(self.model, self.tok).compress(
+                self.kv_copy(), None, {"input_ids": self.ids}))
+        six = self.compress(load("v6", KVH_PREC="bf16"))[1]
         self.assertGreater(len(five), 1000)
         self.assertEqual(five, six)
 
+    def test_float32_is_the_default(self):
+        self.assertEqual(load("v6").PREC, "f32")
+        tok, model, ids, kv = build(torch.bfloat16)
+        a = load("v6", KVH_PREC="f32", KVH_CHUNK=4096).KVCompressor(model, tok)
+        b = load("v6", KVH_PREC="bf16", KVH_CHUNK=4096).KVCompressor(model, tok)
+        sa = a.recon_scores([(k.clone(), v.clone()) for k, v in kv], {"input_ids": ids})
+        sb = b.recon_scores([(k.clone(), v.clone()) for k, v in kv], {"input_ids": ids})
+        self.assertTrue(torch.isfinite(sa).all() and torch.isfinite(sb).all())
+        self.assertGreater(float((sa - sb).abs().max()), 1e-6)  # the switch does change the arithmetic
+        corr = torch.corrcoef(torch.stack([sa.flatten(), sb.flatten()]))[0, 1]
+        self.assertGreater(float(corr), 0.99)
+
     def test_scores_match_the_kvpress_formula(self):
-        got = {}
+        got, ref = {}, {}
         for score, plus in (("kvzip", False), ("kvzip+", True)):
             mod = load("v6", KVH_SCORE=score, KVH_CHUNK=4096)  # one chunk: the reference needs no anchor
             comp = mod.KVCompressor(self.model, self.tok)
             got[score] = comp.recon_scores(self.kv_copy(), {"input_ids": self.ids})
-            ref = self.reference(comp, plus, mod.CHUNK)
-            self.assertLess(float((got[score] - ref).abs().max()), 1e-3, score)
-            self.assertGreater(float(ref.std()), 1e-4, score)
-        # the normalisation has to change the ranking, not just scale every score by one constant
-        diff = (got["kvzip+"] - got["kvzip"]).abs()
-        self.assertGreater(float(diff.max()), 1e-4)
-        self.assertGreater(float((diff > 1e-4).float().mean()), 0.1)
+            ref[score] = self.reference(comp, plus, mod.CHUNK)
+            self.assertLess(float((got[score] - ref[score]).abs().max()), 1e-3, score)
+            self.assertGreater(float(ref[score].std()), 1e-4, score)
+            # the selection that the codec actually uses must match the reference exactly
+            k = got[score].shape[2] // 5
+            self.assertTrue(torch.equal(got[score].topk(k, -1).indices.sort(-1).values,
+                                        ref[score].topk(k, -1).indices.sort(-1).values), score)
+        # a global constant would satisfy any difference test, so check the shape of the normalisation instead
+        ratio = got["kvzip+"] / got["kvzip"].clamp_min(1e-12)
+        self.assertGreater(float(ratio.max() / ratio.min()), 1.5)
+        k = got["kvzip"].shape[2] // 5
+        self.assertFalse(torch.equal(got["kvzip"].topk(k, -1).indices.sort(-1).values,
+                                     got["kvzip+"].topk(k, -1).indices.sort(-1).values))
+
+    def test_denominator_local(self):
+        chunk = 64
+        fed, comp, per_chunk = self.replay(chunk)
+        layers = []
+        for i in range(len(per_chunk) // len(self.kv)):
+            layers.append(per_chunk[i * len(self.kv):(i + 1) * len(self.kv)])
+        for plus in (False, True):
+            mod = load("v6", KVH_DENOM="local", KVH_SCORE="kvzip+" if plus else "kvzip", KVH_CHUNK=chunk)
+            S = mod.KVCompressor(self.model, self.tok).recon_scores(self.kv_copy(), {"input_ids": self.ids})
+            M = self.manual(layers, plus, "local", chunk)
+            self.assertLess(float((S - M).abs().max()), 1e-3, plus)
+            # every context token is scored by its own chunk only, and the prefix stays at zero
+            self.assertEqual(int((S.sum((0, 1)) == 0).sum()), 3, plus)
+
+    def test_global_scope_distributes_per_layer(self):
+        n, L, H = self.kv[0][0].shape[2], len(self.kv), self.kv[0][0].shape[1]
+        fake = torch.zeros(L, H, n)
+        fake[0] = 1.0
+        fake[1, :, ::37] = 2.0  # ten important slots in layer 1, the rest of layer 1 is worthless
+        frac = sum(f for f, _ in load("v6").TIERS)
+        mod0 = load("v6")
+        fake[:, :, :mod0.SINK] = float("inf")  # compress forces these before it ranks
+        fake[:, :, n - mod0.TAIL:] = float("inf")
+        # independent recount: rank inside the scope unit and keep the first fraction of each unit
+        sel = torch.zeros(L, H, n, dtype=torch.bool)
+        flat = fake.reshape(-1)
+        sel.view(-1)[flat.argsort(descending=True)[:round(frac * flat.numel())]] = True
+        expect = sel.sum(-1)
+        counts = {}
+        for scope in ("layer", "global"):
+            mod = load("v6", KVH_SCOPE=scope)
+            comp = mod.KVCompressor(self.model, self.tok)
+            comp.recon_scores = lambda kv, info: fake.clone()
+            obj = torch.load(io.BytesIO(save_bytes(comp.compress(self.kv_copy(), None, {"input_ids": self.ids}))),
+                             weights_only=False)
+            out = mod.KVCompressor(self.model, self.tok).decompress(obj)
+            total = round(frac * L * H * n)
+            kept = [int(m.sum()) for k, v, m in out]
+            self.assertEqual(sum(kept), total, scope)
+            counts[scope] = kept
+            for li, (k, v, m) in enumerate(out):
+                self.assertEqual((m.dtype, tuple(m.shape)), (torch.bool, (1, H, k.shape[2])), scope)
+                per_head = m[0].sum(-1)
+                # the mask describes exactly the rows that were filled: everything past the count repeats
+                # the per-head mean that decompress adds to the zero padding
+                for h in range(H):
+                    rows = k[0][h]
+                    if per_head[h] < rows.shape[0]:
+                        pad = rows[per_head[h]:]
+                        self.assertTrue(torch.equal(pad, pad[:1].expand_as(pad)), scope)
+                        self.assertFalse(torch.equal(rows[:per_head[h]], pad[:1].expand_as(rows[:per_head[h]])), scope)
+        # a layer budget is uniform, a global one is not: layer 1 gets its ten important slots and little else
+        self.assertEqual(counts["layer"], [counts["layer"][0]] * L)
+        self.assertNotEqual(counts["global"][0], counts["global"][1])
+        self.assertNotEqual(counts["global"], counts["layer"])  # a silent fallback to layer must fail here
+        # ties inside a layer make the per-head split arbitrary, but the per-layer totals are determined
+        self.assertEqual([int(m.sum()) for k, v, m in out], expect.sum(-1).tolist())
+        important = torch.zeros(L, H, n, dtype=torch.bool)
+        important[1, :, ::37] = True  # the only slots in layer 1 that are worth anything
+        important[:, :, :mod0.SINK] = False
+        important[:, :, n - mod0.TAIL:] = False
+        self.assertEqual(int(sel[important].sum()), int(important.sum()))
 
     def test_roundtrip_in_every_scope(self):
         n = self.kv[0][0].shape[2]
@@ -211,27 +361,30 @@ class V6Tests(unittest.TestCase):
             for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks"):
                 self.assertFalse(getattr(m, name), f"{type(m).__name__}.{name}")
 
-    def test_anchor_is_the_previous_chunk_tail(self):
+    def test_anchor_token_order(self):
+        chunk = 64
         body = self.ids[:, 3:]
-        head = load("v6").KVCompressor(self.model, self.tok).repeat_prompt("cpu")
-        seen = []
-
-        def grab(mod, args, kwargs):
-            seen.append(kwargs["input_ids"].reshape(-1).clone())
-
-        h = self.model.model.register_forward_pre_hook(grab, with_kwargs=True)
-        try:
-            comp = load("v6", KVH_ANCHOR=1).KVCompressor(self.model, self.tok)
-            comp.recon_scores(self.kv_copy(), {"input_ids": self.ids})
-        finally:
-            h.remove()
-        self.assertEqual(len(seen), 4)
-        k = head.shape[1]
-        self.assertEqual(seen[0].tolist(), torch.cat([head, body[:, :64]], 1)[0].tolist())
-        for i, ids in enumerate(seen[1:], start=1):
-            self.assertEqual(ids[:k].tolist(), head[0].tolist())
-            self.assertEqual(ids[k:k + 8].tolist(), body[0, i * 64 - 8:i * 64].tolist())
-            self.assertEqual(ids[k + 8:].tolist(), body[0, i * 64:(i + 1) * 64].tolist())
+        off, comp, _ = self.replay(chunk, anchor=False)
+        on, comp_on, _ = self.replay(chunk, anchor=True)
+        anchored = load("v6", KVH_CHUNK=chunk, KVH_ANCHOR=1)
+        head = comp.repeat_prompt("cpu")
+        self.assertEqual(len(off), len(on))
+        for i, (a, b) in enumerate(zip(off, on)):
+            self.assertEqual(a.tolist(), torch.cat([head, body[:, i * chunk:(i + 1) * chunk]], 1)[0].tolist())
+            if i == 0:
+                self.assertEqual(b.tolist(), a.tolist())  # the first chunk has no previous chunk to anchor
+                continue
+            # KVPress order: instruction, previous chunk's last 8 tokens, chat suffix, this chunk
+            instr = comp_on.ids(anchored.REPEAT_FROM, "cpu")
+            suffix = comp_on.ids(anchored.SUFFIX, "cpu")
+            prev = body[:, i * chunk - 8:i * chunk]
+            part = body[:, i * chunk:(i + 1) * chunk]
+            self.assertEqual(b.tolist(), torch.cat([instr, prev, suffix, part], 1)[0].tolist())
+            self.assertEqual(b.shape[0], instr.shape[1] + 8 + suffix.shape[1] + part.shape[1])
+        # only the anchor differs, so the scores have to differ too
+        a = comp.recon_scores(self.kv_copy(), {"input_ids": self.ids})
+        b = comp_on.recon_scores(self.kv_copy(), {"input_ids": self.ids})
+        self.assertGreater(float((a - b).abs().max()), 1e-4)
 
     def test_anchor_needs_a_second_chunk(self):
         one = load("v6", KVH_CHUNK=4096)
@@ -239,9 +392,27 @@ class V6Tests(unittest.TestCase):
         a = one.KVCompressor(self.model, self.tok).recon_scores(self.kv_copy(), {"input_ids": self.ids})
         b = on.KVCompressor(self.model, self.tok).recon_scores(self.kv_copy(), {"input_ids": self.ids})
         self.assertTrue(torch.equal(a, b))
-        c = load("v6", KVH_ANCHOR=1).KVCompressor(self.model, self.tok).recon_scores(
-            self.kv_copy(), {"input_ids": self.ids})
-        self.assertGreater(float((a - c).abs().max()), 1e-4)
+
+    def test_entropy_coders_agree(self):
+        outs = {}
+        for ent in ("huff", "lzma"):
+            mod = load("v6", KVH_ENT=ent)
+            comp, blob = self.compress(mod)
+            outs[ent] = (blob, mod.KVCompressor(self.model, self.tok).decompress(
+                torch.load(io.BytesIO(blob), weights_only=False)))
+        # the artifact says which coder each stream uses, so a huff-configured reader decodes lzma bytes
+        cross = load("v6", KVH_ENT="huff").KVCompressor(self.model, self.tok).decompress(
+            torch.load(io.BytesIO(outs["lzma"][0]), weights_only=False))
+        for other in (outs["lzma"][1], cross):
+            for (k1, v1, m1), (k2, v2, m2) in zip(outs["huff"][1], other):
+                self.assertTrue(torch.equal(k1, k2) and torch.equal(v1, v2) and torch.equal(m1, m2))
+        self.assertLessEqual(len(outs["lzma"][0]), len(outs["huff"][0]))
+        rms = load("v6", KVH_RMS8=1)
+        out = rms.KVCompressor(self.model, self.tok).decompress(torch.load(
+            io.BytesIO(self.compress(rms)[1]), weights_only=False))
+        for (k1, v1, m1), (k2, v2, m2) in zip(outs["huff"][1], out):
+            self.assertEqual(k1.shape, k2.shape)
+            self.assertTrue(torch.isfinite(k2).all() and torch.isfinite(v2).all())
 
     def test_scope_moves_bytes_less_than_one_percent(self):
         v5 = load("v5")
@@ -273,12 +444,12 @@ class V6Tests(unittest.TestCase):
                          (mod.SINK + mod.TAIL) * 400 // 200)
 
     def test_bad_switch_values_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "KVH_SCORE"):
-            load("v6", KVH_SCORE="kvzip++")
-        with self.assertRaisesRegex(ValueError, "KVH_SCOPE"):
-            load("v6", KVH_SCOPE="model")
-        with self.assertRaisesRegex(ValueError, "KVH_POOL"):
-            load("v6", KVH_POOL=2)
+        for env, word in (({"KVH_SCORE": "kvzip++"}, "KVH_SCORE"), ({"KVH_SCOPE": "model"}, "KVH_SCOPE"),
+                          ({"KVH_DENOM": "chunk"}, "KVH_DENOM"), ({"KVH_PREC": "fp16"}, "KVH_PREC"),
+                          ({"KVH_ENT": "zstd"}, "KVH_ENT"), ({"KVH_POOL": "2"}, "KVH_POOL"),
+                          ({"KVH_CHUNK": "0"}, "KVH_CHUNK")):
+            with self.assertRaisesRegex(ValueError, word):
+                load("v6", **env)
 
 
 if __name__ == "__main__":

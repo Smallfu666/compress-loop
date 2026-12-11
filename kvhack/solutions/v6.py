@@ -1,5 +1,7 @@
+import lzma
 import math
 import os
+import sys
 import zlib
 
 import torch
@@ -13,16 +15,28 @@ TIERS = [(float(f), tuple(int(x) for x in (b.split("/") * 2)[:2]))
          for f, b in (t.split(":") for t in os.environ.get("KVH_TIERS", "0.05:8,0.15:4").split(","))]
 SCOPE = os.environ.get("KVH_SCOPE", "layer")  # head: same count per head; layer: heads share a layer budget; global: one budget
 SCORE = os.environ.get("KVH_SCORE", "kvzip")  # kvzip: a_ji; kvzip+: a_ji * ||W_O v_i|| / ||h_j||
+DENOM = os.environ.get("KVH_DENOM", "full")  # full: every chunk scores against all cache keys; local: KVPress's subset
+PREC = os.environ.get("KVH_PREC", "f32")  # f32: score in float32; bf16: the tensors' own dtype, i.e. v5's arithmetic
+ENT = os.environ.get("KVH_ENT", "huff")  # huff: zlib Huffman-only (v5); lzma: keep the smaller of it and raw LZMA2
 ANCHOR = os.environ.get("KVH_ANCHOR", "0") == "1"  # repeat prompt carries the previous chunk's last ANCHOR_TOKENS
 ANCHOR_TOKENS = 8
 ROTATE = os.environ.get("KVH_ROTATE", "1") == "1"
 CENTER = os.environ.get("KVH_CENTER", "1") == "1"  # subtract the per-head mean K/V before rotation
 LLOYD = os.environ.get("KVH_LLOYD", "1") == "1"  # Gaussian Lloyd-Max levels for <= 4 bits
+STATS = os.environ.get("KVH_STATS", "0") == "1"  # print the resolved configuration and the memory peak
 
-if SCOPE not in ("head", "layer", "global"):
-    raise ValueError(f"KVH_SCOPE must be head, layer or global, not {SCOPE!r}")
-if SCORE not in ("kvzip", "kvzip+"):
-    raise ValueError(f"KVH_SCORE must be kvzip or kvzip+, not {SCORE!r}")
+
+def choice(name, value, allowed):
+    if value not in allowed:
+        raise ValueError(f"{name} must be one of {', '.join(allowed)}, not {value!r}")
+    return value
+
+
+choice("KVH_SCOPE", SCOPE, ("head", "layer", "global"))
+choice("KVH_SCORE", SCORE, ("kvzip", "kvzip+"))
+choice("KVH_DENOM", DENOM, ("full", "local"))
+choice("KVH_PREC", PREC, ("f32", "bf16"))
+choice("KVH_ENT", ENT, ("huff", "lzma"))
 
 # Lloyd-Max reconstruction levels for N(0, 1), positive half; the code is symmetric.
 LM_LEVELS = {
@@ -37,10 +51,22 @@ CHUNK = int(os.environ.get("KVH_CHUNK", "2048"))  # context tokens replayed per 
 QSUB = int(os.environ.get("KVH_QSUB", "1024"))  # reconstruction queries scored at once
 TAIL = int(os.environ.get("KVH_TAIL", "16"))  # last context tokens always kept
 RMS8 = os.environ.get("KVH_RMS8", "0") == "1"  # store the row RMS as an 8-bit log2 code instead of fp16
-ZIP = os.environ.get("KVH_ZIP", "1") == "1"  # Huffman-code the packed symbols with zlib
+ZIP = os.environ.get("KVH_ZIP", "1") == "1"  # entropy-code the packed symbols
 
 if POOL % 2 == 0:
     raise ValueError("KVH_POOL must be odd: an even window pools n tokens into n + 1 slots")
+if CHUNK <= 0:
+    raise ValueError("KVH_CHUNK must be positive")
+
+# KVPress splits the repeat prompt into an instruction, the previous chunk's tail and the chat suffix, and
+# tokenizes the three separately. Chunk 1 keeps v5's single string, which is the same instruction plus suffix.
+REPEAT = '\n\nRepeat the previous context exactly.'
+REPEAT_FROM = '\n\nRepeat the part of the previous context exactly, starting with'
+SUFFIX = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+
+# Raw LZMA2 with fixed filters: the decoder needs no header beyond the tag that says the stream is LZMA2.
+LZ_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9}]
+SEEN = {"flash": 0, "fallback": 0, "banner": False}
 
 
 def hadamard(n):
@@ -92,38 +118,72 @@ def unpack_dense(p, per, numel):
     return ((p.to(torch.int32)[:, None] >> shifts) & ((1 << w) - 1)).reshape(-1)[:numel].to(torch.uint8)
 
 
-def zip_bytes(t):
+def as_tensor(raw):
     # Kept as a uint8 tensor: torch.save (pickle protocol 2) stores a bytes object as a latin-1 string, which
     # UTF-8 expands to two bytes for every value above 127.
+    return torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+
+
+def huff(raw):
     c = zlib.compressobj(9, zlib.DEFLATED, -15, 9, zlib.Z_HUFFMAN_ONLY)
-    return torch.frombuffer(bytearray(c.compress(t.cpu().numpy().tobytes()) + c.flush()), dtype=torch.uint8)
+    return c.compress(raw) + c.flush()
 
 
-def unzip_bytes(t, device):
-    raw = zlib.decompress(t.cpu().numpy().tobytes(), -15)
-    return torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(device)
+def lzma2(raw):
+    return lzma.compress(raw, format=lzma.FORMAT_RAW, filters=LZ_FILTERS)
+
+
+def encode_stream(t):
+    # A compressed stream is a plain uint8 tensor for Huffman and {"lz": tensor} for LZMA2, so decompress()
+    # reads the coder out of the artifact instead of the environment. ENT=huff keeps v5's bytes exactly.
+    if ENT == "huff":
+        return as_tensor(huff(t.cpu().numpy().tobytes()))
+    raw = t.cpu().numpy().tobytes()
+    best = as_tensor(huff(raw))
+    packed = lzma2(raw)
+    if len(packed) < best.numel():
+        return {"lz": as_tensor(packed)}
+    return best
+
+
+def encode_plane(t):
+    # The 3-bit sign plane is incompressible under Huffman, so it is stored raw; LZMA2 sometimes still wins.
+    if ENT == "huff":
+        return t
+    raw = t.cpu().numpy().tobytes()
+    packed = lzma2(raw)
+    return {"lz": as_tensor(packed)} if len(packed) < len(raw) else t
+
+
+def stream_symbols(p, device):
+    if isinstance(p, dict):
+        raw = lzma.decompress(p["lz"].cpu().numpy().tobytes(), format=lzma.FORMAT_RAW, filters=LZ_FILTERS)
+        return as_tensor(raw).to(device)
+    return as_tensor(zlib.decompress(p.cpu().numpy().tobytes(), -15)).to(device)
 
 
 def encode_codes(q, b):
     if not ZIP:
         return pack_bits(q, b)
     if b in (1, 2, 4, 8):
-        return zip_bytes(pack_dense(q, 8 // b))
-    # b = 3: sign plane (incompressible) + 2-bit magnitude symbols, 4 per byte
+        return encode_stream(pack_dense(q, 8 // b))
+    # b = 3: sign plane + 2-bit magnitude symbols, 4 per byte
     half = 1 << (b - 1)
     sign = q >= half
     mag = torch.where(sign, q - half, half - 1 - q).to(torch.uint8)
-    return (pack_bits(sign.to(torch.uint8), 1), zip_bytes(pack_dense(mag, 8 // (b - 1))))
+    return (encode_plane(pack_bits(sign.to(torch.uint8), 1)), encode_stream(pack_dense(mag, 8 // (b - 1))))
 
 
 def decode_codes(p, b, numel, device):
     if not ZIP:
         return unpack_bits(p, b, numel)
     if b in (1, 2, 4, 8):
-        return unpack_dense(unzip_bytes(p, device), 8 // b, numel)
+        return unpack_dense(stream_symbols(p, device), 8 // b, numel)
     half = 1 << (b - 1)
-    sign = unpack_bits(p[0], 1, numel).bool()
-    mag = unpack_dense(unzip_bytes(p[1], device), 8 // (b - 1), numel)
+    # the sign plane is stored raw (a bit tensor) or LZMA2-compressed, never Huffman-coded
+    plane = stream_symbols(p[0], device) if isinstance(p[0], dict) else p[0].to(device)
+    sign = unpack_bits(plane, 1, numel).bool()
+    mag = unpack_dense(stream_symbols(p[1], device), 8 // (b - 1), numel)
     return torch.where(sign, mag + half, half - 1 - mag).to(torch.uint8)
 
 
@@ -168,18 +228,25 @@ def dequant_rows(d, b, m, device):
     return q.float() * d["sc"].float() + d["lo"].float()
 
 
-def row_lse(q, k, causal, scale):
+def row_lse(q, k, causal, scale, chunk=128):
     # Per-query log-sum-exp of the attention logits, taken from the fused attention kernel (no score matrix).
+    # The kernel returns fp32 even for bf16 inputs; its fallback is chunked so a 16k dense pass stays bounded.
     try:
-        return torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, 0.0, causal, False, scale=scale)[1].float()
+        out = torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, 0.0, causal, False, scale=scale)[1].float()
+        SEEN["flash"] += 1
+        return out
     except (RuntimeError, NotImplementedError):
-        mask = None
-        if causal:
-            mask = torch.ones(q.shape[2], k.shape[2], dtype=torch.bool, device=q.device).tril()[None, None]
-        lg = torch.matmul(q, k.transpose(-1, -2)).float() * scale
-        if mask is not None:
-            lg = lg.masked_fill(~mask, float("-inf"))
-        return lg.logsumexp(-1)
+        SEEN["fallback"] += 1
+        qf, kf = q.float(), k.float().transpose(-1, -2)
+        rows = max(1, min(chunk, (1 << 24) // (q.shape[1] * k.shape[2])))
+        outs = []
+        for a in range(0, q.shape[2], rows):
+            lg = torch.matmul(qf[:, :, a:a + rows], kf) * scale
+            if causal:
+                idx = torch.arange(a, a + lg.shape[2], device=q.device)
+                lg = lg.masked_fill(torch.arange(k.shape[2], device=q.device)[None, :] > idx[:, None], float("-inf"))
+            outs.append(lg.logsumexp(-1))
+        return torch.cat(outs, 2)
 
 
 def tier_edges(unit, n):
@@ -200,9 +267,16 @@ class KVCompressor:
         self.model = model
         self.tok = tokenizer
 
-    def repeat_prompt(self, device):
-        text = "\n\nRepeat the previous context exactly.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    def ids(self, text, device):
         return torch.tensor([self.tok(text, add_special_tokens=False).input_ids], device=device)
+
+    def repeat_prompt(self, device):
+        # Chunk 1 of both modes: v5's single string, which is KVPress's first instruction plus the chat suffix.
+        return self.ids(REPEAT + SUFFIX, device)
+
+    def anchor_prompt(self, device, prev):
+        # KVPress order: instruction, previous chunk's last tokens, suffix. Tokenized separately, as KVPress does.
+        return torch.cat([self.ids(REPEAT_FROM, device), prev, self.ids(SUFFIX, device)], 1)
 
     @torch.no_grad()
     def value_out_norm(self, layer, v, chunk=512):
@@ -211,6 +285,8 @@ class KVCompressor:
         w = layer.self_attn.o_proj.weight
         H, d = v.shape[0], v.shape[2]
         g = w.shape[1] // (H * d)
+        if PREC == "f32":
+            w, v = w.float(), v.float()
         w = w.view(w.shape[0], H, g, d)
         out = torch.empty(H, g, v.shape[1], dtype=torch.float32, device=v.device)
         for a in range(0, v.shape[1], chunk):
@@ -231,6 +307,7 @@ class KVCompressor:
         S = torch.zeros(L, H, n, device=dev)
         scale = 1.0 / math.sqrt(128)
         wov = {} if SCORE == "kvzip+" else None
+        seg = {"lo": 0, "hi": 0}
 
         def score(mod, args, kwargs):
             li = mod.layer_idx
@@ -244,36 +321,54 @@ class KVCompressor:
             k = (k * cos + torch.cat([-k[..., 64:], k[..., :64]], -1) * sin)[0]
             kc = kv[li][0][0]
             g = q.shape[0] // H
-            kcx = kc.repeat_interleave(g, 0)[None]  # [1, 32, n, 128]
+            kcx = kc.repeat_interleave(g, 0)[None]  # [1, q_heads, n, 128]
             kx = k.repeat_interleave(g, 0)[None]
+            lo, hi = seg["lo"], seg["hi"]
+            sink = min(SINK, lo)
+            if DENOM == "local":
+                # KVPress L304: the denominator sees the sinks, this chunk and the repeat tokens only.
+                cols = torch.cat([kcx[..., :sink, :], kcx[..., lo:hi, :]], 2)
+            else:
+                cols = kcx
+            keys = cols.shape[2]
             # log-sum-exp of every reconstruction query over cache keys and over the causal chunk keys
-            lse = torch.logaddexp(row_lse(q[None], kcx, False, scale), row_lse(q[None], kx, True, scale))[0]  # [32, m]
-            qs = q * scale
+            lse = torch.logaddexp(row_lse(q[None], cols, False, scale), row_lse(q[None], kx, True, scale))[0]
+            qd = q.float() if PREC == "f32" else q
+            kd = cols[0].float() if PREC == "f32" else cols[0]
+            qs = qd * scale
             if wov is not None:
                 if li not in wov:
                     wov[li] = self.value_out_norm(self.model.model.layers[li], kv[li][1][0])
                 hlog = h[0].float().norm(dim=-1).log()  # [m], the layer input hidden norm
+                wv = wov[li]
+                if DENOM == "local":
+                    wv = torch.cat([wv[:, :, :sink], wv[:, :, lo:hi]], 2)
+            rows = QSUB if PREC != "f32" else max(1, min(QSUB, (1 << 27) // (q.shape[0] * keys)))
             best = None
-            for a in range(0, m, QSUB):
-                lg = torch.baddbmm(-lse[:, a:a + QSUB, None].to(qs.dtype), qs[:, a:a + QSUB], kcx[0].transpose(1, 2))
+            for a in range(0, m, rows):
+                lg = torch.baddbmm(-lse[:, a:a + rows, None].to(qs.dtype), qs[:, a:a + rows], kd.transpose(1, 2))
                 if wov is not None:
                     # dividing a probability by ||h_j|| is subtracting its log, so the query max stays exact
-                    lg = lg - hlog[a:a + QSUB].to(lg.dtype)[None, :, None]
-                cur = lg.reshape(H, g, -1, n).amax(2)  # max over the queries of each (kv head, group)
+                    lg = lg - hlog[a:a + rows].to(lg.dtype)[None, :, None]
+                cur = lg.reshape(H, g, -1, keys).amax(2)  # max over the queries of each (kv head, group)
                 best = cur if best is None else torch.maximum(best, cur)
             best = best.float().exp()
             if wov is not None:
-                best = best * wov[li]
-            S[li] = torch.maximum(S[li], best.amax(1))
+                best = best * wv
+            if DENOM == "local":
+                # only this chunk's columns carry a score; the first chunk covers the sinks in its own range
+                S[li, :, lo:hi] = torch.maximum(S[li, :, lo:hi], best[:, :, sink:].amax(1))
+            else:
+                S[li] = torch.maximum(S[li], best.amax(1))
 
         hooks = [layer.self_attn.register_forward_pre_hook(score, with_kwargs=True) for layer in self.model.model.layers]
         try:
             for a in range(0, body.shape[1], CHUNK):
                 hd = head
                 if ANCHOR and a > 0:
-                    # Same position as KVPress: the prompt text, the previous chunk's last tokens, then the suffix.
-                    hd = torch.cat([head, body[:, max(0, a - ANCHOR_TOKENS):a]], 1)
+                    hd = self.anchor_prompt(dev, body[:, max(0, a - ANCHOR_TOKENS):a])
                 x = torch.cat([hd, body[:, a:a + CHUNK]], 1)
+                seg["lo"], seg["hi"] = a, a + x.shape[1] - hd.shape[1]
                 cache = DynamicCache()
                 for i, (k, v) in enumerate(kv):
                     cache.update(k, v, i)
@@ -289,6 +384,9 @@ class KVCompressor:
     def compress(self, kv, queries, info):
         n = kv[0][0].shape[2]
         Hn = kv[0][0].shape[1]
+        if STATS and not SEEN["banner"]:
+            SEEN["banner"] = True
+            print(config(), file=sys.stderr, flush=True)
         S = self.recon_scores(kv, info)  # [layers, heads, n]
         if POOL > 1:
             S = F.max_pool1d(S, POOL, 1, POOL // 2)
@@ -322,6 +420,10 @@ class KVCompressor:
                 hh, tt = sel.nonzero(as_tuple=True)
                 tiers.append(dict(cnt=cnt, k=quant_rows(k[hh, tt], b[0]), v=quant_rows(v[hh, tt], b[1])))
             layers.append(tiers)
+        if STATS and torch.cuda.is_available():
+            print(f"v6 mem alloc={torch.cuda.max_memory_allocated() / 2**30:.2f} "
+                  f"reserved={torch.cuda.max_memory_reserved() / 2**30:.2f} "
+                  f"flash={SEEN['flash']} fallback={SEEN['fallback']}", file=sys.stderr, flush=True)
         return dict(layers=layers)
 
     @torch.no_grad()
@@ -359,3 +461,10 @@ class KVCompressor:
             mask = torch.arange(L, device=cnt.device)[None, :] < per_head[:, None]
             out.append((K[None].bfloat16(), V[None].bfloat16(), mask[None]))
         return out
+
+
+def config():
+    tiers = ",".join(f"{f:g}:{b[0]}/{b[1]}" for f, b in TIERS)
+    return (f"v6 config scope={SCOPE} score={SCORE} denom={DENOM} prec={PREC} ent={ENT} anchor={int(ANCHOR)} "
+            f"tiers={tiers} pool={POOL} chunk={CHUNK} qsub={QSUB} sink={SINK} tail={TAIL} zip={int(ZIP)} "
+            f"rms8={int(RMS8)} rotate={int(ROTATE)} center={int(CENTER)} lloyd={int(LLOYD)}")
