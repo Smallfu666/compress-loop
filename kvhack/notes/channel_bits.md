@@ -8,17 +8,24 @@ Initial `c0540b2` was rejected by an independent DeepSeek review. The decisive i
 been computed on raw K but indexed after mean removal and Hadamard rotation, making the selected channels essentially
 unrelated. Tests that merely called the helper on the original coordinates did not catch that mapping error.
 
-Follow-up `897a4ec`:
+Follow-up `897a4ec`, with review-requested reproducibility cleanup finalized in `9ae33ef`:
 - computes channel order after mean removal/Hadamard, in the coordinates actually quantized;
 - replaces only K bits while preserving V bytes, selection counts and masks;
 - adds active-artifact `channel_profile = {mode, split=[16,112], tiers=TIERS}` and rejects mismatches/missing metadata;
 - rejects invalid selected-row counts and non-permutation channel orders before decompression;
+- uses stable channel ordering and a single `CHANNEL_SPLIT` constant;
 - preserves default/off byte identity with v6;
 - gains direct tests that recompute the artifact's order from the model cache, check metadata mismatch, and reject
   bad counts/order, rather than relying on an undifferentiated global correlation.
 
 Full suite at this revision: **50/50 CPU tests, 8.434 s** with two CPU threads. These are structural contracts, not
-model P, ratio or timing evidence. A second independent review is pending; no GPU is authorized by the test count.
+model P, ratio or timing evidence. The second independent review returned **GO only for a two-config structural
+smoke**, not for an unbounded dev sweep. Its synthetic-Gaussian estimate found only a small top-profile energy gap and
+about 0.45% relative-reconstruction-error difference between RMS and the fixed shuffle. This is a warning about
+experimental power, not measurement on our model, and must be checked with a small in-protocol delta before spending
+client-level SU. The off path retains compatibility with the original v6 bytes and therefore has no explicit codec
+metadata; each off artifact must be read with its recorded matching configuration, not assumed to self-validate under a
+different K/V bits setting.
 
 ## Experiment preregistration (#28)
 
