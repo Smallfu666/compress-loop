@@ -1,196 +1,231 @@
 #!/bin/bash
-# First screening wave for v6, from an existing, approved GPU allocation (no job submission here).
+# Wave 1 arms for v6, from an existing, approved GPU allocation (no job submission here).
 #
-# Every group sets every KVH_* switch explicitly and prints the resolved configuration into its own log, so a
-# label can never disagree with what ran. Order: identity baseline (unless --baseline is given), one 16k item for
-# v5 and for the heaviest v6 group to check the memory peak and that the fused attention kernel was used, then
-# all groups with up to --jobs processes. Wall times are invalid when more than one group runs at a time; the
-# numbers to read are bytes, P and the kept-slot counts.
+# Every arm sets every KVH_* switch explicitly and v6 prints the resolved configuration into that arm's log, so
+# a label can never disagree with what ran. Results land in ${KVH_OUT:-<repo>/out}/v6/<time>/, which is what
+# `./x gpu` pulls back. tools/run.sh cd's into kvhack/, so every path handed to it here is absolute, and the
+# interpreter comes from KVH_PYTHON (the GPU container has no venv: it is `python` there).
+#
+# Pairing: each arm is compared with v5 item by item (the same ids, so the same tasks and lengths). A task whose
+# scores are all 0 or 1 is counted by flips: better = score above v5, worse = below, net = better - worse. Any
+# other task is judged by mean_delta = mean(score - score_v5) over its items, because a graded score has no
+# "flipped" event. Both are printed per task and in total.
 set -euo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/.." && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # kvhack/tools
+KVH="$(cd "$HERE/.." && pwd)"                          # kvhack
+ROOT="$(cd "$KVH/.." && pwd)"                          # repo root
 cd "$ROOT"
 
-LENGTHS=16384
-PER_TASK=4
+KEEP=0.125
+POOL=31
+SKIP=0
+LENGTHS="4096,8192,16384"
+PER_TASK=2
+TASKS=""
+JOBS=1
 REVISION=main
-JOBS=4
 BASE=""
-SMOKE=1
+ARMS=""
+MODE=run
 DRY=0
-LIMIT_GB=30
+OUT_ROOT="${KVH_OUT:-$ROOT/out}"
+
+ALL_ARMS="v5 kvzip-layer kvzipp-layer kvzip-global kvzipp-global anchor local"
+BYTES_ARMS="bytes-huff bytes-lzma"
 
 usage() {
   cat <<'EOF'
-usage: bash kvhack/tools/run_v6.sh [--lengths L] [--per-task N] [--revision REV] [--jobs N]
-                                   [--baseline FILE] [--no-smoke] [--dry-run]
+usage: bash kvhack/tools/run_v6.sh [--keep F] [--pool N] [--arms a,b,...] [--skip N]
+                                   [--lengths L] [--per-task N] [--tasks a,b] [--jobs N]
+                                   [--revision REV] [--baseline FILE] [--smoke] [--bytes-only] [--dry-run]
 
-  --lengths   comma separated context lengths (default 16384)
-  --per-task  items per length (default 4)
-  --revision  model/tokenizer revision, pin a commit for comparable runs (default main)
-  --jobs      groups running at once, needs --jobs x the smoke peak of GPU memory (default 4)
-  --baseline  complete dev baseline jsonl; without it the identity run is made here first
-  --no-smoke  skip the 16k v5 + heaviest v6 memory check
-  --dry-run   print every group's full environment and the commands, run nothing
+  --keep      tier 0 fraction at K3/V2 (default 0.125); the stress keep comes from card 0
+  --pool      score pooling window, odd (default 31)
+  --arms      subset of: v5 kvzip-layer kvzipp-layer kvzip-global kvzipp-global anchor local
+              (default all; v5 is the pairing reference and is run when it is not listed and no --baseline)
+  --skip      harness --skip offset (0 for the first 78 dev items, 2 to replicate)
+  --lengths   comma separated lengths (default 4096,8192,16384: 78 items with --per-task 2)
+  --per-task  items per task and length (default 2)
+  --tasks     comma separated task names (default all 13)
+  --jobs      arms running at once (default 1: at more than one the times are invalid)
+  --baseline  existing jsonl to pair against instead of running the v5 arm
+  --smoke     two arms (v5, kvzipp-global), 2 tasks, per-task 1, 4096 only, full flow incl. pairing
+  --bytes-only  bytes-only mode (card 5): 12 items, nbytes and codec seconds only, huff vs lzma+rms8
+  --dry-run   print every arm's full environment and command, run nothing
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --keep) KEEP="$2"; shift 2 ;;
+    --pool) POOL="$2"; shift 2 ;;
+    --arms) ARMS="$2"; shift 2 ;;
+    --skip) SKIP="$2"; shift 2 ;;
     --lengths) LENGTHS="$2"; shift 2 ;;
     --per-task) PER_TASK="$2"; shift 2 ;;
-    --revision) REVISION="$2"; shift 2 ;;
+    --tasks) TASKS="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
+    --revision) REVISION="$2"; shift 2 ;;
     --baseline) BASE="$2"; shift 2 ;;
-    --no-smoke) SMOKE=0; shift ;;
+    --smoke) MODE=smoke; shift ;;
+    --bytes-only) MODE=bytes; shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "run_v6.sh: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
+if ! [[ "$KEEP" =~ ^(0\.[0-9]+|1(\.0+)?)$ ]] || ! awk "BEGIN{exit !($KEEP > 0 && $KEEP <= 1)}"; then
+  echo "run_v6.sh: --keep must be a fraction in (0, 1], not $KEEP" >&2
+  exit 2
+fi
+if ! [[ "$POOL" =~ ^[1-9][0-9]*$ ]] || [ $((POOL % 2)) -eq 0 ]; then
+  echo "run_v6.sh: --pool must be a positive odd integer, not $POOL" >&2
+  exit 2
+fi
+if ! [[ "$SKIP" =~ ^[0-9]+$ ]] || ! [[ "$PER_TASK" =~ ^[1-9][0-9]*$ ]] || ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "run_v6.sh: --skip must be >= 0 and --per-task/--jobs positive" >&2
+  exit 2
+fi
 if [ -n "$BASE" ] && [ ! -f "$BASE" ]; then
   echo "run_v6.sh: --baseline $BASE does not exist" >&2
   exit 2
 fi
-if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
-  echo "run_v6.sh: --jobs must be a positive integer, not $JOBS" >&2
+if [ -z "${KVH_PYTHON:-}" ]; then
+  echo "run_v6.sh: set KVH_PYTHON to the interpreter that has torch (in the GPU container: python)" >&2
   exit 2
 fi
+PY="$KVH_PYTHON"
 if [ "$JOBS" -gt 1 ]; then
-  echo "run_v6.sh: $JOBS groups run at once: wall times and max_t in this wave are invalid" >&2
+  echo "run_v6.sh: $JOBS arms run at once: the times in this wave are invalid" >&2
 fi
 
-# Fixed for the whole wave. KVH_MASKMODE and KVH_AGNOSTIC are read by the harness, not the codec.
-FIXED=(KVH_CHUNK=2048 KVH_QSUB=1024 KVH_POOL=31 KVH_TAIL=16 KVH_ROTATE=1 KVH_CENTER=1 KVH_LLOYD=1
-       KVH_ZIP=1 KVH_STATS=1 KVH_MASKMODE=normal KVH_AGNOSTIC=1)
+# Card rules: the smoke is two configs, per-task 1, and its results must land in repo-root out/.
+if [ "$MODE" = smoke ]; then
+  ARMS="v5 kvzipp-global"
+  PER_TASK=1
+  LENGTHS=4096
+  TASKS="niah_single_1,niah_single_2"
+fi
+if [ "$MODE" = bytes ]; then
+  ARMS="$BYTES_ARMS"
+  PER_TASK=1
+  LENGTHS="4096,8192,16384"
+  TASKS="niah_single_1,niah_multikey_1,vt,fwe"  # 4 tasks x 3 lengths = 12 items
+fi
+if [ -z "$ARMS" ]; then
+  ARMS="$ALL_ARMS"
+fi
+if [ -z "$TASKS" ] && [ "$MODE" = bytes ]; then
+  TASKS="niah_single_1,niah_multikey_1,vt,fwe"
+fi
 
-# name|solution|tiers|scope|score|anchor|denom|prec|ent|rms8
-WAVE=(
-  "A_v5_layer|v5|0.125:3/2|layer|kvzip|0|full|bf16|huff|0"
-  "B_kvzip_layer|v6|0.125:3/2|layer|kvzip|0|full|f32|huff|0"
-  "C_kvzipp_layer|v6|0.125:3/2|layer|kvzip+|0|full|f32|huff|0"
-  "D_kvzip_global|v6|0.125:3/2|global|kvzip|0|full|f32|huff|0"
-  "E_kvzipp_global|v6|0.125:3/2|global|kvzip+|0|full|f32|huff|0"
-  "F_E_anchor|v6|0.125:3/2|global|kvzip+|1|full|f32|huff|0"
-  "G_E_denom_local|v6|0.125:3/2|global|kvzip+|0|local|f32|huff|0"
-  "H_E_lzma_rms8|v6|0.125:3/2|global|kvzip+|0|full|f32|lzma|1"
-  "B_t020|v6|0.20:3/2|layer|kvzip|0|full|f32|huff|0"
-  "B_t008|v6|0.08:3/2|layer|kvzip|0|full|f32|huff|0"
-  "E_t020|v6|0.20:3/2|global|kvzip+|0|full|f32|huff|0"
-  "E_t008|v6|0.08:3/2|global|kvzip+|0|full|f32|huff|0"
-)
-
-group_env() {  # name -> the environment assignments of that group, one per line
-  local spec="$1" name sol tiers scope score anchor denom prec ent rms8
-  IFS="|" read -r name sol tiers scope score anchor denom prec ent rms8 <<<"$spec"
-  printf '%s\n' "KVH_TIERS=$tiers" "KVH_SCOPE=$scope" "KVH_SCORE=$score" "KVH_ANCHOR=$anchor" \
-                "KVH_DENOM=$denom" "KVH_PREC=$prec" "KVH_ENT=$ent" "KVH_RMS8=$rms8" "${FIXED[@]}"
+arm_spec() {  # arm -> solution|scope|score|anchor|denom|prec|ent|rms8, empty when unknown
+  case "$1" in
+    v5)              echo "v5|layer|kvzip|0|full|bf16|huff|0" ;;
+    kvzip-layer)     echo "v6|layer|kvzip|0|full|f32|huff|0" ;;
+    kvzipp-layer)    echo "v6|layer|kvzip+|0|full|f32|huff|0" ;;
+    kvzip-global)    echo "v6|global|kvzip|0|full|f32|huff|0" ;;
+    kvzipp-global)   echo "v6|global|kvzip+|0|full|f32|huff|0" ;;
+    anchor)          echo "v6|global|kvzip+|1|full|f32|huff|0" ;;
+    local)           echo "v6|global|kvzip+|0|local|f32|huff|0" ;;
+    bytes-huff)      echo "v6|global|kvzip+|0|full|f32|huff|0" ;;
+    bytes-lzma)      echo "v6|global|kvzip+|0|full|f32|lzma|1" ;;
+    *)               echo "" ;;
+  esac
 }
 
-group_solution() {
-  local spec="$1"
-  IFS="|" read -r _ sol _ <<<"$spec"
-  echo "kvhack/solutions/$sol.py"
-}
-
-harness_cmd() {  # solution out-jsonl [extra args...]
-  local sol="$1" out="$2"
-  shift 2
-  echo "bash kvhack/tools/run.sh $sol --lengths $LENGTHS --per-task $PER_TASK --revision $REVISION --out $out $*"
-}
-
-run_group() {  # name spec out-dir
-  local name="$1" spec="$2" out="$3" log="$3/$name.log" envs
-  mapfile -t envs < <(group_env "$spec")
-  {
-    echo "# $name  $(group_solution "$spec")"
-    echo "# env ${envs[*]}"
-    if [ "$JOBS" -gt 1 ]; then echo "# $JOBS groups ran at once: wall time and max_t are invalid"; fi
-    echo "# cmd $(harness_cmd "$(group_solution "$spec")" "$out/$name.jsonl" ${BASE:+--baseline "$BASE"})"
-  } >"$log"
-  if env "${envs[@]}" bash kvhack/tools/run.sh "$(group_solution "$spec")" --lengths "$LENGTHS" \
-       --per-task "$PER_TASK" --revision "$REVISION" --out "$out/$name.jsonl" ${BASE:+--baseline "$BASE"} \
-       >>"$log" 2>&1; then
-    echo ok >"$out/$name.status"
-  else
-    echo fail >"$out/$name.status"
+arm_env() {  # arm -> KVH_* assignments, one per line
+  local spec sol scope score anchor denom prec ent rms8
+  spec="$(arm_spec "$1")"
+  if [ -z "$spec" ]; then
+    echo "run_v6.sh: unknown arm: $1" >&2
+    return 2
   fi
+  IFS="|" read -r sol scope score anchor denom prec ent rms8 <<<"$spec"
+  printf '%s\n' "KVH_TIERS=$KEEP:3/2" "KVH_SCOPE=$scope" "KVH_SCORE=$score" "KVH_ANCHOR=$anchor" \
+                "KVH_DENOM=$denom" "KVH_PREC=$prec" "KVH_ENT=$ent" "KVH_RMS8=$rms8" \
+                "KVH_CHUNK=2048" "KVH_QSUB=1024" "KVH_POOL=$POOL" "KVH_TAIL=16" "KVH_ROTATE=1" \
+                "KVH_CENTER=1" "KVH_LLOYD=1" "KVH_ZIP=1" "KVH_STATS=1" \
+                "KVH_MASKMODE=normal" "KVH_AGNOSTIC=1"
 }
 
+arm_solution() {  # arm -> absolute solution path
+  local sol
+  IFS="|" read -r sol _ <<<"$(arm_spec "$1")"
+  echo "$KVH/solutions/$sol.py"
+}
+
+ARMS="${ARMS//,/ }"
+for arm in $ARMS; do
+  if [ -z "$(arm_spec "$arm")" ]; then
+    echo "run_v6.sh: unknown arm: $arm (choose from: $ALL_ARMS $BYTES_ARMS)" >&2
+    exit 2
+  fi
+done
+
+arm_cmd() {  # arm out-jsonl [--baseline FILE]
+  local args=(--lengths "$LENGTHS" --per-task "$PER_TASK" --skip "$SKIP" --revision "$REVISION")
+  [ -z "$TASKS" ] || args+=(--tasks "$TASKS")
+  [ -z "$BASE" ] || args+=(--baseline "$BASE")
+  echo "bash $HERE/run.sh $(arm_solution "$1") ${args[*]} --out $2"
+}
+
+# ---- dry run ------------------------------------------------------------------------------------------
 if [ "$DRY" = 1 ]; then
-  echo "out: results/v6/<run>/   lengths=$LENGTHS per-task=$PER_TASK revision=$REVISION jobs=$JOBS"
-  echo "baseline: ${BASE:-<identity run made here first>}"
-  echo "smoke: $([ "$SMOKE" = 1 ] && echo "1 x $LENGTHS item for v5 and for H_E_lzma_rms8, abort above ${LIMIT_GB} GB" || echo off)"
-  echo
-  if [ -z "$BASE" ]; then
-    echo "identity"
-    group_env "${WAVE[0]}" | sed 's/^/  /'
-    echo "  cmd $(harness_cmd kvhack/solutions/v5.py "results/v6/<run>/identity.jsonl")"
+  echo "mode=$MODE keep=$KEEP pool=$POOL skip=$SKIP lengths=$LENGTHS per-task=$PER_TASK tasks=${TASKS:-all}"
+  echo "jobs=$JOBS revision=$REVISION python=$PY"
+  echo "out: $OUT_ROOT/v6/<run>/"
+  echo "reference: ${BASE:-the v5 arm}"
+  for arm in $ARMS; do
     echo
-  fi
-  for spec in "${WAVE[@]}"; do
-    IFS="|" read -r name _ <<<"$spec"
-    echo "$name"
-    group_env "$spec" | sed 's/^/  /'
-    echo "  cmd $(harness_cmd "$(group_solution "$spec")" "results/v6/<run>/$name.jsonl" ${BASE:+--baseline "$BASE"})"
-    echo
+    echo "$arm  $(arm_solution "$arm")"
+    arm_env "$arm" | sed 's/^/  /'
+    echo "  cmd $(arm_cmd "$arm" "$OUT_ROOT/v6/<run>/$arm.jsonl")"
   done
   exit 0
 fi
 
-OUT="results/v6/$(date +%Y%m%d-%H%M%S)"
+OUT="$OUT_ROOT/v6/$(date +%Y%m%d-%H%M%S)-$$"  # pid: two runs in the same second must not share a dir
 mkdir -p "$OUT"
+echo "run_v6.sh: mode=$MODE keep=$KEEP pool=$POOL skip=$SKIP lengths=$LENGTHS per-task=$PER_TASK"
 echo "run_v6.sh: writing to $OUT"
 
-summary_field() {  # log-file field -> value of the last SUMMARY line (one JSON object)
-  grep '^SUMMARY' "$1" 2>/dev/null | tail -1 | sed 's/^SUMMARY //' |
-    "${KVH_PYTHON:-python3}" -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$2"
+# The v5 arm is the pairing reference: run it unless it is listed or a baseline was handed in.
+if [ "$MODE" = run ] && [ -z "$BASE" ] && [[ " $ARMS " != *" v5 "* ]]; then
+  echo "run_v6.sh: adding the v5 reference arm" >&2
+  ARMS="v5 $ARMS"
+fi
+
+run_arm() {  # arm out-dir
+  local arm="$1" out="$2" log="$2/$1.log" envs
+  mapfile -t envs < <(arm_env "$arm")
+  {
+    echo "# arm $arm  $(arm_solution "$arm")"
+    echo "# env ${envs[*]}"
+    [ "$JOBS" -le 1 ] || echo "# $JOBS arms ran at once: the times in this file are invalid"
+    echo "# cmd $(arm_cmd "$arm" "$out/$arm.jsonl")"
+  } >"$log"
+  local args=(--lengths "$LENGTHS" --per-task "$PER_TASK" --skip "$SKIP" --revision "$REVISION"
+              --out "$out/$arm.jsonl")
+  [ -z "$TASKS" ] || args+=(--tasks "$TASKS")
+  [ -z "$BASE" ] || args+=(--baseline "$BASE")
+  if env "${envs[@]}" KVH_PYTHON="$PY" bash "$HERE/run.sh" "$(arm_solution "$arm")" "${args[@]}" >>"$log" 2>&1; then
+    echo ok >"$out/$arm.status"
+  else
+    echo fail >"$out/$arm.status"
+  fi
+  # global arms log the kept count of every layer, taken from the artifact's per-tier counts
+  if grep -q '^v6 kept ' "$log"; then
+    awk '/^v6 kept /{n++; split($3, a, ","); for (i in a) s[i] += a[i]}
+         END{if (n) {printf "# kept-per-layer mean over %d items:", n;
+                     for (i = 1; i <= length(a); i++) printf " %d", s[i] / n; print ""}}' "$log" >>"$log"
+  fi
 }
 
-EXTERNAL=0
-if [ -n "$BASE" ]; then EXTERNAL=1; fi
-if [ -z "$BASE" ]; then
-  echo "== identity baseline"
-  env $(group_env "${WAVE[0]}") bash kvhack/tools/run.sh kvhack/solutions/v5.py --lengths "$LENGTHS" \
-      --per-task "$PER_TASK" --revision "$REVISION" --out "$OUT/identity.jsonl" >"$OUT/identity.log" 2>&1
-  BASE="$OUT/identity.jsonl"
-  echo "   $(summary_field "$OUT/identity.log" performance) P  $(summary_field "$OUT/identity.log" coverage)"
-fi
-
-if [ "$SMOKE" = 1 ]; then
-  echo "== smoke: 1 x $LENGTHS item, aborting above ${LIMIT_GB} GB or on the attention fallback"
-  for spec in "${WAVE[0]}" "H_E_lzma_rms8|v6|0.125:3/2|global|kvzip+|0|full|f32|lzma|1"; do
-    IFS="|" read -r name _ <<<"$spec"
-    mapfile -t envs < <(group_env "$spec")
-    env "${envs[@]}" bash kvhack/tools/run.sh "$(group_solution "$spec")" --lengths "$LENGTHS" --per-task 1 \
-        --revision "$REVISION" --out "$OUT/smoke-$name.jsonl" --baseline "$BASE" >"$OUT/smoke-$name.log" 2>&1 || {
-      echo "smoke $name failed, see $OUT/smoke-$name.log" >&2; exit 1; }
-    peak="$(grep -o 'reserved=[0-9.]*' "$OUT/smoke-$name.log" | tail -1 | cut -d= -f2)"
-    fb="$(grep -o 'fallback=[0-9]*' "$OUT/smoke-$name.log" | tail -1 | cut -d= -f2)"
-    alloc="$(summary_field "$OUT/smoke-$name.log" peak_gb)"
-    echo "   $name max_t=$(summary_field "$OUT/smoke-$name.log" max_t) allocated=${alloc:-?}GB" \
-         "reserved=${peak:-?}GB fallback=${fb:-n/a}"
-    if [ -n "$fb" ] && [ "$fb" != 0 ]; then
-      echo "smoke $name used the chunked attention fallback: stop, the fused kernel is not available" >&2
-      exit 1
-    fi
-    if [ -n "$alloc" ] && awk "BEGIN{exit !($alloc > $LIMIT_GB)}"; then
-      echo "smoke $name allocated ${alloc} GB > ${LIMIT_GB} GB: stop" >&2
-      exit 1
-    fi
-    case "$(group_solution "$spec")" in
-      *v6.py) grep -q '^v6 config ' "$OUT/smoke-$name.log" ||
-                { echo "smoke $name printed no resolved configuration" >&2; exit 1; } ;;
-    esac
-  done
-fi
-
-echo "== groups, $JOBS at a time"
 running=0
-for spec in "${WAVE[@]}"; do
-  IFS="|" read -r name _ <<<"$spec"
-  run_group "$name" "$spec" "$OUT" &
+for arm in $ARMS; do
+  run_arm "$arm" "$OUT" &
   running=$((running + 1))
   if [ "$running" -ge "$JOBS" ]; then
     wait -n || true
@@ -200,24 +235,102 @@ done
 wait || true
 
 fail=0
-for spec in "${WAVE[@]}"; do
-  IFS="|" read -r name _ <<<"$spec"
-  if [ "$(cat "$OUT/$name.status" 2>/dev/null)" != ok ]; then
-    echo "group $name failed, tail of $OUT/$name.log:" >&2
-    tail -5 "$OUT/$name.log" >&2 || true
+for arm in $ARMS; do
+  if [ "$(cat "$OUT/$arm.status" 2>/dev/null)" != ok ]; then
+    echo "arm $arm failed, tail of $OUT/$arm.log:" >&2
+    tail -5 "$OUT/$arm.log" >&2 || true
     fail=1
   fi
 done
 [ "$fail" = 0 ] || exit 1
 
-echo "== compare (times invalid: $JOBS groups at once)"
-runs=()
-for spec in "${WAVE[@]}"; do
-  IFS="|" read -r name _ <<<"$spec"
-  runs+=("$OUT/$name.jsonl")
+REF=""
+for arm in $ARMS; do
+  [ "$arm" = v5 ] && REF="$OUT/v5.jsonl"
 done
-# an external baseline is a complete dev run while this wave is a subset of it, so label the comparison PARTIAL
-cmp=("${KVH_PYTHON:-python3}" kvhack/tools/compare.py "$BASE")
-if [ "$EXTERNAL" = 1 ]; then cmp+=(--partial); fi
-"${cmp[@]}" "${runs[@]}" | tee "$OUT/compare.txt"
+[ -n "$REF" ] || REF="$BASE"
+
+if [ "$MODE" = bytes ]; then
+  echo "== bytes only: nbytes and codec seconds, answers ignored (card 5)"
+  "$PY" - "$OUT" $ARMS <<'EOF' | tee "$OUT/bytes.txt"
+import json, sys
+out, arms = sys.argv[1], sys.argv[2:]
+def load(name):
+    with open(f"{out}/{name}.jsonl") as f:
+        return [json.loads(line) for line in f]
+rows = {a: load(a) for a in arms}
+base = arms[0]
+print("# the harness still decodes an answer; these numbers ignore it (card 5 wants nbytes and codec seconds)")
+print("# budget = 4 x max(t_total) + mean(t_compress + t_decompress); card rule: <= 50 at 16k")
+print(f"{'arm':12s} {'items':>5s} {'nbytes':>10s} {'delta%':>7s} {'t_comp':>7s} {'t_decomp':>8s} {'max_t':>6s} {'budget':>7s}")
+for a in arms:
+    r = rows[a]
+    nb = sum(x["nbytes"] for x in r)
+    nb0 = sum(x["nbytes"] for x in rows[base])
+    tc = sum(x["t_compress"] for x in r) / len(r)
+    td = sum(x["t_decompress"] for x in r) / len(r)
+    mt = max(x["t_total"] for x in r)
+    print(f"{a:12s} {len(r):5d} {nb:10d} {100 * (nb - nb0) / nb0:+7.2f} {tc:7.2f} {td:8.2f} {mt:6.2f} "
+          f"{4 * mt + tc + td:7.2f}")
+for a in arms[1:]:
+    ids = {x["id"]: x for x in rows[base]}
+    worse = [x["id"] for x in rows[a] if x["nbytes"] > ids[x["id"]]["nbytes"]]
+    print(f"# {a}: {len(worse)} of {len(rows[a])} items are larger than {base}")
+EOF
+else
+  echo "== paired against $(basename "$REF"), per task"
+  "$PY" - "$OUT" "$REF" $ARMS <<'EOF' | tee "$OUT/pair.txt"
+import json, sys
+from collections import defaultdict
+
+out, ref_path, arms = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+def load(path):
+    with open(path) as f:
+        return {r["id"]: r for r in map(json.loads, f)}
+
+ref = load(ref_path)
+ref_name = ref_path.rsplit("/", 1)[-1].removesuffix(".jsonl")
+print("# delta = score(arm) - score(reference), paired on the same item ids")
+print("# a task whose scores are all 0 or 1 is counted by flips: better = delta > 0, worse = delta < 0,")
+print("# net = better - worse; any other task is judged by mean_delta = mean(delta), and its flips are")
+print("# printed only for reference because a graded score has no single flip event")
+print(f"{'arm':15s} {'task':17s} {'n':>3s} {'better':>6s} {'worse':>5s} {'net':>4s} {'mean_delta':>10s} {'kind':>8s}")
+totals = {}
+for arm in arms:
+    rows = load(f"{out}/{arm}.jsonl")
+    ids = [i for i in ref if i in rows]
+    per = defaultdict(list)
+    for i in ids:
+        per[rows[i]["task"]].append((rows[i]["score"], ref[i]["score"]))
+    agg = [0, 0, 0.0, 0]
+    for task in sorted(per):
+        pairs = per[task]
+        binary = all(abs(s) < 1e-9 or abs(s - 1) < 1e-9 for pair in pairs for s in pair)
+        better = sum(1 for a, b in pairs if a - b > 1e-9)
+        worse = sum(1 for a, b in pairs if a - b < -1e-9)
+        mean = sum(a - b for a, b in pairs) / len(pairs)
+        print(f"{arm:15s} {task:17s} {len(pairs):3d} {better:6d} {worse:5d} {better - worse:+4d} "
+              f"{mean:+10.3f} {'0/1' if binary else 'graded':>8s}")
+        if binary:
+            agg[0] += better
+            agg[1] += worse
+            agg[2] += 0.0
+            agg[3] += len(pairs)
+        else:
+            agg[2] += mean * len(pairs)
+    nb = sum(r["nbytes"] for r in rows.values())
+    orig = sum(r["orig"] for r in rows.values())
+    totals[arm] = (agg, nb, orig, max(r["t_total"] for r in rows.values()), len(ids))
+print()
+print(f"{'arm':15s} {'n':>3s} {'better':>6s} {'worse':>5s} {'net':>4s} {'binary_n':>8s} {'graded_delta':>12s} "
+      f"{'ratio':>6s} {'max_t':>6s}")
+for arm in arms:
+    (better, worse, gsum, bn), nb, orig, mt, n = totals[arm]
+    print(f"{arm:15s} {n:3d} {better:6d} {worse:5d} {better - worse:+4d} {bn:8d} {gsum:+12.3f} "
+          f"{orig / nb:6.2f} {mt:6.2f}")
+print(f"# net counts the 0/1 tasks only ({totals[arms[0]][0][3]} of {totals[arms[0]][4]} items); "
+      f"graded_delta is the score difference summed over the graded items")
+EOF
+fi
 echo "run_v6.sh: done, see $OUT"

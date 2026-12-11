@@ -420,6 +420,10 @@ class KVCompressor:
                 hh, tt = sel.nonzero(as_tuple=True)
                 tiers.append(dict(cnt=cnt, k=quant_rows(k[hh, tt], b[0]), v=quant_rows(v[hh, tt], b[1])))
             layers.append(tiers)
+        if STATS and SCOPE == "global":
+            # per-layer kept slots straight from the artifact's per-tier counts, no format change
+            kept = ",".join(str(int(sum(int(t["cnt"].sum()) for t in tiers[1:]))) for tiers in layers)
+            print(f"v6 kept {kept}", file=sys.stderr, flush=True)
         if STATS and torch.cuda.is_available():
             print(f"v6 mem alloc={torch.cuda.max_memory_allocated() / 2**30:.2f} "
                   f"reserved={torch.cuda.max_memory_reserved() / 2**30:.2f} "
