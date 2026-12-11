@@ -2,6 +2,7 @@
 # Sharded bench for the search loop. Every candidate in SB_CANDS ("name=dir ...", dir holds compress.py and its
 # assets, relative to kvhack/) runs on RULER dev2 (--skip 2 --per-task 2, one shard per length), bench2 LongBench dev and MRCR dev, all
 # shards at once over SB_GPUS GPUs. Identity runs are cached under $KVH_STORE/base/<rev8>/ and reused by later jobs.
+# SB_SETS picks the shards (default r16 mrcr r8 lb r4; s4/s8/s16 are the dev3 slice, --skip 4).
 # Prints P per set (RULER: harness score; LongBench: token F1; MRCR: difflib), their mean and minimum, and the ratio.
 # From the repo root: SB_CANDS="a=out/x b=out/y" SB_GPUS=4 bash kvhack/tools/sbench.sh
 export KVH_PYTHON=python HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=2 KVH_AGNOSTIC=1
@@ -23,6 +24,7 @@ arm() {
   local gpu=$(($1 % SB_GPUS)) set=$2 sol=$4 out=$5 cmd
   case $set in
     r4|r8|r16) cmd="harness.py $sol --skip 2 --per-task 2 --lengths $((1024 * ${set#r}))" ;;
+    s4|s8|s16) cmd="harness.py $sol --skip 4 --per-task 2 --lengths $((1024 * ${set#s}))" ;;
     lb) cmd="tools/bench2.py --solution $sol --split dev" ;;
     mrcr) cmd="tools/bench2.py --solution $sol --data data/mrcr/mrcr-dev.jsonl" ;;
   esac
@@ -34,18 +36,20 @@ arm() {
 export -f arm
 i=0
 {
-  for s in r16 mrcr r8 lb r4; do
+  for s in ${SB_SETS:-r16 mrcr r8 lb r4}; do
     [ -s $SB_BASE/$s.jsonl ] || { echo "$i $s identity solutions/identity.py $SB_BASE/$s.jsonl"; i=$((i + 1)); }
   done
-  for s in r16 mrcr r8 lb r4; do
+  for s in ${SB_SETS:-r16 mrcr r8 lb r4}; do
     for c in $SB_CANDS; do echo "$i $s ${c%%=*} ${c#*=}/compress.py $KVH_O/${s}_${c%%=*}.jsonl"; i=$((i + 1)); done
   done
 } | xargs -P ${SB_PAR:-$((4 * SB_GPUS))} -L 1 bash -c 'arm "$@"' _
 python - <<'PY'
 import json, os
 O, B = os.environ["KVH_O"], os.environ["SB_BASE"]
-metric = {"r4": "score", "r8": "score", "r16": "score", "lb": "token_f1", "mrcr": "difflib"}
-group = {"r4": "ruler", "r8": "ruler", "r16": "ruler", "lb": "lb", "mrcr": "mrcr"}
+metric = {"r4": "score", "r8": "score", "r16": "score", "s4": "score", "s8": "score", "s16": "score",
+          "lb": "token_f1", "mrcr": "difflib"}
+group = {"r4": "ruler", "r8": "ruler", "r16": "ruler", "s4": "ruler3", "s8": "ruler3", "s16": "ruler3",
+         "lb": "lb", "mrcr": "mrcr"}
 load = lambda p: {r["id"]: r for r in map(json.loads, open(p))} if os.path.exists(p) else {}
 res = {}
 for c in os.environ["SB_CANDS"].split():
