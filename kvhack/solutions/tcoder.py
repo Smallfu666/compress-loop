@@ -62,27 +62,20 @@ def encode(sym, grp, ngroups, streams=0):
     steps = (n + s - 1) // s
     vbuf = torch.zeros(s, dtype=torch.int32, device=dev)
     gbuf = torch.zeros(s, dtype=torch.int32, device=dev)
+    # The two statistics passes need no stream structure, so they run in large chunks, not one step at a time.
+    big = 1 << 23
     alpha = torch.zeros(ngroups, dtype=torch.int32, device=dev)
-    for step in range(steps):
-        lo = step * s
-        cnt = min(s, n - lo)
-        vbuf[:cnt] = sym[lo:lo + cnt]
-        gbuf[:cnt] = grp[lo:lo + cnt]
-        alpha.scatter_reduce_(0, gbuf[:cnt].long(), vbuf[:cnt].abs(), reduce="amax")
+    for lo in range(0, n, big):
+        alpha.scatter_reduce_(0, grp[lo:lo + big].long(), sym[lo:lo + big].to(torch.int32).abs(), reduce="amax")
     alpha8 = alpha.clamp(max=127).to(torch.uint8)
     alpha32 = alpha8.to(torch.int32)
 
     counts = torch.zeros((ngroups, 256), dtype=torch.int64, device=dev)
-    flat = counts.reshape(-1)
-    ones = torch.ones(s, dtype=torch.int64, device=dev)
-    for step in range(steps):
-        lo = step * s
-        cnt = min(s, n - lo)
-        vbuf[:cnt] = sym[lo:lo + cnt]
-        gbuf[:cnt] = grp[lo:lo + cnt]
-        sy, out, a = _symbols(vbuf[:cnt], gbuf[:cnt], alpha32)
+    for lo in range(0, n, big):
+        g = grp[lo:lo + big].to(torch.int32)
+        sy, out, a = _symbols(sym[lo:lo + big].to(torch.int32), g, alpha32)
         sy = torch.where(out, 2 * a + 1, sy)
-        flat.scatter_add_(0, (gbuf[:cnt] * 256 + sy).long(), ones[:cnt])
+        counts += torch.bincount((g * 256 + sy).long(), minlength=ngroups * 256).view(ngroups, 256)
     used = counts.sum(1) > 0
     size, off, _ = _geometry(alpha8, used)
     total = int(size.sum())
