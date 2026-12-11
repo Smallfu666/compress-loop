@@ -117,9 +117,16 @@ Let `C = round(KVH_PATCH_FRAC * 2 * L * H * nbody)`, `P <= C`, `dv = d` (head un
 | fp32 `mu/s` per layer | `2 * L * 2 * H * d * 4` |
 | chunk temporaries (`PATCH_CHUNK` rows, ~8 tensors) | `~8 * 2048 * dv * 4` |
 
-At Qwen3-8B 16k, `L=36, H=8, nbody=16256, dv=128`, frac 0.01 (`C=93635`, `P=94349`): scores 35.7 MiB, topk 1.1,
-res 46.1, again 46.1, q 5.8, idx 0.7, mu/s 4.7, chunks ~8 → **about 148 MiB live**, all of it inside
-`_build_patch`; the score buffer is deleted before the rANS encode.
+At Qwen3-8B 16k, `L=36, H=8, nbody=16380, dv=128`, frac 0.01 (`C=P=94349`): scores **35.9912 MiB**, topk 1.0797,
+res 46.0688, again 46.0688, q 5.7585, idx 0.7198, mu/s **0.5625**, chunks ~8. This table is **about 144.2 MiB**,
+not the claimed peak and not all of compressor memory.
+
+**Errata after independent review:** the earlier `nbody=16256/C=93635` values were inconsistent, mu/s was wrong, and
+`res[order]` adds another **46.0688 MiB** before `res` is released. The second pass also holds per-block `y`, `yhat`,
+`r` and `_patch_rows` output (each independently up to `nrow * dv * 4` bytes for that block), plus index/block/chunk
+views. These live ranges overlap and cannot be reduced to the score pool or the 148 MiB figure. A conservative
+pre-GPU accounting must include all of them; the only actual safety check is a bounded smoke with per-arm device
+peak-recorded values. The score buffer is deleted before the rANS encode.
 
 ### Synthetic Qwen-shaped 16k profile (CPU, no model, no GPU)
 
