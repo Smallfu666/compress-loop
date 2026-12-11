@@ -43,7 +43,8 @@ class V8CreditTests(unittest.TestCase):
                 g = p.shape[1] // H
                 p = p[0][:, :, :n].float().view(H, g, -1, n)
                 max_credit[li] = torch.maximum(max_credit[li], p.amax(2).amax(1))
-                sum_credit[li] += p.sum((1, 2))
+                body_queries = p[:, :, head.shape[1]:, :]
+                sum_credit[li] += body_queries.sum((1, 2))
             del cache
         return {"max": max_credit, "sum": sum_credit}
 
@@ -61,7 +62,7 @@ class V8CreditTests(unittest.TestCase):
         chunk = 64
         got = {}
         for mode in ("max", "sum"):
-            mod = load("v8_credit", KVH_RECON_AGG=mode, KVH_CHUNK=chunk)
+            mod = load("v8_credit", KVH_RECON_AGG=mode, KVH_CHUNK=chunk, KVH_QSUB=3)
             with NoCuda():
                 comp = mod.KVCompressor(self.model, self.tok)
             got[mode] = comp.recon_scores(self.kv_copy(), {"input_ids": self.ids})
@@ -75,6 +76,15 @@ class V8CreditTests(unittest.TestCase):
                                   expected[mode].abs().max().clamp_min(1e-12)), 1e-3, mode)
         self.assertGreater(float((got["sum"] - got["max"]).abs().max()), 1e-3)
         self.assertTrue(bool((got["sum"] + 1e-5 >= got["max"]).all()))
+
+    def test_sum_is_invariant_to_query_subbatch_size(self):
+        scores = []
+        for qsub in (3, 1024):
+            mod = load("v8_credit", KVH_RECON_AGG="sum", KVH_CHUNK=64, KVH_QSUB=qsub)
+            with NoCuda():
+                comp = mod.KVCompressor(self.model, self.tok)
+            scores.append(comp.recon_scores(self.kv_copy(), {"input_ids": self.ids}))
+        self.assertTrue(torch.allclose(scores[0], scores[1], atol=1e-4, rtol=1e-5))
 
     def test_sum_roundtrip_is_finite_and_preserves_total_counts(self):
         outs = {}

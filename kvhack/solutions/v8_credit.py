@@ -272,13 +272,15 @@ class KVCompressor:
             lse = torch.logaddexp(row_lse(q[None], kcx, False, scale), row_lse(q[None], kx, True, scale))[0]  # [32, m]
             qs = q * scale
             best = None
-            for a in range(0, m, QSUB):
+            # The fixed instruction is identical in every chunk; total credit counts only actual reconstruction rows.
+            qstart = head.shape[1] if RECON_AGG == "sum" else 0
+            for a in range(qstart, m, QSUB):
                 lg = torch.baddbmm(-lse[:, a:a + QSUB, None].to(qs.dtype), qs[:, a:a + QSUB], kcx[0].transpose(1, 2))
                 if RECON_AGG == "max":
                     cur = lg.amax(1)
                     best = cur if best is None else torch.maximum(best, cur)
                 else:
-                    cur = lg.float().exp().sum(1)
+                    cur = lg.float().logsumexp(1).exp()
                     best = cur if best is None else best + cur
             if RECON_AGG == "max":
                 best = best.float().exp().view(H, g, n).amax(1)
