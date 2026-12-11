@@ -137,6 +137,7 @@ def main(argv=None):
         vals[k] = v
     if vals.pop("KVH_LOG", "") != "":
         print("KVH_LOG is fixed to the empty string in the packed file", file=sys.stderr)
+    vals.pop("KVH_DUMP", None)
 
     key = f"{'head' if a.unit == 'head' else 'lay'}_{a.fit}"
     store = torch.load(a.klt, map_location="cpu", weights_only=True)
@@ -172,6 +173,9 @@ def main(argv=None):
         raise SystemExit(f"{dst} is {size} bytes, over the {LIMIT}-byte limit")
 
     src = open(os.path.join(HERE, "..", "solutions", "v10.py")).read()
+    before, local = src.split("            # Begin local symbol dump\n")
+    _, after = local.split("            # End local symbol dump\n")
+    src = before + after
     codec = open(os.path.join(HERE, "..", "solutions", "tcoder.py")).read()
     text, used = bake(src, vals)
     text = inline_codec(text, codec)

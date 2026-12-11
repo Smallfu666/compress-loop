@@ -9,7 +9,7 @@ Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap 
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
 KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
-KVH_ASSETS, KVH_LOG.
+KVH_TIERS, KVH_ASSETS, KVH_LOG.
 """
 import json
 import math
@@ -181,6 +181,13 @@ class KVCompressor:
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
         self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
+        tiers = os.environ.get("KVH_TIERS", "")
+        self.tiers = None
+        if tiers not in ("", "off", "0"):
+            f, hi, lo = map(float, tiers.split(":"))
+            if not (0 < f < 1 and 0 < hi <= lo and math.isfinite(lo)):
+                raise ValueError("KVH_TIERS needs f:hi:lo with 0 < f < 1 and finite 0 < hi <= lo")
+            self.tiers = f, hi, lo
         self.rnd = float(os.environ.get("KVH_RND", "0.5"))
         shrink = os.environ.get("KVH_SHRINK", "0")
         self.auto_shrink = shrink == "auto"
@@ -204,6 +211,8 @@ class KVCompressor:
             path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
         a = load_assets(path)
         self.w, self.b, self.unit, self.mult = a["w"], a["b"], a["unit"], a["mult"]
+        if self.tiers and self.unit != "head":
+            raise ValueError("per-head KVH_TIERS requires a head basis")
         self.q, self.scale, self.var = a["q"], a["scale"], a["var"]  # int8 [layers, 2, (heads), dim, dim]
         self._on, self._B, self._V = None, None, None
         if model is not None:
@@ -314,17 +323,64 @@ class KVCompressor:
             out.append(recs)
         return out
 
+    def _apply_tiers(self, layout, var, steps, hi, lo, *, scores=None, fraction=None, packed=None):
+        # One shared K/V bit per kept body row, in layer, head, position order.
+        writing = packed is None
+        if writing:
+            parts = []
+        else:
+            bits = unpack_mask(packed, 1, packed.numel() * 8).flatten()
+        offset = 0
+        for l, recs in enumerate(layout):
+            rec = recs[0]
+            high = torch.zeros_like(rec["body"])
+            for h, (a, m, _) in enumerate(rec["spans"]):
+                count = m - a
+                if not count:
+                    continue
+                if writing:
+                    kept = scores[l, h, rec["rows"][a:m]]
+                    take = math.floor(fraction * count + 0.5)
+                    rank = kept.argsort(descending=True, stable=True)
+                    high[a + rank[:take]] = True
+                    parts.append(high[a:m])
+                else:
+                    high[a:m] = bits[offset:offset + count]
+                offset += count
+            for j, rec in enumerate(recs):
+                step = steps[j] * (self.mult[l][j] if self.mult is not None else 1.)
+                cb, gb, ch, gh = self._groups(var[l, j], step * lo, step * hi, 25 * j)
+                rec.update(cb=cb, gb=gb, ch=ch, gh=gh, high=high)
+                rec["stepr"][rec["body"]] = step * lo
+                rec["stepr"][high] = step * hi
+        if writing:
+            flags = torch.cat(parts) if parts else var.new_empty(0, dtype=torch.bool)
+            return pack_mask(flags.view(1, -1))
+        if packed.numel() != (offset + 7) // 8:
+            raise ValueError("wrong tier bitmap size")
+
     def _code_mask(self, rec):
         """One (layer, K/V) block's coded-column mask."""
         nrow, dev = rec["head"].numel(), rec["head"].device
         cmask = torch.empty((nrow, rec["cb"].shape[1]), dtype=torch.bool, device=dev)
         for h, (a, m, b) in enumerate(rec["spans"]):
-            cmask[a:m] = rec["cb"][h]  # a broadcast row, not a gather: a head's rows are contiguous
+            if "high" in rec:
+                cmask[a:m] = torch.where(rec["high"][a:m, None], rec["ch"][h], rec["cb"][h])
+            else:
+                cmask[a:m] = rec["cb"][h]
             cmask[m:b] = rec["ct"][h]
         return cmask
 
-    def _grps(self, rec):
+    def _grps(self, rec, cmask=None):
         """The group id of every symbol, in the order the column mask flattens the block (head -> row -> column)."""
+        if "high" in rec:
+            if cmask is None:
+                cmask = self._code_mask(rec)
+            groups = torch.empty_like(cmask, dtype=torch.uint8)
+            for h, (a, m, b) in enumerate(rec["spans"]):
+                groups[a:m] = torch.where(rec["high"][a:m, None], rec["gh"][h], rec["gb"][h])
+                groups[m:b] = rec["gt"][h]
+            return groups[cmask]
         cb, ct = rec["cb"], rec["ct"]
         ncb, nct = torch.stack([cb.sum(-1), ct.sum(-1)]).tolist()
         gb, gt = rec["gb"][cb].split(ncb), rec["gt"][ct].split(nct)
@@ -437,13 +493,18 @@ class KVCompressor:
         steps, tstep = self.step, (self.step[0] * self.tailstep, self.step[1] * self.tailstep)
         try:
             header = torch.tensor([round(x * 1e4) for x in (*steps, self.tailstep)], dtype=torch.int64)
-            if self.mult is not None or self.rnd != 0.5 or self.auto_shrink or self.shrink or self.norm != ("0", "0"):
+            if self.tiers or self.mult is not None or self.rnd != 0.5 or self.auto_shrink or self.shrink or self.norm != ("0", "0"):
                 # Use exactly the base steps the decoder reads.
                 steps, tstep = self._read_steps(header)
                 if min(*steps, *tstep) <= 0:
                     raise ValueError("v10 needs positive steps at the header's 1e-4 precision")
-            mask = self._select(self._scores(kv), nsink, nbody, ntail)
+            scores = self._scores(kv)
+            mask = self._select(scores, nsink, nbody, ntail)
             layout = self._layout(mask, ntail, steps, tstep, H, var)
+            if self.tiers:
+                f, hi, lo = self.tiers
+                tier_bits = self._apply_tiers(layout, var, steps, hi, lo, scores=scores[:, :, nsink:], fraction=f)
+            del scores
             columns = torch.zeros_like(var, dtype=torch.bool) if self.rnd != 0.5 and nbody > ntail else None
             fitted = torch.zeros((L, 2), dtype=torch.float16, device=dev) if self.auto_shrink and nbody > ntail else None
             hm = hadamard(d).to(dev)
@@ -510,10 +571,15 @@ class KVCompressor:
                     if columns is not None:
                         live = torch.stack([q[a:m].ne(0).any(0) for a, m, _ in rec["spans"]])
                         rec["cb"] &= live
-                        columns[l, j] = rec["cb"].view_as(columns[l, j])
+                        if "ch" in rec:
+                            rec["ch"] &= live
+                            live = rec["cb"] | rec["ch"]
+                        else:
+                            live = rec["cb"]
+                        columns[l, j] = live.view_as(columns[l, j])
                     cmask = self._code_mask(rec)
                     syms.append(q[cmask].to(torch.int16))
-                    grps.append(self._grps(rec))
+                    grps.append(self._grps(rec, cmask))
                     shrink = self.shrink or None
                     if fitted is not None:
                         use = cmask & rec["body"][:, None] & (q != 0)
@@ -556,6 +622,8 @@ class KVCompressor:
                        mu=torch.stack(mus), s=torch.stack(ss), sink=dict(k=sk, v=sv),
                        rn=torch.cat(rn) if rn else None,
                        steps=header)
+            if self.tiers:
+                obj["tiers"] = (hi, lo, tier_bits)
             if columns is not None:
                 obj["columns"] = pack_mask(columns.reshape(-1, dv))
             if fitted is not None or self.shrink:
@@ -568,13 +636,45 @@ class KVCompressor:
                 if self.norm != ("0", "0"):
                     stats = dict(norm_bytes=_nbytes(obj.get("norm")), norm_zero_kv=zero_rows.tolist(),
                                  norm_checked_kv=checked_rows)
+                stats.update(n=n, kept=float(mask.float().mean()) if mask.numel() else 0.0,
+                             rans=_nbytes(obj["rans"]), mask=_nbytes(obj["mask"]),
+                             ms=_nbytes(obj["mu"]) + _nbytes(obj["s"]), sink=_nbytes(obj["sink"]),
+                             rn=_nbytes(obj["rn"]), other=_nbytes(obj.get("columns")) + _nbytes(fitted)
+                             + _nbytes(obj.get("tiers")), rel_k=rel[0], rel_v=rel[1])
                 with open(self.log, "a") as f:
-                    f.write(json.dumps(dict(
-                        n=n, kept=float(mask.float().mean()) if mask.numel() else 0.0,
-                        rans=_nbytes(obj["rans"]), mask=_nbytes(obj["mask"]),
-                        ms=_nbytes(obj["mu"]) + _nbytes(obj["s"]), sink=_nbytes(obj["sink"]),
-                        rn=_nbytes(obj["rn"]), other=_nbytes(obj.get("columns")) + _nbytes(fitted),
-                        rel_k=rel[0], rel_v=rel[1], **stats)) + "\n")
+                    f.write(json.dumps(stats) + "\n")
+            # Begin local symbol dump
+            if dump_path := os.environ.get("KVH_DUMP", ""):
+                import io
+                blocks = {}
+                streams = iter(zip(syms, grps))
+                for layer, recs in enumerate(layout):
+                    for kind, rec in zip(("K", "V"), recs):
+                        if not rec["rows"].numel():
+                            continue
+                        q, group = next(streams)
+                        row, col = self._code_mask(rec).cpu().nonzero(as_tuple=True)
+                        counts = rec["Rl"]
+                        head = rec["head"].cpu()[row]
+                        starts = torch.tensor([0, *counts[:-1]]).cumsum(0)
+                        blocks[layer, kind] = dict(q=q.cpu(), group=group.cpu(), head=head.short(),
+                                                   row=(row - starts[head]).int(), col=col.short(),
+                                                   kept_rows=counts, width=dv)
+                # Match the harness serialization, including zip metadata and padding.
+                with io.BytesIO() as archive:
+                    torch.save(obj, archive)
+                    archive_bytes = archive.tell()
+                index = getattr(self, "_dump_index", 0)
+                if "{item}" in dump_path:
+                    dump_path = dump_path.replace("{item}", str(index))
+                elif index:
+                    stem, ext = os.path.splitext(dump_path)
+                    dump_path = f"{stem}-{index}{ext}"
+                with open(dump_path, "xb") as stream:
+                    torch.save(dict(blocks=blocks, ntail=ntail, archive_bytes=archive_bytes,
+                                    log=stats if self.log else None), stream)
+                self._dump_index = index + 1
+            # End local symbol dump
             return obj
         finally:
             self.seen.clear()
@@ -596,6 +696,9 @@ class KVCompressor:
         mask = unpack_mask(c["mask"], nrows, nbody)
         mask = mask.view(L, H, nbody) if self.unit == "head" else mask.view(L, nbody)
         layout = self._layout(mask, ntail, steps, tstep, H, var)
+        if "tiers" in c:
+            hi, lo, packed = c["tiers"]
+            self._apply_tiers(layout, var, steps, hi, lo, packed=packed)
         columns = unpack_mask(c["columns"], var.numel() // dv, dv).view_as(var) if "columns" in c else None
         shrink = c.get("shrink")
         grps, at = [], 0
@@ -604,8 +707,10 @@ class KVCompressor:
                 rec = layout[l][j]
                 if columns is not None:
                     rec["cb"] &= columns[l, j].view_as(rec["cb"])
+                    if "ch" in rec:
+                        rec["ch"] &= columns[l, j].view_as(rec["ch"])
                 cmask = self._code_mask(rec)
-                grp = self._grps(rec)
+                grp = self._grps(rec, cmask)
                 rec.update(cmask=cmask, at=at, nsym=grp.numel())
                 grps.append(grp)
                 at += rec["nsym"]
