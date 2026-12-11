@@ -62,8 +62,11 @@ reviewed matched-byte/position/control experiment, without treating 127x as our 
 - V: signed Hadamard rotation plus 2-bit Lloyd-Max.
 - Prefix 4 + recent 64 + 32 per-head high-attention anchors in BF16; decompression restores the original full length,
   runs no model, and needs no external asset.
-- Participant reports 5.65x / P 99.44 official and 5.638x / P 100 on 9 local sequences. Team ownership and any
-  relation to top-five are unknown.
+- Participant reports 5.65x / P 99.44 official and 5.638x / P 100 on 9 local sequences.
+- **Strong secondary ownership match:** the public `site/board.json` row for `杜絕Prompt Injection從你我做起` has
+  **5.645825801388659x / P 99.4431375676255**, which rounds to precisely the repo's 5.65x / P 99.44. This is much
+  stronger than a generic same-interface match and identifies that team as the likely owner. It is still secondary
+  rather than a self-declared team link, and the team is outside the current top five.
 
 ### team22 background notes are not universal laws
 
