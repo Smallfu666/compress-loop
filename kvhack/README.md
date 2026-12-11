@@ -56,7 +56,7 @@ MODEL_REV='REPLACE_WITH_AGREED_QWEN3_8B_COMMIT'
 ```
 
 Use a unique output name per run. Save candidate commit/config, model/dataset revision, dependency versions, GPU,
-item count, ratio, performance and worst latency in your experiment note; do not commit raw data or output logs.
+item count, ratio, performance and worst latency in the experiment issue ([SHARING.md](SHARING.md)); do not commit raw data or output logs.
 `tools/run.sh` uses the script's repo directory (override with `KVH_ROOT`), `KVH_PYTHON` or `venv/bin/python`,
 and defaults to offline model access. `tools/bg.sh` only runs inside an existing approved allocation; it does not
 authorize new GPU jobs. No real GPU or official 5090 validation has been performed for this setup change.

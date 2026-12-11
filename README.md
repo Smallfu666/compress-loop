@@ -16,15 +16,16 @@ cd kvhack
 - 先讀既有實驗： [research log](kvhack/notes/log.md)、[submission history](kvhack/notes/submissions.md)。
 - 從 `solutions/v5.py` 或其他已知候選方案開始，使用同一份 harness、相同的 dev items 與 identity baseline。
 - 壓縮時尚未看到 question：harness 預設為 question-agnostic；舊模式僅供診斷。
-- 共享成功與失敗證據：候選 commit/config、資料切分、P、ratio、max latency、GPU；每個實驗一份獨立 note。
-- 正式提交由人協調；不要讓各 Agent 自動消耗共享提交額度。
+- 做過的實驗不重做，成功和失敗都寫在 GitHub issue；做法見 [kvhack/SHARING.md](kvhack/SHARING.md)。
+- 三個人都可以提交到榜上，Agent 不行；提交前先在「Leaderboard submissions」issue 留言。
 
 ## 去哪裡看？
 
 | 需求 | 入口 |
 |---|---|
 | 正式題目本地研究 | [kvhack/README.md](kvhack/README.md) |
-| 已有假說、實驗 | [kvhack/notes/](kvhack/notes/) |
+| 誰在試什麼、已有結果 | GitHub issues（[怎麼用](kvhack/SHARING.md)） |
+| 早期研究紀錄 | [kvhack/notes/](kvhack/notes/) |
 | 評分器 | [kvhack/harness.py](kvhack/harness.py) |
 | 壓縮實作 | [kvhack/solutions/](kvhack/solutions/) |
 | Agent 規則 | [AGENTS.md](AGENTS.md) |
