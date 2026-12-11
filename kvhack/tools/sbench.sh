@@ -6,11 +6,13 @@
 # From the repo root: SB_CANDS="a=out/x b=out/y" SB_GPUS=4 bash kvhack/tools/sbench.sh
 export KVH_PYTHON=python HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=2 KVH_AGNOSTIC=1
 export KVH_REV=b968826d9c46dd6066d109eabc6255188de91218
-export KVH_DATA=$(HF_HUB_OFFLINE=0 python -c "from huggingface_hub import snapshot_download as d; print(d('simonjegou/ruler', repo_type='dataset', revision='24adceac8a0e6532936e8d721cd9e9084d2e4686', allow_patterns=['4096/*','8192/*','16384/*']))")
+# KVH_DATA and SB_DATA2 (a directory holding bench2/ and mrcr/) may be preset on a cluster without internet.
+export KVH_DATA=${KVH_DATA:-$(HF_HUB_OFFLINE=0 python -c "from huggingface_hub import snapshot_download as d; print(d('simonjegou/ruler', repo_type='dataset', revision='24adceac8a0e6532936e8d721cd9e9084d2e4686', allow_patterns=['4096/*','8192/*','16384/*']))")}
 test -f "$KVH_DATA/4096/test-00000-of-00001.parquet" || { echo "KVH_DATA is wrong"; exit 3; }
 export KVH_O=$PWD/out SB_GPUS=${SB_GPUS:-1}
 export SB_BASE=${KVH_STORE:?set KVH_STORE}/base/${KVH_REV:0:8}
 mkdir -p "$KVH_O" "$SB_BASE"; cd kvhack
+[ -n "$SB_DATA2" ] && mkdir -p data && cp -r "$SB_DATA2"/bench2 "$SB_DATA2"/mrcr data/
 [ -s data/bench2/bench2-dev.jsonl ] || HF_HUB_OFFLINE=0 python tools/make_bench2.py > $KVH_O/make_bench2.log 2>&1 || { tail -5 $KVH_O/make_bench2.log; exit 4; }
 [ -s data/mrcr/mrcr-dev.jsonl ] || HF_HUB_OFFLINE=0 python tools/make_mrcr.py > $KVH_O/make_mrcr.log 2>&1 || { tail -5 $KVH_O/make_mrcr.log; exit 4; }
 for c in $SB_CANDS; do
