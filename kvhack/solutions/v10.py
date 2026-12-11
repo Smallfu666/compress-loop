@@ -260,25 +260,65 @@ class KVCompressor:
         return keep.view(L, H, nbody) if self.unit == "head" else keep.view(L, nbody)
 
     def _layout(self, mask, ntail, steps, tstep, H, var):
-        """Per layer, the blocks in coding order: layer -> K then V -> head -> rows -> columns."""
+        """Per layer, K then V, all heads at once: the rows to code, in coding order head -> row -> column.
+
+        Heads keep different rows, so their kept tokens are concatenated into one flat row axis, head-major and
+        ascending inside a head; the last `ntail` kept rows of a head are its tail rows, so one row axis carries
+        both row classes.  A single [rows, dim] column mask then flattens to the symbol order a per-head loop gave.
+        """
         unit = "layer" if mask.dim() == 2 else "head"
+        nvec, dev = (1 if unit == "layer" else H), mask.device
         out = []
         for l in range(mask.shape[0]):
             if unit == "head":
-                per_h = [mask[l, h].nonzero().squeeze(1) for h in range(H)]
+                # one nonzero for the layer: the [heads, tokens] mask is head-major, so the pairs are already sorted
+                pair = mask[l].nonzero()
+                head, rows = pair[:, 0], pair[:, 1]
+                Rl = torch.bincount(head, minlength=nvec).tolist()
             else:
-                per_h = [mask[l].nonzero().squeeze(1)]
+                rows = mask[l].nonzero().squeeze(1)
+                head = torch.zeros_like(rows)
+                Rl = [rows.numel()]
+            # (start, body end, end) of each head's rows; the last min(ntail, R) rows of a head are its tail rows
+            spans, off = [], 0
+            for Rh in Rl:
+                spans.append((off, off + Rh - min(ntail, Rh), off + Rh))
+                off += Rh
+            body = torch.cat([torch.arange(b - a, device=dev) < m - a for a, m, b in spans])
             recs = []
             for j in (0, 1):
-                for h in (range(H) if unit == "head" else (None,)):
-                    v = var[l, j] if h is None else var[l, j, h]
-                    cb, gb, ct, gt = self._groups(v, steps[j], tstep[j], 25 if j else 0)
-                    recs.append((j, h, per_h[h if h is not None else 0], cb, gb, ct, gt))
+                cb, gb, ct, gt = self._groups(var[l, j].view(nvec, -1), steps[j], tstep[j], 25 if j else 0)
+                # how many columns each head codes, and where its slice of the compacted group vector starts
+                ncb, nct = torch.stack([cb.sum(-1), ct.sum(-1)]).tolist()
+                recs.append(dict(rows=rows, head=head, body=body, Rl=Rl, spans=spans, cb=cb, ct=ct,
+                                 gb=gb, gt=gt, ncb=ncb, nct=nct,
+                                 gb_at=[sum(ncb[:h]) for h in range(nvec)], gt_at=[sum(nct[:h]) for h in range(nvec)]))
             out.append(recs)
         return out
 
+    def _codes(self, rec, step, tstep):
+        """One (layer, K/V) block's coded-column mask and per-row step."""
+        nrow, dev = rec["head"].numel(), rec["head"].device
+        cmask = torch.empty((nrow, rec["cb"].shape[1]), dtype=torch.bool, device=dev)
+        for h, (a, m, b) in enumerate(rec["spans"]):
+            cmask[a:m] = rec["cb"][h]  # a broadcast row, not a gather: a head's rows are contiguous
+            cmask[m:b] = rec["ct"][h]
+        stepr = torch.where(rec["body"], torch.tensor(float(step), device=dev),
+                            torch.tensor(float(tstep), device=dev))
+        return cmask, stepr
+
+    def _grps(self, rec):
+        """The group id of every symbol, in the order the column mask flattens the block (head -> row -> column)."""
+        parts = []
+        for h, (a, m, b) in enumerate(rec["spans"]):
+            cb, ct = rec["gb_at"][h], rec["gt_at"][h]
+            parts += [rec["gb"][cb:cb + rec["ncb"][h]].repeat(m - a),
+                      rec["gt"][ct:ct + rec["nct"][h]].repeat(b - m)]
+        return torch.cat(parts)
+
     def _groups(self, var, step, tstep, base):
         # bin = half-octaves between a coordinate's fixed spread and the step; below BIN_LO rounding is always zero.
+        # Every op is elementwise in float64, so taking a layer's heads together keeps each value's bits.
         v = var.double().clamp_min(1e-24).sqrt()
         b = (2 * (v / step).log2()).round().long()
         t = (2 * (v / tstep).log2()).round().long()
@@ -293,6 +333,8 @@ class KVCompressor:
         L, H, d = len(kv), kv[0][0].shape[1], kv[0][0].shape[3]
         self._check(L, H, d)
         B, var = self._dev(dev)
+        # A layer unit is the same code with one vector per layer: the heads' dims laid end to end.
+        dv = H * d if self.unit == "layer" else d
         nsink, nbody = min(SINK, n), max(n - SINK, 0)
         ntail = min(TAIL, nbody)
         steps, tstep = self.step, (self.step[0] * self.tailstep, self.step[1] * self.tailstep)
@@ -302,7 +344,8 @@ class KVCompressor:
             hm = hadamard(d).to(dev)
             cos, sin = rope_cos_sin(n, d, dev)
             mus, ss, sk, sv, rn, syms, grps = [], [], [], [], [], [], []
-            err, den = [0.0, 0.0], [0.0, 0.0]
+            err = torch.zeros(2, dtype=torch.float64, device=dev) if self.log else None
+            den = torch.zeros(2, dtype=torch.float64, device=dev) if self.log else None
             for l, (K, V) in enumerate(kv):
                 raw = [K[0].float().transpose(0, 1), V[0].float().transpose(0, 1)]  # [tokens, heads, dim], post-RoPE
                 if nsink:
@@ -322,11 +365,14 @@ class KVCompressor:
                     sl.append(s.half())
                 mus.append(torch.stack(ml))
                 ss.append(torch.stack(sl))
-                for (j, h, tokens, cb, gb, ct, gt) in layout[l]:
-                    R = tokens.numel()
-                    if R == 0:
+                for j in (0, 1):
+                    rec = layout[l][j]
+                    nrow = rec["rows"].numel()
+                    if nrow == 0:
                         continue
-                    x0 = xs[j][tokens][:, h] if h is not None else xs[j][tokens].reshape(R, -1)
+                    cmask, stepr = self._codes(rec, steps[j], tstep[j])
+                    x0 = xs[j][rec["rows"], rec["head"]] if self.unit == "head" \
+                        else xs[j][rec["rows"]].reshape(nrow, dv)
                     xr, g = x0, None
                     if self.rownorm:
                         # One code per row: the step is absolute, so a row's own scale has to be stored with it.
@@ -334,27 +380,25 @@ class KVCompressor:
                         g = torch.exp2(code.to(torch.int8).float() / 8)
                         xr = x0 / g[:, None]
                         rn.append(code.to(torch.int8))
-                    y = xr @ (B[l, j, h] if h is not None else B[l, j])
-                    stepr = torch.full((R,), steps[j], device=dev)
-                    if ntail:
-                        stepr[R - ntail:] = tstep[j]
+                    # One gemm per head: a batched gemm is not the same product, bit for bit, on every backend.
+                    y = torch.empty(nrow, dv, device=dev)
+                    for h, (a, m, b) in enumerate(rec["spans"]):
+                        if b > a:
+                            y[a:b] = xr[a:b] @ (B[l, j, h] if self.unit == "head" else B[l, j])
                     q = (y / stepr[:, None]).round().clamp(-32767, 32767)
-                    Rb = R - ntail  # the tail tokens are the last kept rows, so the split keeps rows ascending
-                    syms.append(q[:Rb][:, cb].to(torch.int16).reshape(-1))
-                    grps.append(gb.repeat(Rb))
-                    syms.append(q[Rb:][:, ct].to(torch.int16).reshape(-1))
-                    grps.append(gt.repeat(ntail))
+                    syms.append(q[cmask].to(torch.int16))
+                    grps.append(self._grps(rec))
                     if self.log:
                         e = (q * stepr[:, None] - y).pow(2)
                         if g is not None:
                             e = e * g[:, None].pow(2)
                         s_f, mu_f = sl[j].float(), ml[j].float()
-                        if h is not None:
-                            err[j] += float(e.sum()) * float(s_f[h]) ** 2
-                            den[j] += float((x0 * s_f[h] + mu_f[h]).pow(2).sum())
+                        if self.unit == "head":
+                            err[j] += (e.sum(1).double() * s_f[rec["head"]].double().pow(2)).sum()
+                            den[j] += (x0 * s_f[rec["head"]][:, None] + mu_f[rec["head"]]).pow(2).double().sum()
                         else:
-                            err[j] += float((e * (s_f ** 2).repeat_interleave(d)).sum())
-                            den[j] += float((x0.view(R, H, d) * s_f[None, :, None] + mu_f[None]).pow(2).sum())
+                            err[j] += (e.double() * s_f.double().pow(2).repeat_interleave(d)).sum()
+                            den[j] += (x0.view(nrow, H, d) * s_f[None, :, None] + mu_f[None]).pow(2).double().sum()
             sym = torch.cat(syms) if syms else torch.zeros(0, dtype=torch.int16, device=dev)
             grp = torch.cat(grps) if grps else torch.zeros(0, dtype=torch.uint8, device=dev)
             rows = L * H if self.unit == "head" else L
@@ -366,13 +410,14 @@ class KVCompressor:
                        steps=torch.tensor([int(round(steps[0] * 1e4)), int(round(steps[1] * 1e4)),
                                            int(round(self.tailstep * 1e4))], dtype=torch.int64))
             if self.log:
+                rel = (err / den.clamp_min(1e-12)).tolist()
                 with open(self.log, "a") as f:
                     f.write(json.dumps(dict(
                         n=n, kept=float(mask.float().mean()) if mask.numel() else 0.0,
                         rans=_nbytes(obj["rans"]), mask=_nbytes(obj["mask"]),
                         ms=_nbytes(obj["mu"]) + _nbytes(obj["s"]), sink=_nbytes(obj["sink"]),
                         rn=_nbytes(obj["rn"]), other=0,
-                        rel_k=err[0] / max(den[0], 1e-12), rel_v=err[1] / max(den[1], 1e-12))) + "\n")
+                        rel_k=rel[0], rel_v=rel[1])) + "\n")
             return obj
         finally:
             self.seen.clear()
@@ -388,26 +433,28 @@ class KVCompressor:
                              f"the assets hold {self.unit}")
         self._check(L, H, d)
         B, var = self._dev(dev)
+        dv = H * d if self.unit == "layer" else d
         st = c["steps"].float()
         steps = (float(st[0]) / 1e4, float(st[1]) / 1e4)
         tstep = tuple(x * float(st[2]) / 1e4 for x in steps)
-        rows = L * H if self.unit == "head" else L
-        mask = unpack_mask(c["mask"], rows, nbody)
+        nrows = L * H if self.unit == "head" else L
+        mask = unpack_mask(c["mask"], nrows, nbody)
         mask = mask.view(L, H, nbody) if self.unit == "head" else mask.view(L, nbody)
         layout = self._layout(mask, ntail, steps, tstep, H, var)
-        grps, recs, at, rn_at = [], [], 0, 0
+        grps, at = [], 0
         for l in range(L):
-            for (j, h, tokens, cb, gb, ct, gt) in layout[l]:
-                R = tokens.numel()
-                Rb = R - ntail
-                nb, nt = Rb * int(cb.sum()), ntail * int(ct.sum())
-                grps += [gb.repeat(Rb), gt.repeat(ntail)]
-                recs.append((l, j, h, tokens, R, Rb, cb, ct, at, nb, nt, rn_at))
-                at, rn_at = at + nb + nt, rn_at + R
+            for j in (0, 1):
+                rec = layout[l][j]
+                cmask, stepr = self._codes(rec, steps[j], tstep[j])
+                grp = self._grps(rec)
+                rec.update(cmask=cmask, stepr=stepr, at=at, nsym=grp.numel())
+                grps.append(grp)
+                at += rec["nsym"]
         sym = tcoder.decode(c["rans"], torch.cat(grps)).to(dev) if at else \
             torch.zeros(0, dtype=torch.int16, device=dev)
         cos, sin = rope_cos_sin(n, d, dev)
         hm = hadamard(d).to(dev)
+        rn_at = 0
         out = []
         for l in range(L):
             K = torch.zeros(H, n, d, device=dev)
@@ -415,32 +462,41 @@ class KVCompressor:
             if nsink:
                 K[:, :nsink] = (sink_dequant(c["sink"]["k"][l], d, dev) @ hm.T).view(nsink, H, d).permute(1, 0, 2)
                 V[:, :nsink] = (sink_dequant(c["sink"]["v"][l], d, dev) @ hm.T).view(nsink, H, d).permute(1, 0, 2)
-            cnt = torch.full((H,), nsink, dtype=torch.long, device=dev)
-            for (l2, j, h, tokens, R, Rb, cb, ct, at, nb, nt, r0) in recs:
-                if l2 != l:
+            for j in (0, 1):
+                rec = layout[l][j]
+                nrow = rec["rows"].numel()
+                if nrow == 0:
                     continue
-                y = torch.zeros(R, d if h is not None else H * d, device=dev)
-                if nb:
-                    y[:Rb, cb] = sym[at:at + nb].float().view(Rb, -1) * steps[j]
-                if nt:
-                    y[Rb:, ct] = sym[at + nb:at + nb + nt].float().view(ntail, -1) * tstep[j]
-                x = y @ (B[l, j, h] if h is not None else B[l, j]).T
+                y = torch.zeros(nrow, dv, device=dev)
+                if rec["nsym"]:
+                    y[rec["cmask"]] = sym[rec["at"]:rec["at"] + rec["nsym"]].float()
+                    y = y * rec["stepr"][:, None]  # zeros stay zero, so the dense block carries the coded rows
+                x = torch.empty(nrow, dv, device=dev)
+                for h, (a, m, b) in enumerate(rec["spans"]):
+                    if b > a:
+                        x[a:b] = y[a:b] @ (B[l, j, h].T if self.unit == "head" else B[l, j].T)
                 if c["rn"] is not None:
-                    x = x * torch.exp2(c["rn"][r0:r0 + R].to(dev).float() / 8)[:, None]
+                    x = x * torch.exp2(c["rn"][rn_at:rn_at + nrow].to(dev).float() / 8)[:, None]
+                    rn_at += nrow
                 mu, s = c["mu"][l, j].float(), c["s"][l, j].float()
-                if h is not None:
-                    raw = x * s[h] + mu[h]
-                    if j == 0:
-                        raw = rope(raw, cos[nsink + tokens, 0], sin[nsink + tokens, 0])
-                    (K if j == 0 else V)[h, nsink:nsink + R] = raw
-                    cnt[h] = nsink + R
+                if self.unit == "head":
+                    # per head, so the scale is a scalar and the block needs no per-row gather
+                    for h, (a, m, b) in enumerate(rec["spans"]):
+                        if b > a:
+                            raw = x[a:b] * s[h] + mu[h]
+                            if j == 0:
+                                pos = nsink + rec["rows"][a:b]
+                                raw = rope(raw, cos[pos, 0], sin[pos, 0])
+                            (K if j == 0 else V)[h, nsink:nsink + b - a] = raw
                 else:
-                    raw = x.view(R, H, d) * s[None, :, None] + mu[None]
+                    raw = x.view(nrow, H, d) * s[None, :, None] + mu[None]
                     if j == 0:
-                        raw = rope(raw, cos[nsink + tokens], sin[nsink + tokens])
-                    (K if j == 0 else V)[:, nsink:nsink + R] = raw.permute(1, 0, 2)
-                    if j == 0:
-                        cnt[:] = nsink + R
+                        pos = nsink + rec["rows"]
+                        raw = rope(raw, cos[pos], sin[pos])
+                    (K if j == 0 else V)[:, nsink:nsink + nrow] = raw.permute(1, 0, 2)
+            Rl = layout[l][0]["Rl"]
+            cnt = torch.full((H,), nsink + Rl[0], dtype=torch.long, device=dev) if self.unit == "layer" \
+                else nsink + torch.tensor(Rl, dtype=torch.long, device=dev)
             mask_out = torch.arange(n, device=dev)[None, :] < cnt[:, None]
             out.append((K[None].bfloat16(), V[None].bfloat16(), mask_out[None]))
         return out
