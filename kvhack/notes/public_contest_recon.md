@@ -88,3 +88,16 @@ KVzap/KVzip+ above are direct counterexamples to "do not evict".
 
 These public methods are leads for experiments, not incumbent replacements and not official submissions. No external
 issue/comment is posted to their repos.
+
+## Follow-up 2026-12-11: score cliffs and structural leads
+
+A second DeepSeek wave rechecked `sunporay/kv-cache-hackathon`: the same code family using KVzap-Linear gets **29.92x / P 99.87 at 20% keep** (a current-board matching score also exists), but **85.62 at 12.5% keep**, while local validation reports P 97.16.
+Source: `submission/kvzap_v2_k20_k3/README.md`. The good .20 result is independently readable on the public board; .125 remains an author-reported official number. Treat this as a sparse-operating-point cliff, not proof that every .125 retainer must fail everywhere. It is one direct falsifier of 'just reduce keep further to hit 56–60x' and argues for structure-preserving representations instead.
+
+The public xKV cross-layer group implementation at
+<https://github.com/asddzxcc1856/EdgeAI_team22/blob/cbde92753d39b7cc8bf35514b7a69e5fcd053007/submissions/candidates/xkv_g4_r384_576_q8_z/compress.py>
+groups 4 layers, performs per-prompt group SVD and uses low-bit factors + zlib. The decompress is matrix multiplication against stored factors only. It satisfies our tensor-only no-model decompression interface, but its own public result is only 9.70x / P 98.1 on a small local stand-in; there is no official top-k confirmation. Upstream xKV is Apache-2.0. Our pending probe (#38) is therefore about the 36-layer energy cliff and **basis bytes**, not reusing their implementation or promising 291x. The worker's math and 24 tests alone still contain no real Qwen3-8B K/V measurements and do not yet validate shared-vs-layerwise base accounting as an end-to-end answer.
+
+The lab's AutoCache paper also motivates adding MRCR-style difflib-scored long responses to the otherwise RULER-like calibration mix, not claiming MRCR is the official dataset. Fit/pre-register with 265 and 283 and then check 112/123 without changing sample or metric. Independent one-change diagnostics are last-128 bits, 16 sinks and center=0 (plus the current v8g200/t128 arms). Original 339 measured 97.05 / 15.50x on the board; similar P alone cannot tell whether keep, bits or a codec/scoring/preprocessing difference is causal. Evaluate every change independently and timestamp predictions before checking scores.
+
+For #37, `openai/mrcr` is pinned by revision and the first two length buckets, with deterministic needle variants and fixed seeds. No LongBench additional model jobs are running now; #36 is paused, not a negative benchmark conclusion.
