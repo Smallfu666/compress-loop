@@ -1,6 +1,6 @@
-"""v10: KVzap picks the slots, one fixed orthogonal transform per layer, one step per row class, rANS.
+"""v10: global slot selection, one fixed orthogonal transform per unit, one step per row class, rANS.
 
-Selection is v8's (a KVzap-Linear score per (head, token) slot, sink and tail forced, a global top fraction).
+Slots are scored by KVzap-Linear during prefill or by KVzip/KVzip+ during compression.
 A kept row loses RoPE, is centered and scaled per head, projected onto the fitted basis, rounded at a uniform step
 (a smaller one for the tail) and entropy-coded by an interleaved rANS coder; a coordinate whose fixed spread sits far
 below the step is not coded at all, since rounding it to zero is already its cheapest code.
@@ -9,7 +9,7 @@ Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap 
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
 KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
-KVH_TIERS, KVH_ASSETS, KVH_LOG.
+KVH_TIERS, KVH_SCORE, KVH_ASSETS, KVH_LOG.
 """
 import json
 import math
@@ -31,6 +31,9 @@ SINK = 4  # first tokens: v8's 4-bit row quantiser, outside the transform
 TAIL = int(os.environ.get("KVH_TAIL", "128"))  # last tokens: always kept, coded with a smaller step
 NGRP = 50  # 25 groups per vector kind: clamp(bin, -4, 20) + 4, plus 25 for V
 BIN_LO, BIN_HI = -4, 20
+REPLAY_CHUNK = 2048
+REPLAY_QSUB = 1024
+REPEAT_PROMPT = "\n\nRepeat the previous context exactly.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 LM4 = (0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6181, 2.0690, 2.7326)
 
 
@@ -174,10 +177,70 @@ def orthonormal(q, scale, dev):
     return out.view(B.shape)
 
 
+def _row_lse(q, k, causal, scale):
+    # v5's flash row log-sum-exp. Only the replay-to-replay square uses a causal mask.
+    if q.is_cuda:
+        try:
+            return torch.ops.aten._scaled_dot_product_flash_attention(
+                q[None], k[None], k[None], 0.0, causal, False, scale=scale)[1][0, :, :q.shape[1]].float()
+        except (RuntimeError, NotImplementedError):
+            pass
+    rows = max(1, min(128, (1 << 24) // (k.shape[0] * k.shape[1])))
+    col = torch.arange(k.shape[1], device=k.device) if causal else None
+    parts = []
+    for start in range(0, q.shape[1], rows):
+        logits = torch.bmm(q[:, start:start + rows], k.transpose(1, 2)).float().mul_(scale)
+        if causal:
+            pos = torch.arange(start, start + logits.shape[1], device=q.device)
+            logits.masked_fill_(col > pos[:, None], -float("inf"))
+        parts.append(logits.logsumexp(-1))
+    return torch.cat(parts, dim=1)
+
+
+def _replay_max(attn, hidden, position_embeddings, keys, weighted):
+    heads, n, dim = keys.shape
+    m = hidden.shape[1]
+    cos, sin = (x[0, :, None, :dim // 2] for x in position_embeddings)
+    q = attn.q_norm(attn.q_proj(hidden).view(m, -1, dim))
+    k = attn.k_norm(attn.k_proj(hidden).view(m, heads, dim))
+    q = rope(q, cos, sin).transpose(0, 1)
+    groups = q.shape[0] // heads
+    k = rope(k, cos, sin).transpose(0, 1).repeat_interleave(groups, 0)
+    keys = keys.repeat_interleave(groups, 0)
+    scale = dim ** -0.5
+    lse = torch.logaddexp(_row_lse(q, keys, False, scale), _row_lse(q, k, True, scale))
+    if weighted:
+        lse += hidden[0].float().norm(dim=-1).clamp_min_(1e-30).log_()
+    qs = q * scale
+    bias = -lse.to(q.dtype)
+    best = q.new_full((q.shape[0], n), -float("inf"))
+    for start in range(0, m, REPLAY_QSUB):
+        rows = slice(start, start + REPLAY_QSUB)
+        cur = torch.baddbmm(bias[:, rows, None], qs[:, rows], keys.transpose(1, 2)).amax(1)
+        best = torch.maximum(best, cur)
+    return best
+
+
+def _value_log_norm(weight, values):
+    # ||W_head v|| squared = v' (W_head' W_head) v. Each group uses its own output columns.
+    heads, n, dim = values.shape
+    blocks = weight.float().reshape(weight.shape[0], -1, dim).transpose(0, 1)
+    grams = torch.bmm(blocks.transpose(1, 2), blocks).reshape(heads, -1, dim, dim)
+    v = values.float()
+    result = v.new_empty(heads, grams.shape[1], n)
+    for group, gram in enumerate(grams.unbind(1)):
+        result[:, group] = torch.bmm(v, gram).mul_(v).sum(-1)
+    return result.clamp_min_(0).log_().mul_(0.5)
+
+
 class KVCompressor:
     query_window = 1
 
     def __init__(self, model, tokenizer):
+        self.score = os.environ.get("KVH_SCORE", "kvzap")
+        if self.score not in ("kvzap", "kvzip", "kvzip+"):
+            raise ValueError("KVH_SCORE must be kvzap, kvzip or kvzip+")
+        self.model, self.tok = model, tokenizer
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
         self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
@@ -237,6 +300,8 @@ class KVCompressor:
 
     @torch.no_grad()
     def observe_prefill(self, layer_idx, hidden_states, queries, keys, values):
+        if self.score != "kvzap":
+            return
         # KVzap's linear head reads one token's hidden state alone, so the score can be taken here instead of
         # keeping 36 layers of hidden states (4.8 GB at 16k) alive until compress().
         h = hidden_states
@@ -268,6 +333,57 @@ class KVCompressor:
                                    f"{(Hn, n)} (kv_heads, tokens); a second prefill of a different length?")
             S[li] = s
         return S
+
+    @torch.no_grad()
+    def _recon_scores(self, kv, info):
+        from transformers import DynamicCache
+
+        if self.model is None or self.tok is None:
+            raise ValueError("KVzip replay requires a model and tokenizer at compression")
+        _, heads, n, dim = kv[0][0].shape
+        dev = kv[0][0].device
+        ids = info["input_ids"].to(dev)
+        if ids.shape != (1, n):
+            raise ValueError("KVzip replay requires one context token ID per cache position")
+        if not n:
+            return torch.empty(len(kv), heads, 0, device=dev)
+        prefix = 3 if int(ids[0, 0]) == self.tok.convert_tokens_to_ids("<|im_start|>") else 0
+        body = ids[:, prefix:]
+        prompt = ids.new_tensor([self.tok(REPEAT_PROMPT, add_special_tokens=False).input_ids])
+        layers = self.model.model.layers
+        qheads = layers[0].self_attn.q_proj.out_features // dim
+        best = torch.full((len(kv), qheads, n), -float("inf"), device=dev, dtype=torch.float32)
+        weighted = self.score == "kvzip+"
+
+        def score(attn, args, kwargs):
+            li = attn.layer_idx
+            cur = _replay_max(attn, kwargs["hidden_states"], kwargs["position_embeddings"], kv[li][0][0], weighted)
+            torch.maximum(best[li], cur, out=best[li])
+
+        hooks = []
+        try:
+            for layer in layers:
+                hooks.append(layer.self_attn.register_forward_pre_hook(score, with_kwargs=True))
+            # Like v5, every chunk starts with the original cache. A prefix-only input replays just the prompt.
+            for start in range(0, max(body.shape[1], 1), REPLAY_CHUNK):
+                x = torch.cat((prompt, body[:, start:start + REPLAY_CHUNK]), dim=1)
+                cache = DynamicCache()
+                for li, (k, v) in enumerate(kv):
+                    cache.update(k, v, li)
+                pos = torch.arange(n, n + x.shape[1], device=dev)[None]
+                self.model.model(input_ids=x, position_ids=pos, past_key_values=cache, use_cache=True)
+                del cache
+        finally:
+            for hook in hooks:
+                hook.remove()
+        best = best.view(len(kv), heads, -1, n)
+        if weighted:
+            for li, layer in enumerate(layers):
+                best[li] += _value_log_norm(layer.self_attn.o_proj.weight, kv[li][1][0])
+        else:
+            best.clamp_max_(0)
+        # A zero projected value ranks last and still yields a finite score.
+        return best.amax(2).clamp_min_(math.log(torch.finfo(torch.float32).tiny))
 
     def _select(self, S, nsink, nbody, ntail):
         # Keep mask over the body: [layers, heads, nbody] for head units, [layers, nbody] for layer units.
@@ -498,7 +614,7 @@ class KVCompressor:
                 steps, tstep = self._read_steps(header)
                 if min(*steps, *tstep) <= 0:
                     raise ValueError("v10 needs positive steps at the header's 1e-4 precision")
-            scores = self._scores(kv)
+            scores = self._scores(kv) if self.score == "kvzap" else self._recon_scores(kv, info)
             mask = self._select(scores, nsink, nbody, ntail)
             layout = self._layout(mask, ntail, steps, tstep, H, var)
             if self.tiers:

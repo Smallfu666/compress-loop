@@ -88,7 +88,7 @@ def inline_codec(text, codec_src):
     return text
 
 
-def check_imports(text):
+def check_imports(text, *, replay=False):
     tree = ast.parse(text)
     mods = set()
     for node in ast.walk(tree):
@@ -96,7 +96,8 @@ def check_imports(text):
             mods.update(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
             mods.add(node.module or "")
-    bad = mods - ALLOWED
+    # Reconstruction uses the same Transformers cache class as the judge's Qwen model.
+    bad = mods - (ALLOWED | {"transformers"} if replay else ALLOWED)
     if bad:
         raise SystemExit(f"compress.py imports outside the allowed set: {sorted(bad)}")
     return mods
@@ -182,7 +183,7 @@ def main(argv=None):
     text = drop_unused(text)
     if "sys.path" in text:
         raise SystemExit("a sys.path change is left in compress.py")
-    mods = check_imports(text)
+    mods = check_imports(text, replay=True)
     out = os.path.join(a.out_dir, "compress.py")
     with open(out, "w") as f:
         f.write(text)
