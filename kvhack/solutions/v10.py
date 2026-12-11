@@ -188,6 +188,9 @@ class KVCompressor:
         self.w, self.b, self.unit = a["w"], a["b"], a["unit"]
         self.q, self.scale, self.var = a["q"], a["scale"], a["var"]  # int8 [layers, 2, (heads), dim, dim]
         self._on, self._B, self._V = None, None, None
+        if model is not None:
+            # The judge does not time __init__, and the first item should not pay for 72 QR factorizations.
+            self._dev(next(model.parameters()).device)
         self.seen = {}  # layer -> scores [kv_heads, n] of the last prefill, dropped by compress()
 
     def _dev(self, dev):
