@@ -39,6 +39,7 @@ BIN_LO, BIN_HI = -4, 20
 LM4 = (0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6181, 2.0690, 2.7326)
 PATCH_ROW_BASE = 1 << 20  # flat patch index = (layer * 2 + kind) * PATCH_ROW_BASE + row inside that block
 PATCH_LEVELS = 7  # 4-bit symmetric residual: codes -7..7, stored as code + 8 so zero is nibble 8
+PATCH_CHUNK = 2048  # rows per chunk in the patch encoder; bounds every [rows, dv] temporary
 
 
 def hadamard(n):
@@ -94,8 +95,19 @@ def patch_dequant(packed, scale, rows, dv, device):
     return q.float() * scale.to(device=device).float()[:, None]
 
 
+def _next_half(t):
+    """One representable fp16 step up (0 -> the smallest subnormal); scales here are finite and nonnegative."""
+    bits = t.contiguous().view(torch.int16).to(torch.int32) + 1
+    return bits.to(torch.int16).view(torch.float16)
+
+
 def patch_quant(r, dv):
     """4-bit symmetric residual quantiser: one fp16 maxabs/7 scale per row, two codes per byte.
+
+    The fp16 scale is chosen so that `7 * scale >= maxabs` in float32. Round-to-nearest fp16 can land below
+    maxabs/7 (and underflow to zero), which used to make the largest code clamp to 7 and break the rounding bound;
+    one ulp up restores coverage, so every nonzero residual stays inside [-7, 7] and its error is at most scale/2.
+    Rows are processed in chunks (an even number of nibbles each) so the encoder's temporaries stay bounded.
 
     Returns (packed, scale, again), where `again` is patch_dequant of the returned bytes. The encoder rebuilds its
     own patch through the stored fp16 scale, so the two processes add bit-identical values.
@@ -105,19 +117,42 @@ def patch_quant(r, dv):
         raise ValueError(f"patch residual is {tuple(r.shape)}, expected [{rows}, {dv}]")
     if not torch.isfinite(r).all():
         raise ValueError("patch residual must be finite")
-    maxabs = r.abs().amax(1) if rows else torch.zeros(0, device=dev)
-    # 60000 keeps 7*scale finite in fp16; a residual that large is already broken data.
-    scale = (maxabs / PATCH_LEVELS).clamp(max=60000.0).half()
-    sf = scale.float()
-    q = torch.zeros_like(r)
-    live = sf > 0
-    if live.any():
-        q[live] = (r[live] / sf[live, None]).round().clamp_(-PATCH_LEVELS, PATCH_LEVELS)
-    packed = _pack4((q.to(torch.int8) + 8).to(torch.uint8))
-    again = patch_dequant(packed, scale, rows, dv, dev)
-    bound = sf[:, None] * 0.5 + 1e-7
-    if not bool(((again - r).abs() <= bound).all()):
-        raise ValueError("4-bit patch residual exceeded its rounding bound")
+    if rows == 0:
+        return (torch.zeros(0, dtype=torch.uint8, device=dev), torch.zeros(0, dtype=torch.float16, device=dev),
+                torch.zeros(0, dv, device=dev))
+    packed = torch.empty((rows * dv + 1) // 2, dtype=torch.uint8, device=dev)
+    scale = torch.empty(rows, dtype=torch.float16, device=dev)
+    again = torch.empty_like(r)
+    step = PATCH_CHUNK if dv % 2 == 0 else PATCH_CHUNK + PATCH_CHUNK % 2  # each chunk packs whole bytes
+    nib = 0
+    for a in range(0, rows, step):
+        rc = r[a:a + step]
+        k = rc.shape[0]
+        maxabs = rc.abs().amax(1)
+        if bool((maxabs > PATCH_LEVELS * 65504.0).any()):
+            raise ValueError("patch residual is too large for an fp16 scale")
+        sc = (maxabs / PATCH_LEVELS).half()
+        sf = sc.float()
+        for _ in range(2):  # one ulp up is enough after round-to-nearest; the second only guards subnormals
+            need = (maxabs > 0) & (sf * PATCH_LEVELS < maxabs)
+            if not bool(need.any()):
+                break
+            sc = torch.where(need, _next_half(sc), sc)
+            sf = sc.float()
+        q = torch.zeros_like(rc)
+        live = sf > 0
+        if bool(live.any()):
+            q[live] = (rc[live] / sf[live, None]).round().clamp_(-PATCH_LEVELS, PATCH_LEVELS)
+        start, nib = nib // 2, nib + k * dv
+        end = (nib + 1) // 2
+        packed[start:end] = _pack4((q.to(torch.int8) + 8).to(torch.uint8))
+        scale[a:a + k] = sc
+        back = patch_dequant(packed[start:end], sc, k, dv, dev)
+        again[a:a + k] = back
+        # scale/2 plus the relative error of one float32 division; no absolute fudge is needed any more.
+        bound = sf[:, None] * (0.5 + 1e-6)
+        if not bool(((back - rc).abs() <= bound).all()):
+            raise ValueError("4-bit patch residual exceeded its rounding bound")
     return packed, scale, again
 
 
@@ -261,42 +296,98 @@ class KVCompressor:
             self._dev(next(model.parameters()).device)
         self.seen = {}  # layer -> scores [kv_heads, n] of the last prefill, dropped by compress()
 
-    @staticmethod
-    def _pool_merge(pool, score, idx, res, cap):
-        """Keep only the global top-`cap` rows seen so far, so at most cap residuals are ever alive."""
-        if pool is not None:
-            score = torch.cat([pool[0], score])
-            idx = torch.cat([pool[1], idx])
-            res = torch.cat([pool[2], res])
-        if score.numel() > cap:
-            top = torch.topk(score, cap, largest=True, sorted=False).indices
-            score, idx, res = score[top], idx[top], res[top]
-        return score, idx, res
+    def _build_patch(self, kv, layout, every, counts, sym_at, sym, cap, dv, dev, B, cos, sin,
+                     mu32, s32, fitted, nsink):
+        """Median gate over every candidate, one global top-cap, then only those rows' residuals.
 
-    def _build_patch(self, pool, scores, cap, dv):
-        """Median gate over every candidate, then the top-cap rows, stored sorted by their flat index."""
-        if pool is None or not scores or cap <= 0:
-            return None
-        every = torch.cat(scores).double()
-        if every.numel() == 0:
+        Pass 1 keeps scores only, so no residual pool is ever held. A selected row's yhat is rebuilt from the same
+        symbol stream the decoder will decode (`sym`), and its y is recomputed for that row alone, so the stored
+        residual is exactly what the decoder has to add. All big temporaries are per-chunk.
+        """
+        if every.numel() == 0 or cap <= 0:
             return None
         median = torch.median(every)
-        keep = pool[0] > self.patch_median * median
-        if not keep.any():
+        top = torch.topk(every, min(cap, int(every.numel())), largest=True, sorted=False)
+        keep = top.values > self.patch_median * median
+        if not bool(keep.any()):
             return None
-        score, idx, res = pool[0][keep], pool[1][keep], pool[2][keep]
+        gidx = top.indices[keep]
+        rows = int(gidx.numel())
+        counts_t = torch.tensor(counts, dtype=torch.int64, device=dev)
+        offs = torch.cumsum(counts_t, 0) - counts_t
+        blk = torch.searchsorted(offs, gidx, right=True) - 1
+        local = gidx - offs[blk]
+        res = torch.empty(rows, dv, device=dev)
+        idx = torch.empty(rows, dtype=torch.int64, device=dev)
+        fill = 0
+        for b in blk.unique().tolist():
+            l, j = divmod(int(b), 2)
+            rec = layout[l][j]
+            rows_c = (rec["body"] & self._code_mask(rec).any(1)).nonzero().squeeze(1)
+            if rows_c.numel() != counts[int(b)]:
+                raise AssertionError(f"block {b}: {rows_c.numel()} candidates but {counts[int(b)]} scores")
+            sel = rows_c[local[blk == b]]
+            sel = sel[torch.argsort(sel)]
+            got = self._patch_rows(kv, rec, l, j, sel, dv, B, cos, sin, sym, sym_at[int(b)],
+                                   mu32[l][j], s32[l][j], fitted, nsink)
+            res[fill:fill + sel.numel()] = got
+            idx[fill:fill + sel.numel()] = int(b) * PATCH_ROW_BASE + sel
+            fill += sel.numel()
+        if fill != rows:
+            raise AssertionError(f"filled {fill} patch rows, expected {rows}")
         order = torch.argsort(idx)
         idx, res = idx[order], res[order]
-        if idx.numel() > cap:
-            raise AssertionError(f"{idx.numel()} patched rows exceed the cap {cap}")
         packed, scale, again = patch_quant(res, dv)
-        if not torch.equal(again, patch_dequant(packed, scale, idx.numel(), dv, res.device)):
-            raise AssertionError("patch_quant and patch_dequant disagree on the stored bytes")
-        self._patch_stats = dict(rows=int(idx.numel()), cap=int(cap), candidates=int(every.numel()),
-                                 median=float(median),
-                                 residual_rel=float((again - res).pow(2).sum()
-                                                    / res.pow(2).sum().clamp_min(1e-30)))
+        err = den = 0.0
+        for a in range(0, rows, PATCH_CHUNK):
+            diff = (again[a:a + PATCH_CHUNK] - res[a:a + PATCH_CHUNK]).double()
+            err += float(diff.pow(2).sum())
+            den += float(res[a:a + PATCH_CHUNK].double().pow(2).sum())
+        self._patch_stats = dict(rows=rows, cap=int(cap), candidates=int(every.numel()),
+                                 median=float(median), residual_rel=err / max(den, 1e-30))
         return dict(idx=idx.to(torch.int32), q=packed, scale=scale)
+
+    def _patch_rows(self, kv, rec, l, j, sel, dv, B, cos, sin, sym, sym_at, mu, s, fitted, nsink):
+        """y and yhat for the selected coded rows of one block, in row chunks."""
+        cmask = self._code_mask(rec)
+        prefix = torch.cat([cmask.new_zeros(1), cmask.sum(1).to(torch.int64).cumsum(0)])
+        shrink = fitted[l, j].float() if fitted is not None else (self.shrink or None)
+        heads_n = rec["cb"].shape[0]
+        out = torch.empty(sel.numel(), dv, device=sel.device)
+        for a in range(0, sel.numel(), PATCH_CHUNK):
+            rows = sel[a:a + PATCH_CHUNK]
+            k = rows.numel()
+            # The decoder's yhat, from exactly the symbols it will decode: no second GEMM has to agree with the first.
+            cm = cmask[rows]
+            lens = prefix[rows + 1] - prefix[rows]
+            starts = sym_at + prefix[rows]
+            nnz = int(lens.sum())
+            q = torch.zeros(k, dv, device=rows.device)
+            if nnz:
+                rep = torch.repeat_interleave(starts, lens)
+                within = torch.arange(nnz, device=rows.device) \
+                    - torch.repeat_interleave(torch.cumsum(lens, 0) - lens, lens)
+                q[cm] = sym[rep + within].float()
+            yhat = self._reconstruct(q, dict(body=rec["body"][rows], stepr=rec["stepr"][rows]), shrink)
+            tok = nsink + rec["rows"][rows]
+            if j == 0:
+                raw = rope(kv[l][0][0][:, tok, :].float().transpose(0, 1), cos[tok], sin[tok], inverse=True)
+            else:
+                raw = kv[l][1][0][:, tok, :].float().transpose(0, 1)
+            heads = rec["head"][rows]
+            x0 = ((raw - mu) / s[None, :, None])[torch.arange(k, device=rows.device), heads]  # [k, d]
+            xr, g = x0, None
+            if self.rownorm:
+                code = (8 * x0.pow(2).mean(1).sqrt().clamp_min(1e-6).log2()).round().clamp(-128, 127)
+                g = torch.exp2(code.to(torch.int8).float() / 8)
+                xr = x0 / g[:, None]
+            y = torch.empty(k, dv, device=rows.device)
+            for h in range(heads_n):
+                m = heads == h
+                if bool(m.any()):
+                    y[m] = xr[m] @ B[l, j, h]
+            out[a:a + k] = y - yhat
+        return out
 
     def _dev(self, dev):
         # Only the group this instance uses is ever built, once per device.
@@ -480,9 +571,14 @@ class KVCompressor:
             err = torch.zeros(2, dtype=torch.float64, device=dev) if self.log else None
             den = torch.zeros(2, dtype=torch.float64, device=dev) if self.log else None
             # The cap counts original non-sink slots, not kept rows: keep fraction must not change the patch budget.
-            patch_on = self.patch_frac > 0 and nbody > 0
-            cap = int(round(self.patch_frac * 2 * L * H * nbody)) if patch_on else 0
-            patch_scores, patch_pool = [], None
+            cap = int(round(self.patch_frac * 2 * L * H * nbody)) if self.patch_frac > 0 and nbody > 0 else 0
+            patch_on = cap > 0
+            # One preallocated score per possible coded body slot; no residual is kept in pass 1.
+            scores = torch.empty(2 * L * H * nbody, dtype=torch.float32, device=dev) if patch_on else None
+            counts, sym_at = [], []
+            at_score = at_sym = 0
+            mu32 = [[None, None] for _ in range(L)] if patch_on else None
+            s32 = [[None, None] for _ in range(L)] if patch_on else None
             self._patch_stats = None
             for l, (K, V) in enumerate(kv):
                 raw = [K[0].float().transpose(0, 1), V[0].float().transpose(0, 1)]  # [tokens, heads, dim], post-RoPE
@@ -499,6 +595,8 @@ class KVCompressor:
                     else:
                         mu, s = torch.zeros(H, d, device=dev), torch.ones(H, device=dev)
                         xs.append(torch.zeros(0, H, d, device=dev))
+                    if patch_on:
+                        mu32[l][j], s32[l][j] = mu, s
                     ml.append(mu.half())
                     sl.append(s.half())
                 mus.append(torch.stack(ml))
@@ -507,6 +605,9 @@ class KVCompressor:
                     rec = layout[l][j]
                     nrow = rec["rows"].numel()
                     if nrow == 0:
+                        if patch_on:
+                            counts.append(0)
+                            sym_at.append(at_sym)
                         continue
                     x0 = xs[j][rec["rows"], rec["head"]] if self.unit == "head" \
                         else xs[j][rec["rows"]].reshape(nrow, dv)
@@ -529,6 +630,9 @@ class KVCompressor:
                         rec["cb"] &= live
                         columns[l, j] = rec["cb"].view_as(columns[l, j])
                     cmask = self._code_mask(rec)
+                    if patch_on:
+                        sym_at.append(at_sym)
+                        at_sym += int(cmask.sum())
                     syms.append(q[cmask].to(torch.int16))
                     grps.append(self._grps(rec))
                     shrink = self.shrink or None
@@ -547,6 +651,7 @@ class KVCompressor:
                             raise ValueError(f"layer {l} kind {j}: non-finite reconstruction residual")
                         # Only coded body rows compete; sinks are outside the transform and the tail has its own step.
                         cand = rec["body"] & cmask.any(1)
+                        k = 0
                         if cand.any():
                             rows_c = cand.nonzero().squeeze(1)
                             # Actual K/V units: the row leaves the transform as x * g * s (+ mu, a shift).
@@ -554,13 +659,10 @@ class KVCompressor:
                             if g is not None:
                                 scale2 = scale2 * g[rows_c].pow(2)
                             score_c = r[rows_c].pow(2).sum(1, dtype=torch.float64) * scale2.double()
-                            patch_scores.append(score_c.to(torch.float32))
-                            if cap > 0:
-                                k = min(cap, rows_c.numel())
-                                top = torch.topk(score_c, k, largest=True, sorted=False).indices
-                                sel = rows_c[top]
-                                patch_pool = self._pool_merge(
-                                    patch_pool, score_c[top], (l * 2 + j) * PATCH_ROW_BASE + sel, r[sel], cap)
+                            k = int(rows_c.numel())
+                            scores[at_score:at_score + k] = score_c.to(torch.float32)
+                            at_score += k
+                        counts.append(k)
                     if self.log:
                         e = (yhat - y).pow(2)
                         if g is not None:
@@ -574,7 +676,13 @@ class KVCompressor:
                             den[j] += (x0.view(nrow, H, d) * s_f[None, :, None] + mu_f[None]).pow(2).double().sum()
             sym = torch.cat(syms) if syms else torch.zeros(0, dtype=torch.int16, device=dev)
             grp = torch.cat(grps) if grps else torch.zeros(0, dtype=torch.uint8, device=dev)
-            patch = self._build_patch(patch_pool, patch_scores, cap, dv) if patch_on else None
+            patch = None
+            if patch_on:
+                if at_sym != int(sym.numel()):
+                    raise AssertionError(f"symbol offsets cover {at_sym} symbols, the stream holds {int(sym.numel())}")
+                patch = self._build_patch(kv, layout, scores[:at_score], counts, sym_at, sym, cap, dv, dev,
+                                          B, cos, sin, mu32, s32, fitted, nsink)
+                del scores, mu32, s32  # the score buffer and the fp32 mu/s are not needed past the patch
             rows = L * H if self.unit == "head" else L
             obj = dict(rans=tcoder.encode(sym, grp, NGRP) if sym.numel() else None,
                        mask=pack_mask(mask.reshape(rows, nbody)), unit=int(self.unit == "layer"),
@@ -633,6 +741,8 @@ class KVCompressor:
             raise ValueError(f"patch q holds {int(q.numel())} bytes, {rows} rows of {dv} need {(rows * dv + 1) // 2}")
         if int(_unpack4(q, rows * dv, dev).min()) < 1:
             raise ValueError("patch q holds nibble 0, outside the stored code+8 range 1..15")
+        if (rows * dv) % 2 and int(q[-1]) >> 4:
+            raise ValueError("patch q's final high nibble is padding and must be zero")
         if not torch.isfinite(scale).all() or bool((scale < 0).any()):
             raise ValueError("patch scale must be finite and nonnegative")
         nbody = n - c["nsink"]
@@ -645,19 +755,22 @@ class KVCompressor:
         row = (idx % PATCH_ROW_BASE).to(torch.int64)
         if int(blk.max()) >= 2 * L:
             raise ValueError(f"patch idx names block {int(blk.max())}, the object has {2 * L}")
+        # idx is strictly ascending, so each block's rows are one contiguous segment: no per-block copy.
+        bounds = [0] + [int(x) for x in (torch.nonzero(blk[1:] != blk[:-1]).squeeze(1) + 1).tolist()] + [rows]
         groups = {}
-        for b in blk.unique().tolist():
-            l, j = divmod(int(b), 2)
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            code = int(blk[a])
+            l, j = divmod(code, 2)
             rec = layout[l][j]
-            sel = row[blk == b]
+            sel = row[a:b]
             if int(sel.max()) >= rec["rows"].numel():
                 raise ValueError(f"patch idx row {int(sel.max())} is outside block ({l}, {j})'s "
                                  f"{rec['rows'].numel()} coded rows")
             if not bool((rec["body"] & rec["cmask"].any(1))[sel].all()):
                 raise ValueError(f"patch idx points at a sink, tail or uncoded row in block ({l}, {j})")
-            groups[int(b)] = sel
+            groups[code] = (sel, a, b)
         residual = patch_dequant(q, scale, rows, dv, dev)
-        return {b: (sel, residual[blk == b]) for b, sel in groups.items()}
+        return {code: (sel, residual[a:b]) for code, (sel, a, b) in groups.items()}
 
     @torch.no_grad()
     def decompress(self, c):

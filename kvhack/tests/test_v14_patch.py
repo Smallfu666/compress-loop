@@ -376,3 +376,80 @@ def test_layer_unit_and_bad_knobs_are_rejected(tmp_path, monkeypatch):
         build(tmp_path, monkeypatch, frac=1.5, tag="bad_frac")
     with pytest.raises(ValueError, match="KVH_PATCH_MEDIAN"):
         build(tmp_path, monkeypatch, frac=0.01, median=0.0, tag="bad_median")
+
+
+# 6. F1: the fp16 scale must cover maxabs after rounding, including subnormal and underflow.
+def test_patch_quant_covers_fp16_scale_rounding():
+    # The reviewer's counterexample: maxabs/7 rounds down to 2 subnormals, 7*scale < maxabs, the old code clamped
+    # the code to 7 and broke the bound. Every value here must now quantise inside the bound.
+    for m in (1.0066891036331072e-6, 4.2e-7, 3.0e-8, 1e-9, 1e-12, 1e-3, 1.0):
+        r = torch.full((1, D), m)
+        packed, scale, again = v14.patch_quant(r, D)
+        assert scale.dtype == torch.float16 and bool(torch.isfinite(scale).all()), m
+        assert torch.equal(again, v14.patch_dequant(packed, scale, 1, D, "cpu")), m
+        assert bool(((again - r).abs() <= scale.float()[:, None] * (0.5 + 1e-6)).all()), m
+
+
+def test_patch_quant_logspaced_tiny_residuals():
+    for m in torch.logspace(-12, 0, 25).tolist():
+        r = torch.linspace(-1.0, 1.0, D).view(1, D) * m
+        packed, scale, again = v14.patch_quant(r, D)
+        assert bool(torch.isfinite(scale).all()), m
+        assert torch.equal(again, v14.patch_dequant(packed, scale, 1, D, "cpu")), m
+        assert bool(((again - r).abs() <= scale.float()[:, None] * (0.5 + 1e-6)).all()), m
+
+
+def test_patch_quant_rejects_nonfinite():
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            v14.patch_quant(torch.full((1, D), bad), D)
+
+
+def test_tiny_residual_full_compress_regression(tmp_path, monkeypatch):
+    # One coded body row's y is ~1.0e-6, the magnitude where fp16 rounds maxabs/7 down; every other row is ~1e-10
+    # in y, so the target dominates the scores. The old encoder raised "exceeded its rounding bound" here.
+    comp = build(tmp_path, monkeypatch, frac=0.02, median=12.0)
+    B, _ = comp._dev("cpu")
+    target = 1.0066891036331072e-6
+    g = torch.Generator().manual_seed(11)
+    cos, sin = v10.rope_cos_sin(N, D, "cpu")
+    kv = []
+    for l in range(L):
+        out = []
+        for j in (0, 1):
+            raw = torch.randn(N, H, D, generator=g) * 1e-16
+            if (l, j) == (0, 0):
+                raw[150, 0] = 1e-6 * target * B[0, 0, 0][:, 0]  # y = target * e_0 for (layer 0, head 0, K)
+            out.append(raw)
+        kv.append((v10.rope(out[0], cos, sin).transpose(0, 1)[None].bfloat16(),
+                   out[1].transpose(0, 1)[None].bfloat16()))
+    obj = compress(comp, kv)
+    assert "patch" in obj
+    assert (0, 0, 150) in patch_slots(comp, obj)
+    out = comp.decompress(obj)
+    assert all(bool(torch.isfinite(x[0]).all()) and bool(torch.isfinite(x[1]).all()) for x in out)
+
+
+# 7. F3: an odd rows*dv leaves one padding nibble, which must be zero and is checked.
+def test_patch_quant_odd_dv_chunks_stay_byte_aligned():
+    r = torch.randn(v14.PATCH_CHUNK + 1, 3)  # two chunks, 6147 nibbles: the last high nibble is padding
+    packed, scale, again = v14.patch_quant(r, 3)
+    assert int(packed.numel()) == (r.shape[0] * 3 + 1) // 2
+    assert int(packed[-1]) >> 4 == 0
+    assert torch.equal(again, v14.patch_dequant(packed, scale, r.shape[0], 3, "cpu"))
+    assert bool(((again - r).abs() <= scale.float()[:, None] * (0.5 + 1e-6)).all())
+
+
+def test_odd_row_dv_padding_is_checked(tmp_path, monkeypatch):
+    comp = build(tmp_path, monkeypatch, frac=0.02)
+    rec = dict(rows=torch.arange(2), body=torch.ones(2, dtype=torch.bool),
+               cmask=torch.ones(2, 3, dtype=torch.bool))
+    layout = [[rec, dict(rec)]]  # one layer, K and V blocks; only block 0 is used by the index
+    scale = torch.tensor([1.0], dtype=torch.float16)
+    good = dict(idx=torch.tensor([0], dtype=torch.int32), q=torch.tensor([0x88, 0x08], dtype=torch.uint8),
+                scale=scale)
+    got = comp._read_patch(dict(nsink=SINK, patch=good), layout, 1, 1, 100, 3, "cpu")
+    assert list(got) == [0] and torch.equal(got[0][0], torch.tensor([0]))
+    bad = dict(good, q=torch.tensor([0x88, 0x18], dtype=torch.uint8))  # nonzero padding nibble
+    with pytest.raises(ValueError, match="padding"):
+        comp._read_patch(dict(nsink=SINK, patch=bad), layout, 1, 1, 100, 3, "cpu")
