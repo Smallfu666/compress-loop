@@ -99,6 +99,29 @@ direction. It has not tested whether RMS assignment beats the same-profile shuff
 noise. The shared w2 global table and new oracle show the remaining bottleneck is a small number of non-monotone qa
 items, so the ratio improvement alone is insufficient reason to propose a candidate.
 
+## Full-dev execution: three complete arms, two missing arms
+
+Job `1011399` reached its registered 30-minute cap with marker `exit_status=75` after 1,512 allocated seconds
+(25.20 SU). The entry gate then prevented `rms` from starting with less than 15 minutes remaining; `shuffle` was also
+never started. These are missing measurements, not method failures. No retry of the full four-arm plan is allowed.
+
+Complete 78-row results:
+
+| arm | P | aggregate ratio | worst total H200 s | peak GiB |
+|---|---:|---:|---:|---:|
+| uniform K3/V2 (`off125`) | **97.305** | **50.749** | 21.31 | 23.55 |
+| uniform K2/V2 (`off2`) | **79.963** | **62.120** | 21.95 | 23.55 |
+
+K3 per-length P values are 98.54 / 95.10 / 98.33; K2 is 84.58 / 77.93 / 77.41. K3 substantially reproduces A's
+97.3 / 50.75 on the first split with independent identity (baseline sum 72.3667). K2 is not a usable shortcut for
+ratio, so it becomes a required lower-quality/economy reference, not an eligible candidate. No claim about RMS or
+shuffle follows because those artifacts were never produced.
+
+If allowed after the official 361/339 results, the only continuation is a separate job for the two missing arms, with
+the same code/config and new time margin. Reuse the complete identity, K3 and K2 rows outside the job for both P and
+paired accounting; do not burn another three model invocations just to regenerate the controls. Any dev2 still needs
+actual candidate evidence and will not follow automatically.
+
 ### Budget
 
 At most 60 SU for the entire direction, including smoke, dev and only a warranted dev2. Existing baseline/reference
