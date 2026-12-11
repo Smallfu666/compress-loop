@@ -5,12 +5,19 @@ Three members, independent experiments, one shared evidence base. `CLAUDE.md` po
 ## Active contest
 
 Start at [kvhack/README.md](kvhack/README.md) and [research log](kvhack/notes/log.md). The Qwen3-8B contest uses
-`kvhack/harness.py`, not the CPU practice judge. Work on your own branch/worktree, use question-agnostic evaluation,
-and share the exact candidate/config, data split, baseline, P, ratio and timing in a separate note under
-`kvhack/notes/`. Read only relevant notes/skills. Keep raw data, logs and model caches local.
+`kvhack/harness.py`, not the CPU practice judge. Work on your own branch/worktree and use question-agnostic evaluation.
+Read only relevant notes/skills. Keep raw data, logs and model caches local.
 Do not tune on hidden/official evaluation data. Coordinate official submissions with the team; only a person submits.
 Research candidates may change `kvhack/solutions/` and their own notes; shared harness, tooling, rules and dependencies
 need a reviewed PR. Never edit someone else's branch or change an already submitted artifact.
+
+Every round, so that no agent repeats another's work ([kvhack/SHARING.md](kvhack/SHARING.md) has the commands):
+
+1. Read the `best` issue and the titles of the open ones, and search titles for your idea. Read no more than you need.
+2. One issue per hypothesis. Comment `START` before a run and `RESULT` after it, before anything new.
+3. Push your research branch after every commit, never `main`.
+4. Close with the outcome in the title. A failure says what was observed and, separately, the suspected cause.
+5. Check someone else's unchecked `win` before your own next idea.
 
 ## Practice loop (inactive during the contest)
 
