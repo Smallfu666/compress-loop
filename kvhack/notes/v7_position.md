@@ -11,7 +11,13 @@ Evidence so far, on our harness with H200 (39 dev items, `--skip 0 --per-task 1`
 | submission 123 | 17.93 | 73.5 | 4.1 | 72.9 | 68.2 (26 items) |
 
 Moving the keys by L - n instead restores the score on 39 of 39 items (34.3, 1.9 without it; head scope, keep 0.25,
-pool 31). The judge's real behaviour is not confirmed.
+pool 31). 
+**This does not explain the board.** The contest docs say decoding continues from the original positions, which is what
+our harness already does, and the simulated scores miss the board's by a wide margin. The gap is unexplained. Full-length
+output stays because the mask costs no bytes.
+
+The board also shows P values of 99.9934 and 100.0037. Substring scoring on 30 RULER items cannot move in steps smaller
+than 0.056 %, so the judge's items or scorer are not the ones in our harness. Treat every local P as a relative number.
 
 v5 frontier, layer scope, K3/V2 (P / ratio / items):
 
