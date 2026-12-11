@@ -20,7 +20,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 from transformers.modeling_utils import AttentionInterface
-from tools.compare import load_rows, match_rows
+from tools.compare import baseline_reference, load_rows, match_identities
 
 MODEL = "Qwen/Qwen3-8B"
 DATA = os.environ.get("KVH_DATA", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
@@ -228,22 +228,25 @@ def main():
         items = [it for it in items if it["task"] in requested]
     if not items:
         ap.error("no items selected")
+    identities = [dict(id=it["id"], item_hash=item_identity(it)) for it in items]
+    baseline_rows = []
+    if a.baseline:
+        baseline_rows = load_rows(a.baseline)
+        # Item ids and hashes are knowable now; a bad baseline must not cost a model load.
+        match_identities(baseline_rows, identities)
     tok = AutoTokenizer.from_pretrained(MODEL, revision=a.revision)
     model = AutoModelForCausalLM.from_pretrained(MODEL, revision=a.revision, dtype=torch.bfloat16, device_map="cuda",
                                                  attn_implementation="kvh").eval()
     revision = getattr(model.config, "_commit_hash", None) or a.revision
     protocol = f"{PROTOCOL}:model={MODEL}@{revision}"
-    identities = [dict(id=it["id"], item_hash=item_identity(it), protocol=protocol) for it in items]
+    for identity in identities:
+        identity["protocol"] = protocol
     comp_c = load_solution(a.solution, model, tok)
     comp_d = load_solution(a.solution, model, tok)
     check_hooks(model)
-    base = {}
+    base, coverage = {}, ""
     if a.baseline:
-        baseline_rows = load_rows(a.baseline)
-        match_rows(baseline_rows, identities)
-        base = {r["id"]: r["score"] for r in baseline_rows}
-        if sum(base.values()) <= 0:
-            ap.error("baseline score sum must be positive")
+        base, coverage = baseline_reference(baseline_rows, identities)
     torch.cuda.reset_peak_memory_stats()
     rows = []
     with open(a.out, "w") as f:
@@ -262,6 +265,7 @@ def main():
                 kept_frac=sum(r["kept_frac"] for r in rows) / len(rows),
                 max_t=max(r["t_total"] for r in rows), peak_gb=max(r["peak_gb"] for r in rows))
     if base:
+        summ["coverage"] = coverage
         b = sum(base[r["id"]] for r in rows)
         summ["performance"] = 100 * s / b
         for key in ("task", "length"):
