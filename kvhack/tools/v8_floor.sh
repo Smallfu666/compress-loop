@@ -14,7 +14,7 @@ for c in cand_v8g200t128 cand_v8g200t128_f05; do
 done
 sha256sum out/cand_v8g200t128*/compress.py out/cand_v8g200t128/assets.pt | cut -c1-12
 arm() {
-  local gpu=$1 set=$2 name=$3 sol=$4 out=$KVH_O/${2}_$3 cmd
+  local gpu=$(($1 % ${V8F_GPUS:-2})) set=$2 name=$3 sol=$4 out=$KVH_O/${2}_$3 cmd
   case $set in
     d2) cmd="harness.py $sol --skip 2 --per-task 2" ;;
     d3) cmd="harness.py $sol --skip 4 --per-task 2" ;;
@@ -25,7 +25,7 @@ arm() {
   echo "$set $name rc=$? rows=$(grep -c . $out.jsonl 2>/dev/null) $(date +%H:%M:%S)"
 }
 export -f arm
-xargs -P 10 -L 1 bash -c 'arm "$@"' _ <<LIST
+xargs -P ${V8F_PAR:-10} -L 1 bash -c 'arm "$@"' _ <<LIST
 0 d2 v8t128 out/cand_v8g200t128/compress.py
 0 d3 v8t128 out/cand_v8g200t128/compress.py
 0 lb v8t128 out/cand_v8g200t128/compress.py
