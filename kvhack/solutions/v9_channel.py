@@ -264,7 +264,14 @@ def dequant_selected(d, b, m, counts, device):
     if "groups" not in d:
         return dequant_rows(d, b, m, device)
     order = d["order"].to(device).long()
+    if counts.numel() != order.shape[0] or int(counts.sum()) != m:
+        raise ValueError("channel counts do not match order and selected row count")
+    expected = torch.arange(128, device=device).repeat_interleave(order.shape[0])
+    if not torch.equal(order.flatten().sort().values, expected):
+        raise ValueError("channel order must be a permutation of 0..127 for every head")
     heads = torch.repeat_interleave(torch.arange(order.shape[0], device=device), counts)
+    if heads.numel() > 1 and not bool((heads[1:] >= heads[:-1]).all()):
+        raise ValueError("channel rows must be head-sorted")
     out = torch.zeros(m, 128, device=device)
     for bits, part in ((4, slice(0, 16)), (2, slice(16, 128))):
         cols = order[heads.clone(), part]
@@ -457,7 +464,6 @@ class KVCompressor:
         layers = []
         for (k, v), rank in zip(kv, ranks):
             k, v = k[0].float(), v[0].float()
-            order = channel_order(k, CHANNEL) if CHANNEL != "off" else None
             mk = k.mean(1, keepdim=True) if CENTER else torch.zeros_like(k[:, :1])
             mv = v.mean(1, keepdim=True) if CENTER else torch.zeros_like(v[:, :1])
             k = k - mk
@@ -465,6 +471,7 @@ class KVCompressor:
             if ROTATE:
                 k = k @ Hm
                 v = v @ Hm
+            order = channel_order(k, CHANNEL) if CHANNEL != "off" else None
             tiers = [dict(mk=mk.half(), mv=mv.half())]
             for j, (_, b) in enumerate(TIERS):
                 sel = (rank >= edges[j]) & (rank < edges[j + 1])
@@ -487,10 +494,20 @@ class KVCompressor:
             print(f"v6 mem alloc={torch.cuda.max_memory_allocated() / 2**30:.2f} "
                   f"reserved={torch.cuda.max_memory_reserved() / 2**30:.2f} "
                   f"flash={SEEN['flash']} fallback={SEEN['fallback']}", file=sys.stderr, flush=True)
-        return dict(layers=layers)
+        obj = dict(layers=layers)
+        if CHANNEL != "off":
+            obj["channel_profile"] = dict(mode=CHANNEL, split=[16, 112], tiers=TIERS)
+        return obj
 
     @torch.no_grad()
     def decompress(self, c):
+        if CHANNEL != "off" or "channel_profile" in c:
+            profile = c.get("channel_profile")
+            if profile is None:
+                raise ValueError("missing channel_profile in active artifact")
+            if (profile["mode"] != CHANNEL or profile["split"] != [16, 112]
+                    or profile["tiers"] != TIERS):
+                raise ValueError("channel_profile mismatch in artifact")
         out = []
         for tiers in c["layers"]:
             means, tiers = tiers[0], tiers[1:]

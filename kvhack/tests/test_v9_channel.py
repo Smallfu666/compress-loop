@@ -28,6 +28,49 @@ class V9ChannelTests(unittest.TestCase):
         nine = load("v9_channel", KVH_CHANNEL="off")
         self.assertEqual(self.compress(six)[1], self.compress(nine)[1])
 
+    def test_profile_is_computed_in_the_actual_quantization_coordinates(self):
+        mod = load("v9_channel", KVH_CHANNEL="rms")
+        with NoCuda():
+            comp = mod.KVCompressor(self.model, self.tok)
+            raw = self.kv[0][0][0].float()
+            centered = raw - raw.mean(1, keepdim=True)
+            expected = mod.channel_order(centered @ comp.H, "rms")
+        obj = torch.load(io.BytesIO(self.compress(mod)[1]), weights_only=False)
+        actual = obj["layers"][0][1]["k"]["order"]
+        self.assertTrue(torch.equal(actual, expected.to(torch.int16)))
+        original_order = mod.channel_order(raw, "rms")
+        self.assertFalse(torch.equal(actual, original_order.to(torch.int16)))
+
+    def test_artifact_profile_is_self_describing_and_validated(self):
+        mod = load("v9_channel", KVH_CHANNEL="rms")
+        blob = self.compress(mod)[1]
+        obj = torch.load(io.BytesIO(blob), weights_only=False)
+        self.assertEqual(obj["channel_profile"]["mode"], "rms")
+        self.assertEqual(obj["channel_profile"]["split"], [16, 112])
+        bad = load("v9_channel", KVH_CHANNEL="rms-shuffle")
+        with self.assertRaisesRegex(ValueError, "channel_profile"):
+            bad.KVCompressor(self.model, self.tok).decompress(obj)
+        missing = dict(obj)
+        del missing["channel_profile"]
+        with self.assertRaisesRegex(ValueError, "channel_profile"):
+            mod.KVCompressor(self.model, self.tok).decompress(missing)
+
+    def test_bad_channel_contract_indices_and_counts_are_rejected(self):
+        torch.manual_seed(32)
+        x = torch.randn(2, 5, 128)
+        flat = torch.cat([x[0, :3], x[1, :2]], 0)
+        mod = load("v9_channel", KVH_CHANNEL="rms")
+        order = mod.channel_order(x, "rms")
+        d = mod.channel_quant_rows(flat, order, torch.tensor([0, 0, 0, 1, 1]))
+        d["order"] = order.to(torch.int16)
+        with self.assertRaisesRegex(ValueError, "counts"):
+            mod.dequant_selected(d, 3, 5, torch.tensor([3, 1]), "cpu")
+        duplicate = dict(d)
+        duplicate["order"] = order.clone()
+        duplicate["order"][0, [0, 1]] = duplicate["order"][0, [1, 0]]
+        duplicate["order"][0, 1] = duplicate["order"][0, 0]
+        with self.assertRaisesRegex(ValueError, "permutation"):
+            mod.dequant_selected(duplicate, 3, 5, torch.tensor([3, 2]), "cpu")
     def test_profile_uses_top_16_rms_channels_and_shuffle_is_permutation(self):
         torch.manual_seed(30)
         x = torch.randn(2, 7, 128)
