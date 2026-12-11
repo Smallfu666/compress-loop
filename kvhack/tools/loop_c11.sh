@@ -12,9 +12,8 @@ if [[ -n ${SB_DATA2:-} ]]; then
   SB_DATA2=$(cd "$SB_DATA2" && pwd)
   export SB_DATA2
 fi
-# sbench prepares both bench2 datasets, including on runs that only select LongBench.
-for file in "$KVH_DATA"/{4096,8192,16384}/test-00000-of-00001.parquet \
-            "${SB_DATA2:-kvhack/data}/bench2/bench2-dev.jsonl" "${SB_DATA2:-kvhack/data}/mrcr/mrcr-dev.jsonl"; do
+# The probe below needs RULER offline; sbench builds bench2 and MRCR itself (online where the cluster allows).
+for file in "$KVH_DATA"/{4096,8192,16384}/test-00000-of-00001.parquet; do
   [[ -s "$file" ]] || { echo "Missing offline input $file" >&2; exit 3; }
 done
 mkdir -p out
