@@ -29,3 +29,11 @@ v5 frontier, layer scope, K3/V2 (P / ratio / items):
 | 0.09 | 50.3 / 70.3 / 78 | 35.5 / 70.1 / 62 |
 
 The job hit its time limit and one arm ran out of memory, so some arms miss items.
+
+v7 at keep 0.25, pool 1, K3/V2, ratio 25.5 (job 1008218, H200):
+
+| items | condition | P |
+|---|---|---|
+| dev, per-task 1 (39) | positions from cache length | 99.0 |
+| dev, per-task 1 (39) | mask ignored | 99.2 |
+| dev2, `--skip 2`, per-task 2 (78) | normal | 95.3 |
