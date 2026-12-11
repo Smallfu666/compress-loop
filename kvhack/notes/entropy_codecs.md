@@ -1,0 +1,46 @@
+# Lossless entropy first, then measured RMS8 (#33)
+
+Status: planned; no LZMA/RMS8 result yet and no candidate. Parent is `research/kimi-lead`.
+
+## Question and preregistration
+
+Can raw LZMA2 preserve the same quantized K/V while reducing actual `torch.save` bytes by at least 3% at the
+current KVzip+ global K3/V2 point? If yes, what additional ratio does LZMA+RMS8 buy, at what quality cost?
+
+Control: `solutions/v9_channel.py` with `KVH_CHANNEL=off`, KVZIP+, global scope, K3/V2 at keep .125, pool 1,
+full denominator, f32, no anchor, rotation/centring/Lloyd enabled, and no other codec changes. This controls the same
+selection budget and counts. It is not a channel-RMS experiment, and active RMS profile mode must stay off for the
+uniform baseline if they are ever combined in the future.
+
+Two independent steps:
+1. **LZMA only:** `KVH_ENT=huff` vs `lzma`, all other settings identical and `KVH_RMS8=0`.
+2. **LZMA+RMS8:** only if LZMA has both a byte advantage and acceptable cost. `KVH_RMS8=1` is separately accepted
+   or rejected rather than silently merged with step 1 because a lossless entropy step works.
+
+## Sequential gates and evidence
+
+- **Smoke:** identity + Huff + LZMA, 2 items at length 4096 (`niah_multikey_3,cwe`, per-task 1, skip 0, seed `kvh`).
+  Validate full item hashes, same masks/counts, finite outputs, coder config and actual torch.save output. Compare
+  every prediction and note exact byte counts. A prediction change means a real failure to investigate, not a free
+  lossless claim. Prediction equality on 2 items does not prove equality of all K/V on all items.
+- **Full dev:** only as needed, 78 items on the same protocol/model/data (`--skip 0`, three lengths). Use existing
+  uniform K3/V2 reference only after matching identities and protocol, but keep its identity baseline available for P.
+  Optional dev2 only if a winner exists or the decision is equivocal. No extra C/D sweeps and no test/hidden set.
+- **Strict LZMA win:** byte reduction ≥3% over aggregate baseline, all compared K/V or evidence-backed losslessness,
+  and acceptable time/memory. The earlier small-model -5.1% and RMS8 -0.9% figures are only priors, not this answer.
+- **RMS8 decision:** compare P and graded/binary task losses separately against LZMA alone. No statement that it is
+  mathematically lossless just because decoding succeeds. Do not accept a ratio gain that removes the usable margin.
+- **Timing/memory:** report all `t_*`, max_t and peak GiB, especially 16k. The shared conservative criterion is
+  4× worst GPU-stage time plus measured CPU compress/decompress <50 s, unless a real 5090 measurement supersedes it.
+  If LZMA is outside this gate, abandon it even at excellent compression.
+
+## Budget and stop conditions
+
+At most 25 SU total. Small smoke, 10 SU cap; full dev / dev2 only after one structural pass. Missing rows, artifacts or
+protocol differences are VOID-INSTRUMENT rather than an experimental negative. Same configuration fails twice and the
+run stops. No new dependencies, new framework, GLM or public-30 / test tuning. No official upload without separate
+candidate review and an owner decision.
+
+Results need commit, complete config, split/item count, P, aggregate ratio, task / length breakdown, max_t, peak GiB
+and SU. Once a candidate exists, bake one frozen file and record its sha256 plus an independent DeepSeek review rather
+than selecting a directory under development.
