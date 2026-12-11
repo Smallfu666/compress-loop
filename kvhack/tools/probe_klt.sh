@@ -11,10 +11,6 @@ cd kvhack
 HF_HUB_OFFLINE=0 python tools/make_bench2.py > $KVH_O/make_bench2.log 2>&1 || { tail -5 $KVH_O/make_bench2.log; exit 4; }
 HF_HUB_OFFLINE=0 python tools/make_mrcr.py > $KVH_O/make_mrcr.log 2>&1 || { tail -5 $KVH_O/make_mrcr.log; exit 4; }
 HF_HUB_OFFLINE=0 python tools/make_kvzap_assets.py $STORE/assets_kvzap.pt > $KVH_O/make_kvzap.log 2>&1 || { tail -5 $KVH_O/make_kvzap.log; exit 4; }
-# Two segments and one item per set first: a shape bug must not cost the whole fit.
-HF_HUB_OFFLINE=0 python tools/klt_probe.py --assets $STORE/assets_kvzap.pt --store $TMPDIR/smoke.pt --out $KVH_O/smoke.json \
-  --segments 3 --per-set 1 --layer-step 18 > $KVH_O/smoke.log 2>&1 || { tail -20 $KVH_O/smoke.log; exit 5; }
-echo "smoke ok $(date +%H:%M:%S)"
-HF_HUB_OFFLINE=0 python tools/klt_probe.py --assets $STORE/assets_kvzap.pt --store $STORE/klt_v1.pt --out $KVH_O/probe.json \
-  --segments 60 --per-set 8 --layer-step 4 > $KVH_O/probe.log 2>&1 || { tail -20 $KVH_O/probe.log; exit 6; }
+HF_HUB_OFFLINE=0 python tools/klt_probe.py --assets $STORE/assets_kvzap.pt --store $STORE/klt_v2.pt --out $KVH_O/probe.json \
+  --segments ${PROBE_SEGMENTS:-60} --per-set ${PROBE_PER_SET:-8} --layer-step ${PROBE_LAYER_STEP:-4} > $KVH_O/probe.log 2>&1 || { tail -20 $KVH_O/probe.log; exit 6; }
 grep -v Fetching $KVH_O/probe.log | grep -v "^probed" | tail -60

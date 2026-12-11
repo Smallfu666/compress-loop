@@ -22,6 +22,7 @@ from tools.fit_basis import DEV, HEAD, MODEL, MREV, cache_kv, plan  # noqa: E402
 
 LM = {2: [0.4528, 1.5104], 3: [0.2451, 0.7560, 1.3440, 2.1520]}
 TAIL = 128
+VW = 0.68  # weight of V in a joint K+V row: the ratio of the K and V steps that match the K3/V2 errors
 
 
 def hadamard(n, dev):
@@ -88,12 +89,17 @@ def fit(model, segs, w, b, keep):
     cfg = model.config
     L, H, d = cfg.num_hidden_layers, cfg.num_key_value_heads, cfg.head_dim
     z = lambda *s: torch.zeros(*s, dtype=torch.float64, device=DEV)
-    C = dict(lay_all=z(L, 2, H * d, H * d), lay_kept=z(L, 2, H * d, H * d), head_kept=z(L, 2, H, d, d))
+    C = dict(lay_all=z(L, 2, H * d, H * d), lay_kept=z(L, 2, H * d, H * d), head_kept=z(L, 2, H, d, d),
+             joint=z(L, 1, H, 2 * d, 2 * d))
     N = dict(lay_all=z(L), lay_kept=z(L), head_kept=z(L, H))
     for ids, _ in segs:
         kv, S = prefill(model, ids, w, b)
         slot, tokm = masks(S, keep)
         for l, (k, v, _) in enumerate(kv):
+            xk, xv = standardize(k)[0], standardize(v)[0]
+            for h in range(H):
+                u = torch.cat([xk[slot[l, h], h], VW * xv[slot[l, h], h]], 1).double()
+                C["joint"][l, 0, h] += u.T @ u
             for j, x in enumerate((k, v)):
                 x = standardize(x)[0]
                 f = x.reshape(-1, H * d).double()
@@ -109,7 +115,7 @@ def fit(model, segs, w, b, keep):
         del kv
     out = {}
     for name in C:
-        cnt = N[name][:, None, :, None, None] if name == "head_kept" else N[name][:, None, None, None]
+        cnt = N["head_kept"][:, None, :, None, None] if name in ("head_kept", "joint") else N[name][:, None, None, None]
         cov = C[name] / cnt.clamp_min(1)
         if name == "lay_all":
             idx = torch.arange(H, device=DEV)
@@ -165,7 +171,7 @@ def probe_item(kv, S, bases, keep, layers, Hm):
     """Per kind: K3/V2 bits and error, and for every transform variant the bits at that same error."""
     slot, tokm = masks(S, keep)
     H, d = kv[0][0].shape[1:]
-    res = {}
+    res = {"heads_per_token": torch.bincount(slot.sum(1).flatten(), minlength=H + 1).tolist()}
 
     def add(key, bits, err, den, rowrel, nval):
         r = res.setdefault(key, dict(bits=0.0, err=0.0, den=0.0, rowrel=0.0, rows=0, nval=0))
@@ -178,6 +184,27 @@ def probe_item(kv, S, bases, keep, layers, Hm):
 
     for l in layers:
         k, v, kr = kv[l]
+        # joint K+V rows per head: one step, V weighted by VW, and both errors held at or below those of K3/V2
+        xk, _, sk = standardize(k)
+        xv, _, sv = standardize(v)
+        for h in range(H):
+            m = slot[l, h]
+            if keep >= 1 or not bool(m.any()):
+                continue
+            tk = float((k3v2((kr - kr.mean(0))[m, h], 3, Hm)[0] - (kr - kr.mean(0))[m, h]).pow(2).sum())
+            tv = float((k3v2((v - v.mean(0))[m, h], 2, Hm)[0] - (v - v.mean(0))[m, h]).pow(2).sum())
+            u = torch.cat([xk[m, h], VW * xv[m, h]], 1)
+            B, var = bases["joint"][0][l, 0, h], bases["joint"][1][l, 0, h]
+
+            def run(step, want):
+                rec, bits = klt(u, B, var, step, False, want)
+                e = rec - u
+                ek = float((e[:, :d] * sk[0, h]).pow(2).sum())
+                ev = float((e[:, d:] / VW * sv[0, h]).pow(2).sum())
+                return max(ek / tk, ev / tv), bits, ek + ev
+            _, _, bits, err = match(run, 1.0)
+            norm = kr[m, h].pow(2).sum(1) + v[m, h].pow(2).sum(1)
+            add("KV joint", bits, err, float(norm.sum()), norm * 0, u.numel())
         for j, (x, raw, b) in enumerate(((k, kr, 3), (v, v, 2))):
             kind = "KV"[j]
             xs, mu, s = standardize(x)
@@ -289,10 +316,21 @@ def main():
         for r in rows:
             if r["keep"] != keep:
                 continue
+            tot["_hist"] = [a + b for a, b in zip(tot.get("_hist", [0] * 9), r["res"]["heads_per_token"])]
             for key, v in r["res"].items():
+                if key == "heads_per_token":
+                    continue
                 t = tot.setdefault(key, dict(bits=0.0, nval=0, rowrel=0.0, rows=0))
                 for f in t:
                     t[f] += v[f]
+        hist = tot.pop("_hist")
+        print("  (layer, token) pairs by how many of the heads keep them: "
+              + " ".join(f"{i}:{100 * c / sum(hist):.1f}%" for i, c in enumerate(hist)))
+        if "KV joint" in tot:
+            j, a, b = tot.pop("KV joint"), tot["K head_kept"], tot["V head_kept"]
+            sep = (a["bits"] + b["bits"]) / (a["nval"] + b["nval"])
+            print(f"  joint K+V per head     {j['bits'] / j['nval']:6.3f}  against {sep:.3f} for separate K and V "
+                  f"({100 * (1 - j['bits'] / j['nval'] / sep):5.1f} %)")
         for key in sorted(tot):
             t = tot[key]
             base = tot[key[0] + (" k3v2_tok" if " lay_" in key or "_tok" in key else " k3v2")]
