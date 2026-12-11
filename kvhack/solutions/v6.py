@@ -16,7 +16,7 @@ TIERS = [(float(f), tuple(int(x) for x in (b.split("/") * 2)[:2]))
 SCOPE = os.environ.get("KVH_SCOPE", "layer")  # head: same count per head; layer: heads share a layer budget; global: one budget
 SCORE = os.environ.get("KVH_SCORE", "kvzip")  # kvzip: a_ji; kvzip+: a_ji * ||W_O v_i|| / ||h_j||
 DENOM = os.environ.get("KVH_DENOM", "full")  # full: every chunk scores against all cache keys; local: KVPress's subset
-PREC = os.environ.get("KVH_PREC", "f32")  # f32: score in float32; bf16: the tensors' own dtype, i.e. v5's arithmetic
+PREC = os.environ.get("KVH_PREC", "f32")  # f32: float32 numerator, log h and W_O v (LSE: see row_lse); bf16: v5
 ENT = os.environ.get("KVH_ENT", "huff")  # huff: zlib Huffman-only (v5); lzma: keep the smaller of it and raw LZMA2
 ANCHOR = os.environ.get("KVH_ANCHOR", "0") == "1"  # repeat prompt carries the previous chunk's last ANCHOR_TOKENS
 ANCHOR_TOKENS = 8
@@ -66,7 +66,7 @@ SUFFIX = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
 
 # Raw LZMA2 with fixed filters: the decoder needs no header beyond the tag that says the stream is LZMA2.
 LZ_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9}]
-SEEN = {"flash": 0, "fallback": 0, "banner": False}
+SEEN = {"flash": 0, "fallback": 0, "banner": False, "rms8": 0}
 
 
 def hadamard(n):
@@ -200,10 +200,17 @@ def quant_rows(x, b):
     if LLOYD and b in LM_LEVELS:
         rms = x.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-6)
         if RMS8:
-            # log2 rms in steps of 1/16 octave from 2^-10 to 2^6
-            code = ((rms.log2() + 10) * 16).round().clamp(0, 255).to(torch.uint8)
-            rms_f = torch.exp2(code.float() / 16 - 10)
-            stored = code
+            # 1/16 octave steps from 2^-10 to 2^(255/16-10) = 2^5.9375. A row outside that range would be
+            # clamped and its scale silently wrong, so the whole tensor keeps the fp16 scale instead and the
+            # fallback is counted; the decoder tells the two apart by the stored dtype.
+            code = ((rms.log2() + 10) * 16).round()
+            if float(code.min()) < 0 or float(code.max()) > 255:
+                SEEN["rms8"] += 1
+                stored = rms.half()
+                rms_f = stored.float()
+            else:
+                stored = code.to(torch.uint8)
+                rms_f = torch.exp2(stored.float() / 16 - 10)
         else:
             stored = rms.half()
             rms_f = stored.float()
@@ -229,19 +236,22 @@ def dequant_rows(d, b, m, device):
 
 
 def row_lse(q, k, causal, scale, chunk=128):
-    # Per-query log-sum-exp of the attention logits, taken from the fused attention kernel (no score matrix).
-    # The kernel returns fp32 even for bf16 inputs; its fallback is chunked so a 16k dense pass stays bounded.
+    # Per-query log-sum-exp of the attention logits, from the fused attention kernel when it is available: it
+    # takes q/k in their own dtype (bf16 on the GPU, because the model and the cache are bf16) and returns an
+    # fp32 LSE. The fallback is chunked so a 16k dense pass stays bounded, and it keeps that same dtype for the
+    # matmul when PREC=bf16 (v5's arithmetic), while PREC=f32 does the matmul in float32.
     try:
         out = torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, 0.0, causal, False, scale=scale)[1].float()
         SEEN["flash"] += 1
         return out
     except (RuntimeError, NotImplementedError):
         SEEN["fallback"] += 1
-        qf, kf = q.float(), k.float().transpose(-1, -2)
+        if PREC == "f32":
+            q, k = q.float(), k.float()
         rows = max(1, min(chunk, (1 << 24) // (q.shape[1] * k.shape[2])))
         outs = []
         for a in range(0, q.shape[2], rows):
-            lg = torch.matmul(qf[:, :, a:a + rows], kf) * scale
+            lg = torch.matmul(q[:, :, a:a + rows], k.transpose(-1, -2)).float() * scale
             if causal:
                 idx = torch.arange(a, a + lg.shape[2], device=q.device)
                 lg = lg.masked_fill(torch.arange(k.shape[2], device=q.device)[None, :] > idx[:, None], float("-inf"))
@@ -301,7 +311,10 @@ class KVCompressor:
         dev = kv[0][0].device
         ids = info["input_ids"].to(dev)
         im_start = self.tok.convert_tokens_to_ids("<|im_start|>")
-        body = ids[:, 3:] if int(ids[0, 0]) == im_start else ids  # drop "<|im_start|>user\n"
+        # KVPress starts at prefix_length: the replay text drops the chat prefix but the cache does not, so
+        # every cache index below is the replay index plus `prefix`.
+        prefix = 3 if int(ids[0, 0]) == im_start else 0
+        body = ids[:, prefix:]
         head = self.repeat_prompt(dev)
         L, H = len(kv), kv[0][0].shape[1]
         S = torch.zeros(L, H, n, device=dev)
@@ -323,7 +336,7 @@ class KVCompressor:
             g = q.shape[0] // H
             kcx = kc.repeat_interleave(g, 0)[None]  # [1, q_heads, n, 128]
             kx = k.repeat_interleave(g, 0)[None]
-            lo, hi = seg["lo"], seg["hi"]
+            lo, hi = prefix + seg["lo"], prefix + seg["hi"]
             sink = min(SINK, lo)
             if DENOM == "local":
                 # KVPress L304: the denominator sees the sinks, this chunk and the repeat tokens only.
@@ -368,7 +381,7 @@ class KVCompressor:
                 if ANCHOR and a > 0:
                     hd = self.anchor_prompt(dev, body[:, max(0, a - ANCHOR_TOKENS):a])
                 x = torch.cat([hd, body[:, a:a + CHUNK]], 1)
-                seg["lo"], seg["hi"] = a, a + x.shape[1] - hd.shape[1]
+                seg["lo"], seg["hi"] = a, a + x.shape[1] - hd.shape[1]  # body coordinates, prefix added later
                 cache = DynamicCache()
                 for i, (k, v) in enumerate(kv):
                     cache.update(k, v, i)
@@ -424,6 +437,8 @@ class KVCompressor:
             # per-layer kept slots straight from the artifact's per-tier counts, no format change
             kept = ",".join(str(int(sum(int(t["cnt"].sum()) for t in tiers[1:]))) for tiers in layers)
             print(f"v6 kept {kept}", file=sys.stderr, flush=True)
+        if STATS and SEEN["rms8"]:
+            print(f"v6 rms8 fp16 fallback {SEEN['rms8']} tensors", file=sys.stderr, flush=True)
         if STATS and torch.cuda.is_available():
             print(f"v6 mem alloc={torch.cuda.max_memory_allocated() / 2**30:.2f} "
                   f"reserved={torch.cuda.max_memory_reserved() / 2**30:.2f} "

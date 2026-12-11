@@ -119,6 +119,8 @@ def qk(mod, kwargs):
 
 
 class V6Tests(unittest.TestCase):
+    prefix = 3  # the harness feeds "<|im_start|>user\n" before the context; v6 drops it from `body`
+
     @classmethod
     def setUpClass(cls):
         cls.tok, cls.model, cls.ids, cls.kv = build()
@@ -158,12 +160,16 @@ class V6Tests(unittest.TestCase):
 
     @torch.no_grad()
     def manual(self, per_chunk, plus, denom, chunk):
-        """The KVPress formula written out: softmax over the key set of that chunk, then the max over (query, group)."""
+        """KVPress written out in cache coordinates: the replay of body[a:a+chunk] scores cache
+        [prefix+a, prefix+a+chunk), so lo starts at `prefix`, not at 0. Returns the accumulated score and the
+        per-chunk pieces, so a test can check that each position is written by the chunk that replays it."""
         n = self.kv[0][0].shape[2]
         L, H = len(self.kv), self.kv[0][0].shape[1]
         S = torch.zeros(L, H, n)
+        pieces = []
         for a, layer_tensors in enumerate(per_chunk):
-            lo, hi = a * chunk, min((a + 1) * chunk, n - 3)
+            lo = self.prefix + a * chunk
+            hi = min(lo + chunk, n)
             for li, q, k, h in layer_tensors:
                 g = q.shape[0] // H
                 kc, v = self.kv[li][0][0], self.kv[li][1][0]
@@ -185,10 +191,12 @@ class V6Tests(unittest.TestCase):
                     p = p / h.float().norm(dim=-1)[None, None, :, None] * wov[:, :, None, :]
                 cur = p.amax(2).amax(1)
                 if denom == "local":
-                    S[li, :, lo:hi] = torch.maximum(S[li, :, lo:hi], cur[:, sink:])
+                    piece = cur[:, sink:]
+                    S[li, :, lo:hi] = torch.maximum(S[li, :, lo:hi], piece)
+                    pieces.append((li, lo, hi, piece))
                 else:
                     S[li] = torch.maximum(S[li], cur)
-        return S
+        return S, pieces
 
     @torch.no_grad()
     def reference(self, comp, plus, chunk):
@@ -272,17 +280,30 @@ class V6Tests(unittest.TestCase):
 
     def test_denominator_local(self):
         chunk = 64
+        n = self.kv[0][0].shape[2]
+        body = self.ids[:, self.prefix:]
         fed, comp, per_chunk = self.replay(chunk)
-        layers = []
-        for i in range(len(per_chunk) // len(self.kv)):
-            layers.append(per_chunk[i * len(self.kv):(i + 1) * len(self.kv)])
+        layers = [per_chunk[i * len(self.kv):(i + 1) * len(self.kv)] for i in range(len(per_chunk) // len(self.kv))]
         for plus in (False, True):
             mod = load("v6", KVH_DENOM="local", KVH_SCORE="kvzip+" if plus else "kvzip", KVH_CHUNK=chunk)
             S = mod.KVCompressor(self.model, self.tok).recon_scores(self.kv_copy(), {"input_ids": self.ids})
-            M = self.manual(layers, plus, "local", chunk)
+            M, pieces = self.manual(layers, plus, "local", chunk)
             self.assertLess(float((S - M).abs().max()), 1e-3, plus)
-            # every context token is scored by its own chunk only, and the prefix stays at zero
-            self.assertEqual(int((S.sum((0, 1)) == 0).sum()), 3, plus)
+            # the chat prefix is never a reconstruction target: those slots get no score at all
+            self.assertTrue(torch.equal(S[:, :, :self.prefix], torch.zeros_like(S[:, :, :self.prefix])), plus)
+            # the last context token is inside the last replay chunk, so it must carry a score
+            self.assertTrue(bool((S[:, :, -3:] > 0).all()), plus)
+            # each context position is written by exactly the chunk that replays it, with that chunk's
+            # denominator and W_O v slice, and the ranges tile [prefix, n) once per layer
+            covered = torch.zeros(n, dtype=torch.int)
+            for li, lo, hi, piece in pieces:
+                self.assertLess(float((S[li, :, lo:hi] - piece).abs().max()), 1e-3, (plus, li, lo))
+                covered[lo:hi] += 1
+            self.assertTrue(torch.equal(covered[self.prefix:], torch.full((n - self.prefix,), len(self.kv))), plus)
+            self.assertEqual(int(covered[:self.prefix].sum()), 0, plus)
+        # the first chunk's sink count is min(n_sink, start_idx) and start_idx is the prefix length
+        self.assertEqual(min(4, self.prefix), 3)
+        self.assertEqual(fed[0].shape[0], comp.repeat_prompt("cpu").shape[1] + chunk)
 
     def test_global_scope_distributes_per_layer(self):
         n, L, H = self.kv[0][0].shape[2], len(self.kv), self.kv[0][0].shape[1]
@@ -332,6 +353,61 @@ class V6Tests(unittest.TestCase):
         important[:, :, :mod0.SINK] = False
         important[:, :, n - mod0.TAIL:] = False
         self.assertEqual(int(sel[important].sum()), int(important.sum()))
+
+    def test_global_scope_keeps_the_selected_slots(self):
+        n, L, H = self.kv[0][0].shape[2], len(self.kv), self.kv[0][0].shape[1]
+        mod0 = load("v6")
+        # distinct scores, so the ranking has no ties and the expected slots are determined
+        fake = torch.stack([torch.linspace(0, 1, n).expand(H, n), torch.linspace(0, 2, n).expand(H, n)])
+        fake[:, :, :mod0.SINK] = float("inf")
+        fake[:, :, n - mod0.TAIL:] = float("inf")
+        # 8-bit rows and no centring or rotation, so a stored row can be matched back to the cache row it came from
+        mod = load("v6", KVH_SCOPE="global", KVH_TIERS="0.2:8/8", KVH_CENTER="0", KVH_ROTATE="0")
+        comp = mod.KVCompressor(self.model, self.tok)
+        comp.recon_scores = lambda kv, info: fake.clone()
+        obj = torch.load(io.BytesIO(save_bytes(comp.compress(self.kv_copy(), None, {"input_ids": self.ids}))),
+                         weights_only=False)
+        out = mod.KVCompressor(self.model, self.tok).decompress(obj)
+        total = round(0.2 * L * H * n)
+        sel = torch.zeros(L * H * n, dtype=torch.bool)
+        sel[fake.reshape(-1).argsort(descending=True)[:total]] = True
+        sel = sel.view(L, H, n)
+        for li, (k, v, m) in enumerate(out):
+            self.assertEqual(int(m.sum()), int(sel[li].sum()))
+            for h in range(H):
+                want = sel[li, h].nonzero().flatten()
+                got = k[0][h, :m[0][h].sum()].float()
+                cache = self.kv[li][0][0][h].float()
+                near = ((got[:, None, :] - cache[None]).pow(2).sum(-1)).argmin(-1)
+                self.assertTrue(torch.equal(near, want), (li, h))
+
+    def test_rms8_range_and_fallback(self):
+        n = 4
+        for target, in_range in ((2 ** -12, False), (2 ** -10, True), (2 ** -3, True),
+                                 (2 ** 5.9375, True), (2 ** 8, False)):
+            torch.manual_seed(0)
+            x = torch.randn(n, 128)
+            x = x / x.norm(dim=-1, keepdim=True) * (128 ** 0.5) * target  # every row has exactly `target` rms
+            mod = load("v6", KVH_RMS8=1)
+            ref = load("v6", KVH_RMS8=0)
+            d = mod.quant_rows(x, 3)
+            # the 8-bit code covers [2^-10, 2^5.9375]; outside it the tensor must fall back to the fp16 scale
+            self.assertEqual(d["rms"].dtype == torch.uint8, in_range, target)
+            self.assertEqual(mod.SEEN["rms8"], 0 if in_range else 1, target)
+            e8 = float((mod.dequant_rows(d, 3, n, "cpu") - x).pow(2).mean().sqrt() / target)
+            d0 = ref.quant_rows(x, 3)
+            self.assertEqual(d0["rms"].dtype, torch.half)
+            e0 = float((ref.dequant_rows(d0, 3, n, "cpu") - x).pow(2).mean().sqrt() / target)
+            self.assertLess(e8, e0 * 1.5 + 0.01, (target, e8, e0))
+        # one out-of-range row sends the whole tensor to the fp16 scale, and the error stays at the fp16 level
+        torch.manual_seed(1)
+        x = torch.cat([torch.randn(2, 128), torch.randn(2, 128) * 2 ** 9])
+        mod, ref = load("v6", KVH_RMS8=1), load("v6", KVH_RMS8=0)
+        d = mod.quant_rows(x, 3)
+        self.assertEqual(d["rms"].dtype, torch.half)
+        self.assertEqual(mod.SEEN["rms8"], 1)
+        rel = lambda r: float((r - x).pow(2).sum().div(x.pow(2).sum()).sqrt())
+        self.assertLess(rel(mod.dequant_rows(d, 3, 4, "cpu")), rel(ref.dequant_rows(ref.quant_rows(x, 3), 3, 4, "cpu")) * 1.05 + 1e-6)
 
     def test_roundtrip_in_every_scope(self):
         n = self.kv[0][0].shape[2]

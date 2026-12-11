@@ -333,4 +333,92 @@ print(f"# net counts the 0/1 tasks only ({totals[arms[0]][0][3]} of {totals[arms
       f"graded_delta is the score difference summed over the graded items")
 EOF
 fi
+# M1: the fused kernel takes bf16 q/k and returns an fp32 LSE, while the chunked fallback can do the matmul in
+# float32. Compare the tier each slot lands in on one real item, and fail the smoke if the two paths disagree.
+if [ "$MODE" = smoke ]; then
+  echo "== LSE check: fused-kernel LSE vs chunked fallback on one $LENGTHS item"
+  mapfile -t envs < <(arm_env kvzipp-global)
+  set +e  # the check decides on its own exit code, reported below
+  ( cd "$KVH" && env "${envs[@]}" "$PY" - "$LENGTHS" "$PER_TASK" "$SKIP" "${TASKS:-}" "$KVH/solutions/v6.py" <<'EOF'
+import sys
+
+lengths, per_task, skip, tasks, sol = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+try:
+    import torch
+    import harness
+    from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+except Exception as exc:  # no torch or no data on this host: the flow is still exercised
+    print(f"# skipped: {exc}")
+    sys.exit(0)
+if not torch.cuda.is_available():
+    print("# skipped: no CUDA")
+    sys.exit(0)
+
+items = harness.load_items([int(x) for x in lengths.split(",")], per_task, "kvh", skip)
+if tasks:
+    items = [it for it in items if it["task"] in tasks.split(",")]
+item = items[0]
+tok = AutoTokenizer.from_pretrained(harness.MODEL)
+model = AutoModelForCausalLM.from_pretrained(harness.MODEL, dtype=torch.bfloat16, device_map="cuda",
+                                             attn_implementation="kvh").eval()
+sep = "\u2063KVHSPLIT\u2063"
+msgs = [{"role": "user", "content": item["context"] + sep + item["question"]}]
+pre = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False).split(sep)[0]
+ctx = tok(pre, return_tensors="pt", add_special_tokens=False).input_ids.cuda()
+harness.ST.update(mode="prefill", W=64, queries={}, masks={})
+cache = DynamicCache()
+with torch.no_grad():
+    model(input_ids=ctx, past_key_values=cache, use_cache=True, logits_to_keep=1)
+kv = [(layer.keys, layer.values) for layer in cache.layers]
+info = {"input_ids": ctx, "context_length": ctx.shape[1], "query_window": 64}
+
+import importlib.util
+spec = importlib.util.spec_from_file_location("v6check", sol)
+mod = importlib.util.module_from_spec(spec)  # load_solution does not register the module, keep the handle
+spec.loader.exec_module(mod)
+torch.manual_seed(0)
+comp = mod.KVCompressor(model, tok)
+S_flash = comp.recon_scores(kv, info)
+real = torch.ops.aten._scaled_dot_product_flash_attention
+def boom(*a, **k):
+    raise RuntimeError("forced fallback")
+torch.ops.aten._scaled_dot_product_flash_attention = boom
+S_fb = comp.recon_scores(kv, info)
+torch.ops.aten._scaled_dot_product_flash_attention = real
+
+def tier(S):
+    S = S.clone()
+    n = S.shape[2]
+    if mod.POOL > 1:
+        S = torch.nn.functional.max_pool1d(S, mod.POOL, 1, mod.POOL // 2)
+    S[:, :, :mod.SINK] = float("inf")
+    S[:, :, n - mod.TAIL:] = float("inf")
+    unit = {"head": n, "layer": S.shape[1] * n, "global": S.numel()}[mod.SCOPE]
+    flat = S.reshape(-1, unit)
+    order = flat.argsort(1, descending=True)
+    ranks = torch.empty_like(order)
+    ranks.scatter_(1, order, torch.arange(unit, device=S.device).expand_as(order))
+    ranks = ranks.view_as(S)
+    edges = mod.tier_edges(unit, n)
+    out = torch.full_like(ranks, -1)
+    for j in range(len(mod.TIERS)):
+        out[(ranks >= edges[j]) & (ranks < edges[j + 1])] = j
+    return out
+
+t_flash, t_fb = tier(S_flash), tier(S_fb)
+diff = int((t_flash != t_fb).sum())
+total = t_flash.numel()
+print(f"# item={item['id']} task={item['task']} n={ctx.shape[1]} slots={total} flash={int((t_flash >= 0).sum())} "
+      f"fallback={int((t_fb >= 0).sum())}")
+print(f"v6 lse tier_diff={diff} frac={diff / total:.5f} score_max_abs={float((S_flash - S_fb).abs().max()):.3e}")
+sys.exit(1 if diff / total > 0.01 else 0)
+EOF
+  ) 2>&1 | tee "$OUT/lse.txt"
+  rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$rc" != 0 ]; then
+    echo "LSE check failed: the fused and chunked LSE pick different tiers on more than 1% of the slots" >&2
+    exit 1
+  fi
+fi
 echo "run_v6.sh: done, see $OUT"
