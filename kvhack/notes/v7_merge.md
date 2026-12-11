@@ -127,10 +127,23 @@ named restart, not a silent relaxation of the stop rule. The sole retry remains 
 now with the supplied data-resolution preflight; no full 78-item run is allowed. The earlier stop text remains above
 as the historical decision before that authorization.
 
+## Smoke execution 3: structural PASS, quality unresolved
+
+Job `1008196` using supplied data setup completed with marker `exit_status=0`, elapsed 93 s (about 1.55 SU; 2.09
+SU over all three B1 jobs). All identity, off and V-only runs produced the same two dev items with matching identities
+and protocols. Their ratio was about 50.3, masks/counts agreed, tensors were finite, artifacts and outputs landed as
+registered, and no hooks remained. Peak allocation was 17.84 GiB, worst end-to-end H200 item time 5.40 s.
+
+The two items do **not** establish a quality improvement: off scored 0/0.7 on niah_multikey_3/cwe, V-only scored
+1/0.5, so V-only recovered the needle but lost graded cwe credit. Total artifact bytes rose 0.063% (off 27,023,102,
+V-only 27,040,126), so matching layout does not imply identical compressed bytes. This is a mixed, unpowered smoke
+signal, not an adopt/drop result and not a generalization to 16k or the official scorer. No ABBA timing comparison
+was done.
+
 ## Next gate
 
-B1 is reopened only for the explicitly authorized two-item smoke using the supplied environment block. Pass its
-structural criteria before even proposing a separately preregistered stress screen; a local smoke still does not
-calibrate the official judge or resolve its position/mask mismatch. K+V, pool>1, uniform weights and
-anchor-preserving reductions remain follow-ups, not simultaneous tuning dimensions. A's card 0 per-item files remain
-the input to the zero-SU oracle analysis, labelled partial where applicable.
+The structural smoke passed. However the official/dataset mismatch remains unsettled, and further B1/B2 experiments
+are behind the public-evidence-motivated channel-mixed-bits card. Before any future candidate uses variable length,
+base on the current pad-to-n solution interface from lead A rather than the short-cache version measured here. Future
+local comparisons stay pool 1 at stress keep 0.125 only after dataset/scorer calibration and independent review. K+V,
+pool>1, uniform weights and anchor-preserving reductions remain follow-ups, not automatic next steps.

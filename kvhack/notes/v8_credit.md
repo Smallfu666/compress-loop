@@ -60,7 +60,10 @@ evidence. No valuable factual conclusion about downstream tasks is available yet
 - The two modes will be compared at one preregistered stress keep with paired identities, not swept at easy keeps.
   A below-+2 directional result is null under the shared rules; no aggregate parameter search is planned.
 
-The first independent review rejected `f88f7cc`; its concrete correctness findings are addressed by `db241a1`, but
-a new independent review of the follow-up is still pending. No GPU will be sent for B2 before that review and a
-separate smoke prereg. A future run must resolve the pinned public dataset with `snapshot_download`, set `KVH_DATA`,
-and verify every requested parquet exists. B1's failure logs are not evidence for or against this direction.
+The first independent review rejected `f88f7cc`. A second independent review of `db241a1` returned GO for a small
+smoke: it verified that repeat instruction rows are excluded and multi-QSUB accumulation executes, and found no
+correctness blocker in the formula. Residual caveats: the full-size float32 logsumexp may still cost as much memory as
+its predecessor (no memory-fix claim), a cross-chunk mutant needs an explicit check before a future experiment, and
+CPU numerics do not prove bf16 GPU behavior or fit 32 GB. Any GPU must use a new prereg, the supplied data resolution
+preflight, and an execution/gate record; no official-quality inference is allowed. B2 is currently behind the
+channel-mixed-bits and official/data-calibration work, not automatically approved for a full dev run.
