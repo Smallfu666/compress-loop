@@ -20,12 +20,13 @@ are for checking or taking over that one issue.
 
 1. **Open** one issue per hypothesis that can be proved wrong, with the Experiment template and the `experiment` label.
    Its arms, retries and replications are comments. A new mechanism is a new issue.
-2. **Before a run**, push, then comment `START` with the run key, the job id and the expected end. The run key is the
-   pushed commit, the solution and every `KVH_*` setting, the model and data revisions, and the items (`--skip`,
+2. **Before a run**, push, then comment `START` with the run key of every arm, the job id and the expected end: one
+   `START` per job, not per arm. The run key is the pushed commit of the solution and of the harness, every `KVH_*`
+   setting including `KVH_AGNOSTIC` and `KVH_MASKMODE`, the model and data revisions, and the items (`--skip`,
    `--per-task`, lengths, tasks). Then list the open issues again. If two ask the same question, the lower number keeps
    it, and the other stops unless its job is already submitted.
-3. **After a run**, comment `RESULT`: run key, P, ratio, worst time per item, GPU, and whether the run was complete.
-   Post it before you start anything new, also when the run was interrupted.
+3. **After a run**, comment `RESULT`: run key, P, ratio, worst time per item, GPU model, and whether the run was complete.
+   Post it before you start anything new. When `./x gpu` exits with anything but 0, post that too.
 4. **Close** with one label: `win`, `dead` or `unclear`. Put the outcome in the title and rewrite the summary at the
    top of the body. Only the person whose issue it is edits the body. For `dead`, keep what you observed apart from the
    cause you suspect. If you do not know the cause, say so.
@@ -45,7 +46,8 @@ earliest such comment keeps it.
 
 ## Leaderboard submissions
 
-Any of the three of us may submit. Agents do not. The site limits submissions (3 per 8 hours, per our log), so write
+Any of the three of us may submit. Agents do not. The team has 3 submissions per 8 hours, reset at 00:00,
+08:00 and 16:00 Taiwan time, and unused ones are lost. So write
 one line in the issue "Leaderboard submissions" before submitting, and one with the board result after. Submit verified
 commits, and keep one slot per window for the best one.
 
