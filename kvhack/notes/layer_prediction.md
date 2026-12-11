@@ -7,7 +7,8 @@ future conditional coder, never a measured saving.
 
 `kvhack/solutions/layerpredict_probe.py` is the probe; `kvhack/tests/test_layerpredict_probe.py` is its CPU
 contract. The GPU entry in the same file (generic public text only) was written and reviewed, **not run**:
-there is no measured Qwen3-8B number yet.
+there is no measured Qwen3-8B number yet. The CPU suite also runs one tiny Qwen3 collect on CPU; that proves
+the plumbing (device boundary, sampling, alignment), not the GPU path and not a Qwen3-8B R^2.
 
 ## Formula
 
@@ -81,6 +82,31 @@ does not add or remove anything from the archive.
 
 Not counted: the per-item selected-map pack, actual rANS payload bytes, any P (perplexity/quality) or
 timing evidence. The prototype has none of them, and the arithmetic above is not an archive measurement.
+
+## Fresh-review fixes
+
+- **Device ownership.** `Stats` owns CPU float64 accumulators. `Stats.add` detaches and casts at that
+  boundary, so `collect` can hand it CUDA coefficients without moving the fit or the table. A CUDA test is
+  marked skip when no GPU is present; the tiny CPU collect is explicitly not GPU proof.
+- **`per_segment` is used.** `tools.fit_basis.plan` returns `(ids, sampled_positions)`: the positions are
+  absolute in the prefilled context (its HEAD offset included), not a shortened context. `collect` filters
+  each head's selected body rows with `nsink + row in sampled_positions` before `_layer_coeffs`, and keeps
+  the packed-index map so the decoded block is read in `v10.decompress` order. `mu/s` and the KLT domain
+  stay the codec's full-body values; sampling restricts the sample, not the transform. `collect` also
+  passes `logits_to_keep=1`, and refuses a plan whose HEAD does not equal the codec's `nsink`.
+- **Conditional R^2 is labelled and fenced.** The score is only over shared selected positions. If any
+  held-out pair has rows but no fitted matrix, `run_probe` raises instead of pooling the remaining pairs
+  into an "overall" number. Every group reports `n` and coverage; `by_kind` and `by_transition` carry the
+  shared-row counts, and the report states the unscored row count/fraction separately. The missing rows'
+  Y energy is **not** measured (the probe never computes those coefficients), so no coverage-adjusted R^2
+  is invented. The stdout summary prints held-out coverage only.
+
+## Remaining uncertainty
+
+The tool measures a conditional upper bound on shared positions, not an archive. It cannot yet tell the
+actual archive bytes, P or time: the residual coder, the per-item selected-map pack and the missing-row
+fallback all need their own budget. Sparse selected maps make the conditional coverage smaller and the
+fallback larger; that trade still has to be rebudgeted. No quality claim is made.
 
 ## Termination candidates for the next (GPU) probe
 

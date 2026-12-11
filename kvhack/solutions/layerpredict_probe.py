@@ -18,6 +18,10 @@ Lambda is chosen on an inner split of the fit segments only; held-out data never
 This is a probe, not a codec.  It stores no residual, drops no coefficient and changes no archive byte: a
 high R^2 is a necessary condition for a future conditional coder and never a measured saving.
 
+Only the plan's sampled token positions are fitted and scored; the codec's mu/s and the KLT domain keep
+their full-body meaning.  R^2 is conditional on the positions selected in both layers, so it is an upper
+bound for a future coder, not a whole-codec number.
+
 CPU core: coefficients -> statistics -> ridge -> R^2 -> bytes.  ``main`` is the GPU entry (generic public
 text only, never RULER/LongBench/MRCR/official data) and is not run by this probe's unit tests.
 """
@@ -103,16 +107,39 @@ def rows_common(prev_rows, next_rows):
     """
     a, b = _rowset("prev_rows", prev_rows), _rowset("next_rows", next_rows)
     if a.numel() == 0 or b.numel() == 0:
-        z = torch.zeros(0, dtype=torch.long)
+        z = torch.zeros(0, dtype=torch.long, device=a.device)
         return z, z, z
-    common = torch.tensor(sorted(set(a.tolist()).intersection(b.tolist())), dtype=torch.long)
+    common = torch.tensor(sorted(set(a.tolist()).intersection(b.tolist())), dtype=torch.long, device=a.device)
     if common.numel() == 0:
-        z = torch.zeros(0, dtype=torch.long)
+        z = torch.zeros(0, dtype=torch.long, device=a.device)
         return common, z, z
     ia, ib = torch.searchsorted(a, common), torch.searchsorted(b, common)
     if not bool((a[ia] == common).all()) or not bool((b[ib] == common).all()):
         raise RuntimeError("row intersection lost a position")
     return common, ia, ib
+
+
+def sample_rows(kept_rows, sampled_positions, nsink):
+    """Filter a head's selected body rows to the plan's sampled token positions.
+
+    ``tools.fit_basis.plan`` returns absolute token positions in the prefilled context (its HEAD offset
+    included), while a layer's selected rows are body-relative: absolute = nsink + row.  Returns
+    ``(rows, picks)``: the kept body rows whose absolute position was sampled, and their indices into
+    ``kept_rows``.  ``picks`` is how the packed decoded block is addressed, because decompress stores the
+    kept rows in ``kept_rows`` order, not in sample order.
+    """
+    kept = _rowset("kept_rows", kept_rows)
+    sampled = torch.unique(torch.as_tensor(sampled_positions, dtype=torch.long).reshape(-1), sorted=True)
+    sampled = _rowset("sampled_positions", sampled).to(kept.device)
+    if nsink < 0:
+        raise ValueError(f"nsink must be non-negative, got {nsink}")
+    if kept.numel() == 0 or sampled.numel() == 0:
+        return kept[:0], torch.zeros(0, dtype=torch.long, device=kept.device)
+    absolute = nsink + kept
+    at = torch.searchsorted(sampled, absolute).clamp(max=sampled.numel() - 1)
+    hit = (sampled[at] == absolute) & (absolute <= sampled[-1])
+    picks = hit.nonzero().squeeze(1)
+    return kept[picks], picks
 
 
 def align_transition(prev_clean, prev_decoded, next_clean, prev_rows, next_rows):
@@ -152,7 +179,12 @@ def align_transition(prev_clean, prev_decoded, next_clean, prev_rows, next_rows)
 
 @dataclass
 class Stats:
-    """X^T X, X^T Y, Y^T Y, sum(Y) and row counts: enough for ridge and both R^2 references."""
+    """X^T X, X^T Y, Y^T Y, sum(Y) and row counts: enough for ridge and both R^2 references.
+
+    The accumulators are CPU float64 and own their storage.  ``add`` accepts coefficients on any device
+    (the GPU collector hands it CUDA tensors) and detaches/casts at this boundary, so the fit and any
+    serialized table are device-independent.
+    """
     dim: int
     g_xx: torch.Tensor = field(init=False)
     g_xy: torch.Tensor = field(init=False)
@@ -169,7 +201,8 @@ class Stats:
         x, y = _matrix("X", x, self.dim), _matrix("Y", y, self.dim)
         if x.shape[0] != y.shape[0]:
             raise ValueError(f"X has {x.shape[0]} rows, Y has {y.shape[0]}")
-        xd, yd = x.double(), y.double()
+        xd = x.detach().to(device="cpu", dtype=torch.float64)
+        yd = y.detach().to(device="cpu", dtype=torch.float64)
         self.g_xx += xd.T @ xd
         self.g_xy += xd.T @ yd
         self.g_yy += yd.T @ yd
@@ -180,6 +213,8 @@ class Stats:
     def merge(self, other):
         if other.dim != self.dim:
             raise ValueError(f"cannot merge dim {other.dim} into {self.dim}")
+        if other.g_xx.device.type != "cpu" or other.g_xx.dtype != torch.float64:
+            raise ValueError("stats accumulators must be CPU float64")
         self.g_xx += other.g_xx
         self.g_xy += other.g_xy
         self.g_yy += other.g_yy
@@ -445,27 +480,52 @@ def _quantiles(values):
             "max": vals[-1], "mean": sum(vals) / len(vals)}
 
 
-def _pool(rows):
+def _coverage_fields(rows, coverage):
+    """Shared-row counts for the (transition, head) pairs a group of rows covers; K and V share the rows."""
+    if not coverage:
+        return {"n_common": 0, "n_target": 0, "coverage": None, "unscored_rows": 0, "unscored_fraction": None}
+    keys = {(r["transition"], r["head"]) for r in rows}
+    common = sum(coverage[k][0] for k in keys if k in coverage)
+    target = sum(coverage[k][1] for k in keys if k in coverage)
+    return {"n_common": common, "n_target": target,
+            "coverage": None if target == 0 else common / target,
+            "unscored_rows": target - common,
+            "unscored_fraction": None if target == 0 else 1 - common / target}
+
+
+def _pool(rows, coverage=None):
     e = sum(r["e"] for r in rows)
     denom = sum(r["denom"] for r in rows)
     denom_c = sum(r["denom_centered"] for r in rows)
-    return {"pairs": len(rows), "n": sum(r["n"] for r in rows), "e": e, "denom": denom,
-            "denom_centered": denom_c,
-            "r2": None if denom <= 0 else 1 - e / denom,
-            "r2_centered": None if denom_c <= 0 else 1 - e / denom_c}
-
-
-def summarise(rows):
-    """Energy-weighted totals per kind plus the per-pair R^2 quantiles (layer/head spread, not a mean)."""
-    out = {"overall": _pool(rows), "by_kind": {}, "quantiles": {}}
-    for j, kind in enumerate(KINDS):
-        sub = [r for r in rows if r["kind"] == kind]
-        out["by_kind"][kind] = _pool(sub)
-        out["quantiles"][kind] = _quantiles([r["r2"] for r in sub])
+    out = {"pairs": len(rows), "n": sum(r["n"] for r in rows), "e": e, "denom": denom,
+           "denom_centered": denom_c,
+           "r2": None if denom <= 0 else 1 - e / denom,
+           "r2_centered": None if denom_c <= 0 else 1 - e / denom_c}
+    if coverage is not None:
+        out.update(_coverage_fields(rows, coverage))
     return out
 
 
-def evaluate(table, hold):
+def summarise(rows, coverage=None):
+    """Energy-weighted totals per kind and per transition plus the per-pair R^2 quantiles.
+
+    Every group carries ``n`` and the shared-row coverage, so a conditional R^2 cannot be read as a
+    whole-codec number.  The quantiles show the layer/head spread; they are not a mean of R^2.
+    """
+    out = {"overall": _pool(rows, coverage), "by_kind": {}, "by_transition": {}, "quantiles": {}}
+    for j, kind in enumerate(KINDS):
+        sub = [r for r in rows if r["kind"] == kind]
+        out["by_kind"][kind] = _pool(sub, coverage)
+        out["quantiles"][kind] = _quantiles([r["r2"] for r in sub])
+    for t in sorted({r["transition"] for r in rows}):
+        sub = [r for r in rows if r["transition"] == t]
+        out["by_transition"][str(t)] = {kind: _pool([r for r in sub if r["kind"] == kind], coverage)
+                                        for kind in KINDS}
+        out["by_transition"][str(t)]["coverage"] = _coverage_fields(sub, coverage)
+    return out
+
+
+def evaluate(table, hold, coverage=None):
     """Score every held-out pair with the stored table; pairs without a matrix are counted, not dropped."""
     idx = table_index(table)
     weights = table_weights(table)
@@ -478,17 +538,23 @@ def evaluate(table, hold):
             missing += 1
             continue
         s = r2_stats(st, weights[idx[k]])
-        rows.append({"transition": int(k[0]), "kind": KINDS[k[1]], "head": int(k[2]), "n": s["n"],
-                     "e": s["e"], "denom": s["denom"], "denom_centered": s["denom_centered"],
-                     "r2": s["r2"], "r2_centered": s["r2_centered"],
-                     "lambda": table["lambda"][idx[k]]})
+        row = {"transition": int(k[0]), "kind": KINDS[k[1]], "head": int(k[2]), "n": s["n"],
+               "e": s["e"], "denom": s["denom"], "denom_centered": s["denom_centered"],
+               "r2": s["r2"], "r2_centered": s["r2_centered"],
+               "lambda": table["lambda"][idx[k]]}
+        if coverage is not None:
+            c = coverage.get((int(k[0]), int(k[2])))
+            row["n_target"] = None if c is None else c[1]
+            row["coverage"] = None if not c or c[1] == 0 else c[0] / c[1]
+        rows.append(row)
     return rows, missing
 
 
 def coverage_summary(coverage):
     """Shared-row fraction: |selected in both layers| / |selected in the target layer|."""
     if not coverage:
-        return {"overall": {"n_common": 0, "n_target": 0, "fraction": None}, "by_transition": {}}
+        return {"overall": {"n_common": 0, "n_target": 0, "fraction": None,
+                            "unscored_rows": 0, "unscored_fraction": None}, "by_transition": {}}
     common = sum(v[0] for v in coverage.values())
     target = sum(v[1] for v in coverage.values())
     by_t = {}
@@ -496,15 +562,23 @@ def coverage_summary(coverage):
         a, b = by_t.get(l, (0, 0))
         by_t[l] = (a + c, b + t)
     return {"overall": {"n_common": common, "n_target": target,
-                        "fraction": None if target == 0 else common / target},
+                        "fraction": None if target == 0 else common / target,
+                        "unscored_rows": target - common,
+                        "unscored_fraction": None if target == 0 else 1 - common / target},
             "by_transition": {str(l): {"n_common": c, "n_target": t,
-                                       "fraction": None if t == 0 else c / t}
+                                       "fraction": None if t == 0 else c / t,
+                                       "unscored_rows": t - c,
+                                       "unscored_fraction": None if t == 0 else 1 - c / t}
                               for l, (c, t) in sorted(by_t.items())}}
 
 
 def run_probe(fit_a, fit_b, hold, *, dim, layers, heads, dtype="float16", coverage=None,
               protocol=None, rho_grid=DEFAULT_RHO, variants=("clean", "decoded")):
-    """Whole CPU scoring path: lambda on the inner fit split, W on all fit segments, R^2 on held-out only."""
+    """Whole CPU scoring path: lambda on the inner fit split, W on all fit segments, R^2 on held-out only.
+
+    ``coverage`` is the held-out ``{(transition, head): (n_common, n_target)}`` map; the fit coverage would
+    describe a different population.  A held-out pair with rows but no fitted matrix is a hard error.
+    """
     fit_all = {v: merge_stats(variant_stats(fit_a, v), variant_stats(fit_b, v)) for v in variants}
 
     lam, tables, sections, missing = {}, {}, {}, {}
@@ -512,8 +586,11 @@ def run_probe(fit_a, fit_b, hold, *, dim, layers, heads, dtype="float16", covera
         lam[variant] = select_lambda(variant_stats(fit_a, variant), variant_stats(fit_b, variant), rho_grid)
         rho = {kind: lam[variant][kind]["rho"] for kind in KINDS}
         tables[variant] = fit_table(fit_all[variant], rho, dtype)
-        rows, miss = evaluate(tables[variant], variant_stats(hold, variant))
-        sections[variant] = {"summary": summarise(rows), "pairs": rows}
+        rows, miss = evaluate(tables[variant], variant_stats(hold, variant), coverage)
+        if miss:
+            raise ValueError(f"{variant}: {miss} held-out pairs have rows but no fitted matrix; fit and "
+                             "held-out selected maps differ, and an overall R2 would silently drop them")
+        sections[variant] = {"summary": summarise(rows, coverage), "pairs": rows}
         missing[variant] = miss
     cross = {}
     if len(variants) > 1:
@@ -521,16 +598,24 @@ def run_probe(fit_a, fit_b, hold, *, dim, layers, heads, dtype="float16", covera
             for eval_v in variants:
                 if fit_v == eval_v:
                     continue
-                rows, _ = evaluate(tables[fit_v], variant_stats(hold, eval_v))
-                cross[f"fit_{fit_v}_eval_{eval_v}"] = summarise(rows)
+                rows, _ = evaluate(tables[fit_v], variant_stats(hold, eval_v), coverage)
+                cross[f"fit_{fit_v}_eval_{eval_v}"] = summarise(rows, coverage)
+    cov = coverage_summary(coverage or {})
     report = {
         "criteria": "CPU only; no GPU preregistered",
-        "claim": "redundancy probe only: no residual is stored, no coefficient dropped, no byte saving measured",
+        "claim": "conditional redundancy on shared selected positions only: no residual is stored, no "
+                 "coefficient is dropped and no whole-codec saving is measured",
         "data": protocol or "none (CPU core, synthetic statistics)",
         "r2_measured": protocol is not None,
+        "conditional": True,
+        "r2_scope": "shared selected positions only: a conditional upper bound for a future coder, never a "
+                    "whole-codec saving",
         "r2_semantics": dict(R2_SEMANTICS),
         "lambda": lam,
-        "coverage": coverage_summary(coverage or {}),
+        "coverage": cov,
+        "unscored": {"rows": cov["overall"]["unscored_rows"],
+                     "fraction": cov["overall"]["unscored_fraction"], "y_energy": None,
+                     "note": "missing-row Y energy is not measured: the probe never computes those coefficients"},
         "variants": sections,
         "cross_variant": cross,
         "pairs_without_matrix": missing,
@@ -538,6 +623,7 @@ def run_probe(fit_a, fit_b, hold, *, dim, layers, heads, dtype="float16", covera
         "unresolved": [
             "selected maps differ per layer: X exists only on the shared token positions (coverage above)",
             "the probe is oracle-free in W but the future coder still has to carry or predict the target map",
+            "sparse selected maps and the missing-row fallback still need their own byte budget",
             "no per-item map pack, rANS payload, P or timing was measured",
         ],
         "unmeasured": ["per-item selected-map pack", "rANS payload bytes", "P", "timing",
@@ -568,30 +654,44 @@ def _load_model(model_id, revision):
     return model, tok
 
 
-def _layer_coeffs(v10, raw, decoded, mu, scale, basis, rows, nsink, cos, sin):
-    """Per kind/head clean and decoded KLT coefficients in the selected rows' order."""
+def _layer_coeffs(v10, raw, decoded, mu, scale, basis, rows, packed, nsink, cos, sin):
+    """Per kind/head clean and decoded KLT coefficients for the chosen rows.
+
+    ``rows[h]`` are body-relative selected positions; ``packed[h]`` are their indices into the layer's full
+    kept-row list, the order ``v10.decompress`` packs after the sinks.  Sampling therefore changes which
+    rows are scored without changing the codec's mu/s or the KLT domain.
+    """
     out = {"clean": [[None] * len(rows) for _ in KINDS], "decoded": [[None] * len(rows) for _ in KINDS]}
     for j in range(len(KINDS)):
-        for h, r in enumerate(rows):
+        for h, (r, p) in enumerate(zip(rows, packed)):
+            r, p = _rowset("rows", r), _rowset("packed", p)
+            if r.numel() != p.numel():
+                raise ValueError(f"kind {KINDS[j]} head {h}: {r.numel()} rows but {p.numel()} packed picks")
+            if p.numel() and int(p.max()) >= decoded[j].shape[1] - nsink:
+                raise ValueError(f"kind {KINDS[j]} head {h}: packed pick beyond the decoded block")
             pos = nsink + r
             clean = raw[j][r, h]  # [rows, dim], post-RoPE for K
-            packed = decoded[j][h, nsink:nsink + r.numel()]  # decompress packs kept rows after the sinks
-            if packed.shape[0] != r.numel():
-                raise ValueError(f"decoded layer kept {packed.shape[0]} rows, the mask says {r.numel()}")
+            packed_rows = decoded[j][h, nsink + p]  # decompress packs kept rows after the sinks
             if j == 0:
                 clean = v10.rope(clean, cos[pos, 0], sin[pos, 0], inverse=True)
-                packed = v10.rope(packed, cos[pos, 0], sin[pos, 0], inverse=True)
+                packed_rows = v10.rope(packed_rows, cos[pos, 0], sin[pos, 0], inverse=True)
             out["clean"][j][h] = kl_coeffs(clean, mu[j, h], scale[j, h], basis[j, h], "clean")
-            out["decoded"][j][h] = kl_coeffs(packed, mu[j, h], scale[j, h], basis[j, h], "decoded")
+            out["decoded"][j][h] = kl_coeffs(packed_rows, mu[j, h], scale[j, h], basis[j, h], "decoded")
     return out
 
 
 @torch.no_grad()
-def collect(model, comp, segments, assets_path, layer_step=1, hold_every=5, variants=("clean", "decoded")):
+def collect(model, comp, segments, assets_path, layer_step=1, hold_every=5, head=4,
+            variants=("clean", "decoded")):
     """One pass over generic contexts: prefill, h20c compress/decompress, aligned coefficient statistics.
 
-    Returns ``(fit_a, fit_b, hold, coverage_a, coverage_b, coverage_hold, meta)``.  Fit segments alternate
-    between the inner-fit and inner-validation halves; every ``hold_every``-th segment is held out whole.
+    ``segments`` are ``(ids, sampled_positions)`` as ``tools.fit_basis.plan`` returns them.  The second
+    element is a set of absolute token positions, not a shortened context: the prefill still uses every
+    token, and only the selected body rows at ``nsink + row in sampled_positions`` are fitted/scored.  The
+    codec's mu/s and the KLT domain keep their full-body meaning, so sampling restricts the sample, not the
+    transform.  Returns ``(fit_a, fit_b, hold, coverage_a, coverage_b, coverage_hold, meta)``.  Fit
+    segments alternate between the inner-fit and inner-validation halves; every ``hold_every``-th segment
+    is held out whole.
     """
     from transformers import DynamicCache
     v10 = _import_v10()
@@ -601,7 +701,7 @@ def collect(model, comp, segments, assets_path, layer_step=1, hold_every=5, vari
     layers, heads, dim = basis.shape[0], basis.shape[2], basis.shape[3]
     fit_a, fit_b, hold = {}, {}, {}
     cov_a, cov_b, cov_h = {}, {}, {}
-    for seg, (ids, _sampled) in enumerate(segments):
+    for seg, (ids, sampled) in enumerate(segments):
         # Score each slot in the pre-hook, as the judge does in the attention forward: no 36-layer copy of
         # the hidden states has to stay alive until the prefill ends.
         hooks = [layer.self_attn.register_forward_pre_hook(
@@ -610,7 +710,8 @@ def collect(model, comp, segments, assets_path, layer_step=1, hold_every=5, vari
             for li, layer in enumerate(model.model.layers)]
         cache = DynamicCache()
         try:
-            model(input_ids=torch.tensor([ids], device=dev), past_key_values=cache, use_cache=True)
+            model(input_ids=torch.tensor([ids], device=dev), past_key_values=cache, use_cache=True,
+                  logits_to_keep=1)
         finally:
             for h in hooks:
                 h.remove()
@@ -620,9 +721,17 @@ def collect(model, comp, segments, assets_path, layer_step=1, hold_every=5, vari
             raise ValueError("the probe targets the head-unit h20c basis; this object is layer-unit")
         decoded = comp.decompress(c)
         n, nsink = c["n"], c["nsink"]
+        if head != nsink:
+            raise ValueError(f"the plan samples from token {head}, but this codec's sinks are {nsink}; "
+                             "the sampled positions would not line up with body-relative rows")
         nbody = n - nsink
         mask = v10.unpack_mask(c["mask"], layers * heads, nbody).view(layers, heads, nbody)
-        rows = [[mask[l, h].nonzero().squeeze(1) for h in range(heads)] for l in range(layers)]
+        kept = [[mask[l, h].nonzero().squeeze(1) for h in range(heads)] for l in range(layers)]
+        rows, packed = [], []
+        for l in range(layers):
+            picked = [sample_rows(kept[l][h], sampled, nsink) for h in range(heads)]
+            rows.append([r for r, _ in picked])
+            packed.append([p for _, p in picked])
         cos, sin = v10.rope_cos_sin(n, dim, dev)
         raw = [(layer[0][0].transpose(0, 1), layer[1][0].transpose(0, 1)) for layer in kv]  # bf16, [n, H, d]
         dec = [(layer[0][0], layer[1][0]) for layer in decoded]
@@ -631,7 +740,7 @@ def collect(model, comp, segments, assets_path, layer_step=1, hold_every=5, vari
         def at(l):
             if l not in coeffs:
                 coeffs[l] = _layer_coeffs(v10, raw[l], dec[l], c["mu"][l].float(), c["s"][l].float(),
-                                          basis[l], rows[l], nsink, cos, sin)
+                                          basis[l], rows[l], packed[l], nsink, cos, sin)
             return coeffs[l]
 
         transitions = list(range(0, layers - 1, layer_step))
@@ -649,7 +758,9 @@ def collect(model, comp, segments, assets_path, layer_step=1, hold_every=5, vari
                 del coeffs[k]
         del cache, kv, decoded, raw, dec, coeffs, mask
     meta = {"layers": layers, "heads": heads, "dim": dim, "segments": len(segments),
-            "layer_step": layer_step, "keep": comp.keep, "step": list(comp.step), "tailstep": comp.tailstep,
+            "layer_step": layer_step, "head": head,
+            "sampled_per_segment": int(torch.as_tensor(segments[0][1]).numel()) if segments else 0,
+            "keep": comp.keep, "step": list(comp.step), "tailstep": comp.tailstep,
             "assets": os.path.basename(assets_path)}
     return fit_a, fit_b, hold, cov_a, cov_b, cov_h, meta
 
@@ -662,7 +773,8 @@ def main(argv=None):
     ap.add_argument("--model", default="Qwen/Qwen3-8B")
     ap.add_argument("--revision", default="b968826d9c46dd6066d109eabc6255188de91218")
     ap.add_argument("--segments", type=int, default=40)
-    ap.add_argument("--per-segment", type=int, default=1024)
+    ap.add_argument("--per-segment", type=int, default=1024,
+                    help="sampled token positions per segment, not a shortened prefill length")
     ap.add_argument("--layer-step", type=int, default=4)
     ap.add_argument("--hold-every", type=int, default=5)
     ap.add_argument("--dtype", default="float16", choices=("float16", "int8"))
@@ -673,7 +785,7 @@ def main(argv=None):
         raise SystemExit("--assets or KVH_ASSETS must name the v10 assets.pt")
     os.environ["KVH_ASSETS"] = args.assets
     from solutions.v10 import KVCompressor
-    from tools.fit_basis import plan
+    from tools.fit_basis import HEAD, plan
 
     model, tok = _load_model(args.model, args.revision)
     segs = plan(tok, args.segments, args.per_segment, args.seed)
@@ -682,19 +794,20 @@ def main(argv=None):
     variants = ("clean", "decoded") if args.mode == "both" else (args.mode,)
     comp = KVCompressor(model, tok)
     fit_a, fit_b, hold, cov_a, cov_b, cov_h, meta = collect(
-        model, comp, segs, args.assets, args.layer_step, args.hold_every, variants)
+        model, comp, segs, args.assets, args.layer_step, args.hold_every, HEAD, variants)
     protocol = dict(meta, model=args.model, revision=args.revision, hold_every=args.hold_every,
                     mode=args.mode, seed=args.seed,
                     corpus="Salesforce/wikitext + fineweb-edu + ultrachat-200k via tools/fit_basis.plan",
                     env={k: os.environ.get(k) for k in ("KVH_KEEP", "KVH_STEP_K", "KVH_STEP_V")})
+    # Only the held-out coverage describes the scored rows; fit coverage would mix two populations.
     report = run_probe(fit_a, fit_b, hold, dim=meta["dim"], layers=meta["layers"], heads=meta["heads"],
-                       dtype=args.dtype, coverage=merge_coverage(cov_a, cov_b, cov_h),
-                       protocol=protocol, variants=variants)
-    report["held_out_coverage"] = coverage_summary(cov_h)
+                       dtype=args.dtype, coverage=cov_h, protocol=protocol, variants=variants)
     Path(args.out).write_text(json.dumps(report, indent=1))
     r2 = {v: report["variants"][v]["summary"]["overall"]["r2"] for v in variants}
-    print(f"wrote {args.out}: coverage {report['coverage']['overall']['fraction']}, "
-          + ", ".join(f"{v} R2 {r2[v] if r2[v] is None else round(r2[v], 4)}" for v in variants))
+    held = report["coverage"]["overall"]
+    print(f"wrote {args.out}: held-out coverage {held['fraction']} "
+          f"({held['n_common']}/{held['n_target']} shared rows, {held['unscored_rows']} unscored), "
+          + ", ".join(f"{v} conditional R2 {r2[v] if r2[v] is None else round(r2[v], 4)}" for v in variants))
     return report
 
 

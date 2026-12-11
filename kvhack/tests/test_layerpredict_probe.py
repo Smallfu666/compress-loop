@@ -49,8 +49,7 @@ def _run(quant=0.25, fit_seeds=(1, 2), hold_seeds=(3, 4), **kw):
     fit_a, cov_a = _fit(_pairs(fit_seeds[0], quant), **kw)
     fit_b, cov_b = _fit(_pairs(fit_seeds[1], quant), **kw)
     hold, cov_h = _fit(*(_pairs(s, quant) for s in hold_seeds), **kw)
-    report = lp.run_probe(fit_a, fit_b, hold, dim=D, layers=2, heads=H,
-                          coverage=lp.merge_coverage(cov_a, cov_b, cov_h), **kw)
+    report = lp.run_probe(fit_a, fit_b, hold, dim=D, layers=2, heads=H, coverage=cov_h, **kw)
     return report, (fit_a, fit_b, hold)
 
 
@@ -166,8 +165,8 @@ def test_energy_weighting_is_pooled_not_a_pair_mean():
     small = 0.1 * torch.randn(8, 4, generator=g)
     a = lp.Stats(4).add(big, big)  # r2 = 1, large energy
     b = lp.Stats(4).add(torch.zeros_like(small), small)  # r2 = 0, small energy
-    rows = [{"kind": "K", "n": a.n, **lp.r2_stats(a, torch.eye(4))},
-            {"kind": "K", "n": b.n, **lp.r2_stats(b, torch.zeros(4, 4))}]
+    rows = [{"kind": "K", "transition": 0, "head": 0, "n": a.n, **lp.r2_stats(a, torch.eye(4))},
+            {"kind": "K", "transition": 0, "head": 0, "n": b.n, **lp.r2_stats(b, torch.zeros(4, 4))}]
     summary = lp.summarise(rows)
     assert summary["overall"]["r2"] > 0.999
     assert summary["quantiles"]["K"]["mean"] == 0.5
@@ -241,7 +240,9 @@ def test_report_names_the_probe_and_its_unmeasured_parts():
     report, _ = _run()
     assert report["criteria"] == "CPU only; no GPU preregistered"
     assert report["r2_measured"] is False and report["unmeasured"]
-    assert "necessary" not in report["claim"] and "byte saving" in report["claim"]
+    assert "conditional" in report["claim"] and "whole-codec saving" in report["claim"]
+    assert report["conditional"] is True and "shared selected positions" in report["r2_scope"]
+    assert report["unscored"]["y_energy"] is None
     for variant in ("clean", "decoded"):
         pair = report["variants"][variant]["pairs"][0]
         assert {"n", "e", "denom", "r2", "lambda"} <= set(pair)
@@ -276,7 +277,8 @@ def test_decoded_cache_path_uses_the_packed_tensor_and_real_rope():
                 kept = kept - 1.0
             t[h, nsink:nsink + r.numel()] = kept
         dec.append(t)
-    out = lp._layer_coeffs(v10, raw, tuple(dec), mu, scale, basis, rows, nsink, cos, sin)
+    picks = [torch.arange(r.numel()) for r in rows]  # the packed block holds kept rows in order
+    out = lp._layer_coeffs(v10, raw, tuple(dec), mu, scale, basis, rows, picks, nsink, cos, sin)
     for kind in (0, 1):
         for h, r in enumerate(rows):
             clean = raw[kind][r, h]
@@ -287,3 +289,117 @@ def test_decoded_cache_path_uses_the_packed_tensor_and_real_rope():
             assert not torch.allclose(got, out["clean"][kind][h])
             delta = got - out["clean"][kind][h]
             assert torch.allclose(delta, torch.full_like(delta, 1.0 if kind == 0 else -1.0), atol=1e-5)
+
+
+def test_stats_detach_to_cpu_float64():
+    g = torch.Generator().manual_seed(2)
+    x = torch.randn(D, 6, generator=g).t()  # [6, D], non-contiguous
+    x.requires_grad_(True)
+    y = torch.randn(6, D, generator=g)
+    st = lp.Stats(D).add(x, y)
+    assert st.g_xx.device.type == "cpu" and st.g_xx.dtype == torch.float64
+    assert st.g_xy.device.type == "cpu" and st.sum_y.dtype == torch.float64
+    xd = x.detach().double()
+    assert torch.allclose(st.g_xx, xd.T @ xd) and torch.allclose(st.g_xy, xd.T @ y.double())
+    assert st.n == 6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA; the CPU suite does not prove the GPU path")
+def test_stats_accepts_cuda_and_keeps_cpu_accumulators():
+    x = torch.randn(6, D, device="cuda")
+    y = torch.randn(6, D, device="cuda")
+    st = lp.Stats(D).add(x, y)
+    assert st.g_xx.device.type == "cpu" and st.g_xx.dtype == torch.float64
+    xd = x.detach().double().cpu()
+    assert torch.allclose(st.g_xx, xd.T @ xd)
+    assert torch.allclose(st.g_xy, xd.T @ y.detach().double().cpu())
+
+
+def test_sample_rows_applies_the_head_offset_and_returns_packed_picks():
+    kept = torch.tensor([0, 2, 4, 6])
+    sampled = torch.tensor([10, 4, 14, 6])  # absolute positions, unsorted as plan returns them
+    rows, picks = lp.sample_rows(kept, sampled, nsink=4)
+    assert rows.tolist() == [0, 2, 6]  # absolute 4, 6, 10
+    assert picks.tolist() == [0, 1, 3]  # indices into kept, for the packed decoded block
+    rows2, picks2 = lp.sample_rows(kept, torch.tensor([4, 8]), nsink=4)
+    assert rows2.tolist() == [0, 4] and picks2.tolist() == [0, 2]  # absolute 4 and 8
+    assert lp.sample_rows(kept, [], nsink=4)[0].numel() == 0
+    with pytest.raises(ValueError):
+        lp.sample_rows(kept, sampled, nsink=-1)
+
+
+def test_per_kind_and_transition_expose_n_and_coverage():
+    pairs = _pairs(5)
+    stats = {}
+    for (j, h), p in pairs.items():
+        for variant in ("clean", "decoded"):
+            x, y = p[variant]
+            stats.setdefault((0, j, h), {}).setdefault(variant, lp.Stats(D)).add(x[:3], y[:3])
+    cov = {(0, h): [3, 8] for h in range(H)}
+    report = lp.run_probe(stats, copy.deepcopy(stats), copy.deepcopy(stats), dim=D, layers=2, heads=H,
+                          coverage=cov)
+    summary = report["variants"]["clean"]["summary"]
+    assert summary["overall"]["n"] == 3 * 2 * H
+    for kind in lp.KINDS:
+        assert summary["by_kind"][kind]["n"] == 3 * H
+        assert summary["by_kind"][kind]["coverage"] == pytest.approx(3 / 8)
+        assert summary["by_kind"][kind]["unscored_rows"] == 5 * H
+        assert summary["by_transition"]["0"][kind]["n"] == 3 * H
+    assert summary["by_transition"]["0"]["coverage"]["n_target"] == 8 * H
+    pair = summary["pairs"][0] if "pairs" in summary else report["variants"]["clean"]["pairs"][0]
+    assert pair["n_target"] == 8 and pair["coverage"] == pytest.approx(3 / 8)
+    assert report["coverage"]["overall"]["unscored_rows"] == 5 * H
+    assert report["unscored"] == {"rows": 5 * H, "fraction": pytest.approx(5 / 8), "y_energy": None,
+                                  "note": report["unscored"]["note"]}
+
+
+def test_a_held_out_pair_without_a_matrix_fails_loudly():
+    fit_a, _ = _fit(_pairs(1))
+    fit_a = {k: v for k, v in fit_a.items() if k[2] == 0}  # head 1 never entered the fit
+    hold, cov = _fit(_pairs(2))
+    with pytest.raises(ValueError, match="no fitted matrix"):
+        lp.run_probe(fit_a, copy.deepcopy(fit_a), hold, dim=D, layers=2, heads=H, coverage=cov)
+
+
+def test_tiny_cpu_collect_smoke(monkeypatch, tmp_path):
+    """A real collect on a tiny Qwen3 on CPU. It proves the CPU plumbing, not the GPU path or a Qwen3-8B R2."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    import solutions.v10 as v10
+
+    layers, heads, d, hidden = 2, 2, 4, 8
+    cfg = Qwen3Config(vocab_size=32, hidden_size=hidden, intermediate_size=16, num_hidden_layers=layers,
+                      num_attention_heads=2, num_key_value_heads=heads, head_dim=d,
+                      max_position_embeddings=64, rope_theta=1e6, tie_word_embeddings=True)
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(cfg).eval()
+    assets = dict(w=torch.randn(layers, heads, hidden), b=torch.zeros(layers, heads),
+                  q=torch.randint(-3, 4, (layers, 2, heads, d, d), dtype=torch.int8),
+                  scale=torch.ones(layers, 2, heads, d), var=torch.ones(layers, 2, heads, d), unit="head")
+    path = tmp_path / "assets.pt"
+    torch.save(assets, path)
+    for key, value in dict(KVH_ASSETS=str(path), KVH_KEEP="0.5", KVH_STEP_K="1.0", KVH_STEP_V="1.5",
+                           KVH_TAILSTEP="0.5").items():
+        monkeypatch.setenv(key, value)
+    for key in ("KVH_SHRINK", "KVH_ROWNORM", "KVH_RND", "KVH_LOG"):
+        monkeypatch.delenv(key, raising=False)
+    comp = v10.KVCompressor(model, None)
+    n, sampled = 32, torch.tensor([4, 6, 8, 10, 12, 14, 16, 18])
+    g = torch.Generator().manual_seed(1)
+    segs = [(torch.randint(0, cfg.vocab_size, (n,), generator=g).tolist(), sampled) for _ in range(4)]
+    fit_a, fit_b, hold, cov_a, cov_b, cov_h, meta = lp.collect(
+        model, comp, segs, str(path), layer_step=1, hold_every=4, head=4)
+    assert meta["layers"] == layers and meta["sampled_per_segment"] == 8
+    assert fit_a and fit_b and hold
+    # the 8 sampled positions, not the full 28-token body, decide the scored rows
+    assert cov_h[(0, 0)] == [8, 8]
+    assert all(st["decoded"].n == 8 for st in hold.values())
+    assert any(not torch.equal(st["clean"].g_xx, st["decoded"].g_xx) for st in hold.values())
+    report = lp.run_probe(fit_a, fit_b, hold, dim=meta["dim"], layers=meta["layers"], heads=meta["heads"],
+                          coverage=cov_h)
+    assert report["conditional"] is True and report["pairs_without_matrix"] == {"clean": 0, "decoded": 0}
+    assert report["coverage"]["overall"]["n_target"] == 8 * heads
+    assert report["variants"]["clean"]["summary"]["overall"]["n"] == 8 * heads * 2
+    # a plan that samples from a different offset than the codec's sinks must not be silently accepted
+    with pytest.raises(ValueError, match="sinks"):
+        lp.collect(model, comp, segs[:1], str(path), head=3)
