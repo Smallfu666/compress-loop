@@ -140,7 +140,7 @@ Per item, against every reference (best wins):
 - `difflib`: `difflib.SequenceMatcher(None, pred, ref, autojunk=False).ratio()`.
 - `judge`: the harness's own `score()` (lowercase containment for `qa*`/`lb_*`, hit fraction otherwise), kept
   so a bench2 row can be compared with a harness row.
-- `mrcr`: 0 unless `random_string_to_prepend` is present and appears in the prediction, then the ratio to the
+- `mrcr`: 0 unless `random_string_to_prepend` is present and the prediction starts with it; then, without it, the ratio to the
   answer. A colleague's MRCR file is read as-is (`task` starting with `mrcr_`, same item fields).
 
 The summary prints P per dataset and overall for each of the three scores,

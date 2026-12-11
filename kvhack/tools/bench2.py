@@ -84,10 +84,11 @@ def score_row(pred, answers):
 
 
 def mrcr_score(pred, answers, prefix):
-    """Original MRCR form: 0 unless the prediction carries the requested random string, else the ratio to the answer."""
-    if not prefix or prefix not in pred:
+    """openai/mrcr's grade(): 0 unless the prediction starts with the requested string, which is then not scored."""
+    if not prefix or not pred.startswith(prefix):
         return 0.0
-    return max(difflib_ratio(pred, a) for a in answers)
+    body = pred.removeprefix(prefix)
+    return max(difflib.SequenceMatcher(None, body, a.removeprefix(prefix)).ratio() for a in answers)
 
 
 def attach_hashes(rows):

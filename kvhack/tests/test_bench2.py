@@ -130,10 +130,10 @@ class ScoringTest(unittest.TestCase):
             bench2.score_row("Paris", [])
 
     def test_mrcr_score_needs_the_prefix(self):
-        self.assertEqual(bench2.mrcr_score("ABC123", ["ABC123"], "ABC123"), 1.0)
-        self.assertEqual(bench2.mrcr_score("the code is XYZ", ["ABC123"], "ABC123"), 0.0)
-        self.assertEqual(bench2.mrcr_score("the code is ABC123", ["ABC123"], ""), 0.0)
-        self.assertLess(bench2.mrcr_score("prefix ABC123 and more", ["ABC123"], "ABC123"), 1.0)
+        self.assertEqual(bench2.mrcr_score("ABC123a poem", ["ABC123a poem"], "ABC123"), 1.0)
+        self.assertEqual(bench2.mrcr_score("Here: ABC123a poem", ["ABC123a poem"], "ABC123"), 0.0)
+        self.assertEqual(bench2.mrcr_score("ABC123a poem", ["ABC123a poem"], ""), 0.0)
+        self.assertEqual(bench2.mrcr_score("ABC123xyz", ["ABC123qqq"], "ABC123"), 0.0)
 
 
 class BaselineTest(unittest.TestCase):
