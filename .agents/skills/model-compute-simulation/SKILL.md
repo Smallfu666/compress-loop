@@ -54,7 +54,7 @@ Current SGLang `detailed_annotations` can emit `c_` (context) and `g_`
 `sqsk=ΣNq·Nkv`. Verify/draft `Nq` includes speculative width. Mixed batches
 emit both groups; replacing this distribution with average lengths loses
 attention work. Use these values to audit shapes manually against
-[source contracts](../../docs/upstream-source-contracts.md). The simulator
+the upstream source contracts. The simulator
 still accepts a homogeneous B/S shape and does not parse these suffixes or
 model arbitrary sparse attention from their sums.
 
@@ -71,7 +71,7 @@ when assigning kernel names to attention, shared experts, routing or mHC.
 Resolve the model name and load its configuration parameters:
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py "<model name>" --list-models
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py "<model name>" --list-models
 ```
 
 The script resolves the model name against `references/model-config-index.json`, which stores public HuggingFace config parameters (hidden_size, num_experts, MLA ranks, etc.).
@@ -83,7 +83,7 @@ If the model is not indexed, tell the user to provide a `config.json` path or re
 Run the simulator with batch size, sequence length, and parallelism configuration:
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
   --batch-size 1 --seq-len 1 \
   --tp 8 --dp 1 --ep 8 \
   --gpu b200 --dtype bf16
@@ -109,7 +109,7 @@ For **prefill**: use `--seq-len <prompt_length>`.
 Provide the measured forward-pass latency to compute MFU:
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
   --batch-size 1 --seq-len 1 \
   --tp 8 --dp 1 --ep 8 \
   --gpu b200 --dtype bf16 \
@@ -144,7 +144,7 @@ kernel-level MFU analysis. This preserves every kernel row from the compute
 flow and adds FLOPs/MFU columns.
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
   --batch-size 1 --seq-len 8192 \
   --tp 8 --dp 1 --ep 8 \
   --gpu b200 --dtype bf16 \
@@ -185,7 +185,7 @@ Same input as `--kernel-flow` but outputs an **operator-level** summary table
 (aggregated by operator, not per-kernel). Use when you want a compact view.
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
   --batch-size 1 --seq-len 8192 \
   --tp 8 --dp 1 --ep 8 \
   --gpu b200 --dtype bf16 \
@@ -197,7 +197,7 @@ python3 skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen
 Use a hand-aggregated category map only when per-kernel detail is unavailable:
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py "Qwen3-235B-A22B" \
   --batch-size 1 --seq-len 8192 \
   --tp 8 --dp 1 --ep 8 \
   --gpu b200 --dtype bf16 \
@@ -240,19 +240,19 @@ Output includes:
 List known model IDs:
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py --list-models
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py --list-models
 ```
 
 List known GPU types:
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py --list-gpus
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py --list-gpus
 ```
 
 Emit JSON for automation:
 
 ```bash
-python3 skills/model-compute-simulation/scripts/model_compute_simulator.py "GLM-5" --format json
+python3 .agents/skills/model-compute-simulation/scripts/model_compute_simulator.py "GLM-5" --format json
 ```
 
 ## Reporting Checklist
@@ -282,11 +282,11 @@ Use `scripts/extract_compute_flow_from_trace.py` to extract the real operator se
 
 ```bash
 # Extract compute flow from a trace
-python3 skills/model-compute-simulation/scripts/extract_compute_flow_from_trace.py \
+python3 .agents/skills/model-compute-simulation/scripts/extract_compute_flow_from_trace.py \
   --input /path/to/trace.json.gz --format text
 
 # Compare trace against static template
-python3 skills/model-compute-simulation/scripts/extract_compute_flow_from_trace.py \
+python3 .agents/skills/model-compute-simulation/scripts/extract_compute_flow_from_trace.py \
   --input /path/to/trace.json.gz \
   --compare qwen3-235b-a22b \
   --batch-size 1 --seq-len 1 --tp 8 --ep 8

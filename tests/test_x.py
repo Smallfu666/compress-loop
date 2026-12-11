@@ -496,3 +496,27 @@ def test_the_measure_key_sees_the_task_files_that_really_run(team):
     conf = wt / "task/task.json"
     conf.write_text(conf.read_text().replace('"max_dnll": 0.01', '"max_dnll": 0.5'))
     assert key() != before
+
+
+def test_skills_routing_prefers_the_task_skill():
+    out = run(ROOT, "./x", "skills", "ceiling")
+    assert out.splitlines()[0].startswith("loop"), out
+
+
+def test_skills_check_catches_a_broken_link(tmp_path, monkeypatch):
+    loader = importlib.machinery.SourceFileLoader("xmod", str(ROOT / "x"))
+    xmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("xmod", loader))
+    loader.exec_module(xmod)
+    sk = tmp_path / "skills"
+    (sk / "demo/references").mkdir(parents=True)
+    (sk / "demo/SKILL.md").write_text("see [the note](references/note.md)\n")
+    (sk / "INDEX.json").write_text(json.dumps(
+        {"version": 1, "skills": [{"id": "demo", "path": "SKILL.md", "triggers": ["demo"]}]}))
+    monkeypatch.setattr(xmod, "SKILLS", sk)
+    monkeypatch.setattr(xmod, "ROOT", tmp_path)
+    assert any("references/note.md" in p for p in xmod.skills_problems())
+    (sk / "demo/references/note.md").write_text("see [gone](other.md)\n")
+    problems = xmod.skills_problems()
+    assert any("other.md" in p for p in problems), "a dead link inside a reference file is still a dead link"
+    (sk / "demo/references/other.md").write_text("here\n")
+    assert xmod.skills_problems() == []

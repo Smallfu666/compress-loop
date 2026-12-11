@@ -58,9 +58,9 @@ separate tables**; an attached profiler is a party to the measurement.
 > The ideas here (frozen comparison, dispatch proof after timing, operator vs model evidence kept
 > separate, paired accuracy transitions, simulated vs real speculative acceptance) come from
 > BBuf/AI-Infra-Auto-Driven-SKILLS at `475af5a803db671c75d60a95c5a1c623024b466e`, path
-> `skills/llm-serving-auto-benchmark/references/paired-validation.md`
+> the `llm-serving-auto-benchmark` skill's `paired-validation.md`
 > (https://github.com/BBuf/AI-Infra-Auto-Driven-SKILLS/blob/475af5a803db671c75d60a95c5a1c623024b466e/skills/llm-serving-auto-benchmark/references/paired-validation.md)
-> and `skills/llm-torch-profiler-analysis/references/dsv41-kernel-optimization.md`, and from upstream PR
+> and the `llm-torch-profiler-analysis` skill's `dsv41-kernel-optimization.md`, and from upstream PR
 > bodies cited inline (BBuf's, except 34318 and 37018 by RunFMe, approved by BBuf). **That repo has no
 > LICENSE file (GitHub reports no license).** No upstream text is copied. The section order follows
 > `paired-validation.md`, and the wording is ours. For the full upstream reasoning, read that file in place in that
