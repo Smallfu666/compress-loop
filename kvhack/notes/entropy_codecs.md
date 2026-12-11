@@ -34,6 +34,14 @@ sign planes. A fixed smoke from tree `18bedf4` completed with marker rc 0 in 107
 These results repair the earlier instrument crash rather than hiding it. The earlier `1012473` rc 1 run stays a
 failure, not an artificial negative-quality result. No new candidate needs external model weights or dataset assets.
 
+## Full-dev continuation: partial because of time entry gate
+
+`1012682` ended rc 75 after 915 allocated seconds (15.25 SU). Identity and Huff each contain 78 complete rows
+(P 97.305, R 50.749). The baseline therefore remains valid. However, LZMA never reached its first item:
+ its 15-minute remaining-time gate fired before any output was written, so there is no full-dev prediction
+comparison, no complete 16k timing and no byte result. This is an instrument/time-gate outcome, not
+evidence that unbounded LZMA fails or passes. The 4k smoke is not to be upgraded into a production claim.
+
 ## Preregistration
 
 The following preregistration was ready before any structural smoke and remains unchanged except for explicitly documented repair scope. Parent is `research/kimi-lead`.
