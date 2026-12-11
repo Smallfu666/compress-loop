@@ -15,7 +15,7 @@ cd kvhack
 
 - 先讀既有實驗： [research log](kvhack/notes/log.md)、[submission history](kvhack/notes/submissions.md)。
 - 從 `solutions/v5.py` 或其他已知候選方案開始，使用同一份 harness、相同的 dev items 與 identity baseline。
-- 壓縮時尚未看到 question：目前 harness 必須明確設定 `KVH_AGNOSTIC=1`。
+- 壓縮時尚未看到 question：harness 預設為 question-agnostic；舊模式僅供診斷。
 - 共享成功與失敗證據：候選 commit/config、資料切分、P、ratio、max latency、GPU；每個實驗一份獨立 note。
 - 正式提交由人協調；不要讓各 Agent 自動消耗共享提交額度。
 
