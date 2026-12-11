@@ -1,27 +1,34 @@
 # AGENTS.md — compress-loop
 
-Three people, each running an agent, trying to compress a tensor better than the current best. One repo, one score, one
-judge. `CLAUDE.md` is a symlink to this file, which loads on every request: rules, not workflow. `README.md` is the
-quick start, `task/TASK.md` the task, `.agents/skills/` the know-how.
+Three members, independent experiments, one shared evidence base. `CLAUDE.md` points here.
 
-## The loop
+## Active contest
+
+Start at [kvhack/README.md](kvhack/README.md) and [research log](kvhack/notes/log.md). The Qwen3-8B contest uses
+`kvhack/harness.py`, not the CPU practice judge. Work on your own branch/worktree, use question-agnostic evaluation,
+and share the exact candidate/config, data split, baseline, P, ratio and timing in a separate note under
+`kvhack/notes/`. Read only relevant notes/skills. Keep raw data, logs and model caches local.
+Do not tune on hidden/official evaluation data. Coordinate official submissions with the team; only a person submits.
+Research candidates may change `kvhack/solutions/` and their own notes; shared harness, tooling, rules and dependencies
+need a reviewed PR. Never edit someone else's branch or change an already submitted artifact.
+
+## Practice loop (inactive during the contest)
 
 `./x board` first; `./x new <slug> "<what changes and why the score should move>"`; work in the worktree it made;
 `./x eval` as often as you like; `./x land` to propose it; `./x drop "<the fact that killed the idea>"` to close it.
 Skill `loop` is the discipline — ceiling before coding, cheapest test first, land or drop.
 
-## What you may change
+## Practice judge boundaries
 
 - A try changes `solution/` and `notes/` only. `land` refuses every other path. Never commit to `results/`: the script
   writes it.
-- Only a person changes `task/`, `x`, `tools/`, `.githooks/`, `.claude/`, `pyproject.toml`, `uv.lock`, this file or a
-  skill. If the work needs one of those, stop and ask.
+- Only a person authorizes changes to `task/`, `x`, `tools/`, `.githooks/`, `.claude/`, `pyproject.toml`, `uv.lock`, this file or a skill.
 - Code in `solution/` runs in a sandbox: its own copy of `solution/`, an empty HOME and TMPDIR, writes only in its
   working directory, no sockets, no new processes. NaN or Inf anywhere is invalid.
 - `X_HUMAN=1` and `X_LAND=1` belong to people and to `./x`. An agent never sets either one.
 - `task/data/gate` is held out. Never read, grep, copy or score against it — only `./x land` touches it.
 
-## What to run, and when
+## Practice checks (not required for contest-only notes/solutions)
 
 `./x check` is the whole suite: about three minutes, and it downloads a model. Not needed on every commit; the
 pre-commit hook already runs the secrets scan.
@@ -29,7 +36,7 @@ pre-commit hook already runs the secrets scan.
 | you changed | run |
 |---|---|
 | `notes/`, `solution/` | nothing: `./x eval` scores the codec and `land` runs `pytest -m solution` |
-| `x` | `pytest tests/test_x.py tests/test_landing.py tests/test_repair.py` |
+| `x` | `uv run --frozen pytest tests/test_x.py tests/test_landing.py tests/test_repair.py` |
 | `task/eval.py`, `task/run_codec.py` | `pytest tests/test_eval.py tests/test_sandbox.py tests/test_contract.py` |
 | `tools/nano4/` | `pytest tests/test_nano4.py` (Linux) |
 | a framework PR | `./x check` once, before opening it |
@@ -37,9 +44,9 @@ pre-commit hook already runs the secrets scan.
 ## Git
 
 - Commit explicit paths (`git add solution/codec.py notes/my-try.md`). Never `git add -A`, `git add .`, `git stash`.
-- Research moves `main` through `./x land`; a framework change moves it through a branch and a reviewed PR. Never push
+- Contest research is shared on branches and integrated by reviewed PR when useful; practice research moves `main` through `./x land`. Framework changes use reviewed PRs. Never push
   to `main` by hand, never force-push.
-- One worktree per try — the one `./x new` made. The clone on `main` is the judge's tree; do not edit it.
+- One worktree per try; for the practice loop use the one `./x new` made. The clone on `main` is the judge's tree; do not edit it.
 - Never touch another person's branch or worktree. A try idle for 6 h is free to take over under a new slug.
 - Commits carry no AI attribution: no `Co-Authored-By:`, no "Generated with", no tool name. You are the author.
 
