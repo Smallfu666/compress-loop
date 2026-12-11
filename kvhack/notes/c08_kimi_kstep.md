@@ -1,5 +1,7 @@
 # c08-kimi: how much more K rate can v10 spare toward 150x?
 
+**Status: cancelled before the first dry-run. Issue #52 registered the same K-step experiment; do not run this duplicate. No GPU job or SU was spent.**
+
 Preregistered before the first c08-kimi GPU run. Candidate research branch: `research/kimi-r150`, based on
 `zd/loop` @ `ed1049f`. No change to the codec, evaluator, data, or official submission. This is a configuration
 screen, not a success claim. Local RULER is not the official score.
