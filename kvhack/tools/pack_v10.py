@@ -1,7 +1,7 @@
 """Pack v10 into the two files a submission may carry: compress.py and assets.pt.
 
 Usage: python tools/pack_v10.py --klt klt_v1.pt --kvzap assets_kvzap.pt --unit layer --fit all \
-           --out-dir out/v10 [KVH_KEEP=0.2 KVH_STEP_K=0.7 ...]
+           --out-dir out/v10 [--sens sens.pt] [KVH_KEEP=0.2 KVH_STEP_K=0.7 ...]
 
 compress.py is solutions/v10.py with the rANS codec inlined and every KVH_* lookup replaced by the value given on
 the command line (the source default otherwise); the output may not read the environment, import a second module or
@@ -114,19 +114,21 @@ def drop_unused(text):
     return "".join(lines)
 
 
-def parse_args(argv):
+def parse_args(argv, *, sensitivity=False):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--klt", required=True, help="basis file with lay_all/lay_kept/head_all/head_kept")
     p.add_argument("--kvzap", required=True, help="KVzap weights file with w and b")
     p.add_argument("--unit", required=True, choices=("layer", "head"))
     p.add_argument("--fit", required=True, choices=("all", "kept"))
     p.add_argument("--out-dir", required=True)
+    if sensitivity:
+        p.add_argument("--sens", help="sens.py output with mult [layers, 2] in K, V order")
     p.add_argument("overrides", nargs="*", metavar="KVH_NAME=value")
     return p.parse_args(argv)
 
 
 def main(argv=None):
-    a = parse_args(sys.argv[1:] if argv is None else argv)
+    a = parse_args(sys.argv[1:] if argv is None else argv, sensitivity=True)
     vals = {}
     for pair in a.overrides:
         if "=" not in pair:
@@ -149,6 +151,14 @@ def main(argv=None):
     if kv["w"].shape[0] != q.shape[0]:
         raise SystemExit(f"{a.kvzap} scores {kv['w'].shape[0]} layers but {a.klt} has {q.shape[0]}")
     assets = dict(w=kv["w"], b=kv["b"], q=q, scale=scale, var=var.float(), unit=a.unit)
+    if a.sens:
+        mult = torch.load(a.sens, map_location="cpu", weights_only=True).get("mult")
+        if not isinstance(mult, torch.Tensor) or mult.shape != (q.shape[0], 2) or mult.is_complex():
+            raise SystemExit(f"{a.sens}: expected a real mult tensor of shape ({q.shape[0]}, 2)")
+        mult = mult.float().contiguous()
+        if not (mult.isfinite() & (mult > 0)).all():
+            raise SystemExit(f"{a.sens}: mult must contain only finite positive step multipliers")
+        assets["mult"] = mult
 
     os.makedirs(a.out_dir, exist_ok=True)
     dst = os.path.join(a.out_dir, "assets.pt")
