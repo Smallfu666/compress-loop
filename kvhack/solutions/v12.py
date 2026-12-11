@@ -151,6 +151,11 @@ class KVCompressor:
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
         self.sink = int(os.environ.get("KVH_SINK", "4"))
         self.tail = int(os.environ.get("KVH_TAIL", "128"))
+        # Odd window: a slot takes the best score within POOL // 2 tokens, so spans around a strong token are kept
+        # together (copying an answer needs the tokens after its key, not only the key).
+        self.pool = int(os.environ.get("KVH_POOL", "1"))
+        if self.pool < 1 or self.pool % 2 == 0:
+            raise ValueError("KVH_POOL must be a positive odd window")
         if not 0 <= self.keep <= 1 or self.sink < 0 or self.tail < 0:
             raise ValueError("invalid fine fraction, sink or tail length")
         if not all(math.isfinite(x) and x > 0 for x in (*self.step, self.tailstep)) or not (
@@ -225,6 +230,8 @@ class KVCompressor:
 
     def _select(self, scores, nsink, ntail):
         body = scores[:, :, nsink:].clone(memory_format=torch.contiguous_format)
+        if self.pool > 1:
+            body = F.max_pool1d(body, self.pool, 1, self.pool // 2)
         if ntail:
             body[:, :, -ntail:] = float("inf")
         flat = body.reshape(-1)

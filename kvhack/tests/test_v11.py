@@ -201,3 +201,14 @@ torch.save(decoder.decompress(torch.load("obj.pt", weights_only=True)), "result.
     result = torch.load(tmp_path / "result.pt", weights_only=True)
     for x, y in zip(enc.decompress(obj)[0], result[0]):
         assert torch.equal(x, y)
+
+
+def test_pool_keeps_the_span_around_a_strong_slot():
+    c = v11.KVCompressor.__new__(v11.KVCompressor)
+    c.keep, c.pool = 3 / 40, 3
+    s = torch.zeros(1, 1, 44)
+    s[0, 0, 4 + 20] = 5.0  # one strong slot in the body after 4 sinks
+    fine = c._select(s, 4, 0)[0, 0]
+    assert fine.nonzero().flatten().tolist() == [19, 20, 21]
+    c.pool = 1
+    assert 20 in c._select(s, 4, 0)[0, 0].nonzero().flatten().tolist()
