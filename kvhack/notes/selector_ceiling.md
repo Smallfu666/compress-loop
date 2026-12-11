@@ -74,7 +74,7 @@ random weights, so its scores are meaningless as quality signals; they only exer
 ## Unproven risks of the two diagnostics
 
 - oracle: a single greedy branch can score keys that no real query needs; the mean over steps can hide one dominant
-  step; the first generated tokens often carry answer format rather than evidence. A small oracle-minus-kvzap gap is
+  step; the first generated tokens can carry answer format rather than evidence. A small oracle-minus-kvzap gap is
   therefore strong negative evidence (the selector is not the bottleneck), but a large gap is only weak positive
   evidence about what a perfect selector could reach.
 - recon: the instruction and the 3-token chat-prefix drop are Qwen-template specific; replay positions are `n..n+m-1`
