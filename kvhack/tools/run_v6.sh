@@ -25,6 +25,7 @@ TASKS=""
 JOBS=1
 REVISION=main
 BASE=""
+REF_FILE=""
 ARMS=""
 MODE=run
 DRY=0
@@ -37,18 +38,20 @@ usage() {
   cat <<'EOF'
 usage: bash kvhack/tools/run_v6.sh [--keep F] [--pool N] [--arms a,b,...] [--skip N]
                                    [--lengths L] [--per-task N] [--tasks a,b] [--jobs N]
-                                   [--revision REV] [--baseline FILE] [--smoke] [--bytes-only] [--dry-run]
+                                   [--revision REV] [--baseline FILE] [--ref FILE] [--smoke] [--bytes-only]
+                                   [--dry-run]
 
   --keep      tier 0 fraction at K3/V2 (default 0.125); the stress keep comes from card 0
   --pool      score pooling window, odd (default 31)
   --arms      subset of: v5 kvzip-layer kvzipp-layer kvzip-global kvzipp-global anchor local
-              (default all; v5 is the pairing reference and is run when it is not listed and no --baseline)
+              (default all; v5 is the pairing reference and is run when it is not listed and no --ref)
   --skip      harness --skip offset (0 for the first 78 dev items, 2 to replicate)
   --lengths   comma separated lengths (default 4096,8192,16384: 78 items with --per-task 2)
   --per-task  items per task and length (default 2)
   --tasks     comma separated task names (default all 13)
   --jobs      arms running at once (default 1: at more than one the times are invalid)
-  --baseline  existing jsonl to pair against instead of running the v5 arm
+  --baseline  uncompressed identity jsonl, handed to the harness so the report can print P
+  --ref       v5 jsonl used as the pairing reference; the v5 arm is then not run
   --smoke     two arms (v5, kvzipp-global), 2 tasks, per-task 1, 4096 only, full flow incl. pairing
   --bytes-only  bytes-only mode (card 5): 12 items, nbytes and codec seconds only, huff vs lzma+rms8
   --dry-run   print every arm's full environment and command, run nothing
@@ -67,6 +70,7 @@ while [ $# -gt 0 ]; do
     --jobs) JOBS="$2"; shift 2 ;;
     --revision) REVISION="$2"; shift 2 ;;
     --baseline) BASE="$2"; shift 2 ;;
+    --ref) REF_FILE="$2"; shift 2 ;;
     --smoke) MODE=smoke; shift ;;
     --bytes-only) MODE=bytes; shift ;;
     --dry-run) DRY=1; shift ;;
@@ -89,6 +93,10 @@ if ! [[ "$SKIP" =~ ^[0-9]+$ ]] || ! [[ "$PER_TASK" =~ ^[1-9][0-9]*$ ]] || ! [[ "
 fi
 if [ -n "$BASE" ] && [ ! -f "$BASE" ]; then
   echo "run_v6.sh: --baseline $BASE does not exist" >&2
+  exit 2
+fi
+if [ -n "$REF_FILE" ] && [ ! -f "$REF_FILE" ]; then
+  echo "run_v6.sh: --ref $REF_FILE does not exist" >&2
   exit 2
 fi
 if [ -z "${KVH_PYTHON:-}" ]; then
@@ -147,7 +155,8 @@ arm_env() {  # arm -> KVH_* assignments, one per line
                 "KVH_DENOM=$denom" "KVH_PREC=$prec" "KVH_ENT=$ent" "KVH_RMS8=$rms8" \
                 "KVH_CHUNK=2048" "KVH_QSUB=1024" "KVH_POOL=$POOL" "KVH_TAIL=16" "KVH_ROTATE=1" \
                 "KVH_CENTER=1" "KVH_LLOYD=1" "KVH_ZIP=1" "KVH_STATS=1" \
-                "KVH_MASKMODE=normal" "KVH_AGNOSTIC=1"
+                "KVH_MASKMODE=normal" "KVH_AGNOSTIC=1" \
+                "KVH_FWD=0" "KVH_AGG=mean" "KVH_LOOKMIX=max"  # v5's own defaults; v6 ignores these
 }
 
 arm_solution() {  # arm -> absolute solution path
@@ -155,6 +164,17 @@ arm_solution() {  # arm -> absolute solution path
   IFS="|" read -r sol _ <<<"$(arm_spec "$1")"
   echo "$KVH/solutions/$sol.py"
 }
+
+# R1: nothing is inherited. Every KVH_* is dropped here and set explicitly per arm; only the path-like ones
+# (KVH_DATA, KVH_PYTHON, KVH_ROOT, KVH_OUT) survive, so a switch left over from an earlier shell cannot move an
+# arm's label away from what it runs.
+CLEAN=()
+for var in $(compgen -e); do
+  case "$var" in
+    KVH_DATA|KVH_PYTHON|KVH_ROOT|KVH_OUT) ;;
+    KVH_*) CLEAN+=(-u "$var") ;;
+  esac
+done
 
 ARMS="${ARMS//,/ }"
 for arm in $ARMS; do
@@ -176,7 +196,8 @@ if [ "$DRY" = 1 ]; then
   echo "mode=$MODE keep=$KEEP pool=$POOL skip=$SKIP lengths=$LENGTHS per-task=$PER_TASK tasks=${TASKS:-all}"
   echo "jobs=$JOBS revision=$REVISION python=$PY"
   echo "out: $OUT_ROOT/v6/<run>/"
-  echo "reference: ${BASE:-the v5 arm}"
+  echo "reference: ${REF_FILE:-the v5 arm}"
+  echo "identity: ${BASE:-none (no P)}"
   for arm in $ARMS; do
     echo
     echo "$arm  $(arm_solution "$arm")"
@@ -191,8 +212,18 @@ mkdir -p "$OUT"
 echo "run_v6.sh: mode=$MODE keep=$KEEP pool=$POOL skip=$SKIP lengths=$LENGTHS per-task=$PER_TASK"
 echo "run_v6.sh: writing to $OUT"
 
-# The v5 arm is the pairing reference: run it unless it is listed or a baseline was handed in.
-if [ "$MODE" = run ] && [ -z "$BASE" ] && [[ " $ARMS " != *" v5 "* ]]; then
+# R2: --ref fixes the pairing reference, so the v5 arm is not needed; otherwise v5 runs and is the reference.
+if [ -n "$REF_FILE" ]; then
+  kept=""
+  for arm in $ARMS; do
+    [ "$arm" = v5 ] || kept="$kept $arm"
+  done
+  ARMS="${kept# }"
+  if [ -z "$ARMS" ]; then
+    echo "run_v6.sh: --ref $REF_FILE given and no arm left to run" >&2
+    exit 2
+  fi
+elif [ "$MODE" = run ] && [[ " $ARMS " != *" v5 "* ]]; then
   echo "run_v6.sh: adding the v5 reference arm" >&2
   ARMS="v5 $ARMS"
 fi
@@ -210,7 +241,8 @@ run_arm() {  # arm out-dir
               --out "$out/$arm.jsonl")
   [ -z "$TASKS" ] || args+=(--tasks "$TASKS")
   [ -z "$BASE" ] || args+=(--baseline "$BASE")
-  if env "${envs[@]}" KVH_PYTHON="$PY" bash "$HERE/run.sh" "$(arm_solution "$arm")" "${args[@]}" >>"$log" 2>&1; then
+  if env "${CLEAN[@]}" "${envs[@]}" KVH_PYTHON="$PY" bash "$HERE/run.sh" "$(arm_solution "$arm")" "${args[@]}" \
+       >>"$log" 2>&1; then
     echo ok >"$out/$arm.status"
   else
     echo fail >"$out/$arm.status"
@@ -244,11 +276,11 @@ for arm in $ARMS; do
 done
 [ "$fail" = 0 ] || exit 1
 
-REF=""
-for arm in $ARMS; do
-  [ "$arm" = v5 ] && REF="$OUT/v5.jsonl"
-done
-[ -n "$REF" ] || REF="$BASE"
+if [ -n "$REF_FILE" ]; then
+  REF="$REF_FILE"
+else
+  REF="$OUT/v5.jsonl"
+fi
 
 if [ "$MODE" = bytes ]; then
   echo "== bytes only: nbytes and codec seconds, answers ignored (card 5)"
@@ -279,30 +311,36 @@ for a in arms[1:]:
 EOF
 else
   echo "== paired against $(basename "$REF"), per task"
-  "$PY" - "$OUT" "$REF" $ARMS <<'EOF' | tee "$OUT/pair.txt"
-import json, sys
+  "$PY" - "$OUT" "$KVH" "$REF" "$BASE" $ARMS <<'EOF' | tee "$OUT/pair.txt"
+import sys
 from collections import defaultdict
 
-out, ref_path, arms = sys.argv[1], sys.argv[2], sys.argv[3:]
+out, kvh, ref_path, base_path, arms = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
+sys.path.insert(0, kvh)
+from tools.compare import baseline_reference, load_rows, match_rows
 
-def load(path):
-    with open(path) as f:
-        return {r["id"]: r for r in map(json.loads, f)}
-
-ref = load(ref_path)
-ref_name = ref_path.rsplit("/", 1)[-1].removesuffix(".jsonl")
-print("# delta = score(arm) - score(reference), paired on the same item ids")
+ref = {r["id"]: r for r in load_rows(ref_path)}
+base_rows = load_rows(base_path) if base_path else None
+print(f"# reference {ref_path.rsplit('/', 1)[-1]} ({len(ref)} items), "
+      + (f"identity {base_path.rsplit('/', 1)[-1]} ({len(base_rows)} items)" if base_rows else "no identity: no P"))
+print("# delta = score(arm) - score(reference), paired on the same item ids; item_hash, protocol and the item set")
+print("# are checked with tools/compare.py before any number is printed")
 print("# a task whose scores are all 0 or 1 is counted by flips: better = delta > 0, worse = delta < 0,")
 print("# net = better - worse; any other task is judged by mean_delta = mean(delta), and its flips are")
 print("# printed only for reference because a graded score has no single flip event")
-print(f"{'arm':15s} {'task':17s} {'n':>3s} {'better':>6s} {'worse':>5s} {'net':>4s} {'mean_delta':>10s} {'kind':>8s}")
+head = f"{'arm':15s} {'task':17s} {'n':>3s} {'better':>6s} {'worse':>5s} {'net':>4s} {'mean_delta':>10s} {'kind':>8s}"
+print(head)
 totals = {}
 for arm in arms:
-    rows = load(f"{out}/{arm}.jsonl")
-    ids = [i for i in ref if i in rows]
+    rows = load_rows(f"{out}/{arm}.jsonl")
+    _, run = match_rows(list(ref.values()), rows, partial=True)
+    p, coverage = None, ""
+    if base_rows is not None:
+        scores, coverage = baseline_reference(base_rows, rows, partial=True)
+        p = 100 * sum(r["score"] for r in rows) / sum(scores.values())
     per = defaultdict(list)
-    for i in ids:
-        per[rows[i]["task"]].append((rows[i]["score"], ref[i]["score"]))
+    for i, r in run.items():  # match_rows returns the checked rows keyed by id
+        per[r["task"]].append((r["score"], ref[i]["score"]))
     agg = [0, 0, 0.0, 0]
     for task in sorted(per):
         pairs = per[task]
@@ -315,34 +353,35 @@ for arm in arms:
         if binary:
             agg[0] += better
             agg[1] += worse
-            agg[2] += 0.0
             agg[3] += len(pairs)
         else:
             agg[2] += mean * len(pairs)
-    nb = sum(r["nbytes"] for r in rows.values())
-    orig = sum(r["orig"] for r in rows.values())
-    totals[arm] = (agg, nb, orig, max(r["t_total"] for r in rows.values()), len(ids))
+    totals[arm] = (agg, p, coverage, len(run))
 print()
 print(f"{'arm':15s} {'n':>3s} {'better':>6s} {'worse':>5s} {'net':>4s} {'binary_n':>8s} {'graded_delta':>12s} "
-      f"{'ratio':>6s} {'max_t':>6s}")
+      f"{'P':>6s} {'coverage':>14s}")
 for arm in arms:
-    (better, worse, gsum, bn), nb, orig, mt, n = totals[arm]
+    (better, worse, gsum, bn), p, coverage, n = totals[arm]
     print(f"{arm:15s} {n:3d} {better:6d} {worse:5d} {better - worse:+4d} {bn:8d} {gsum:+12.3f} "
-          f"{orig / nb:6.2f} {mt:6.2f}")
-print(f"# net counts the 0/1 tasks only ({totals[arms[0]][0][3]} of {totals[arms[0]][4]} items); "
-      f"graded_delta is the score difference summed over the graded items")
+          f"{'' if p is None else f'{p:6.2f}'} {coverage:>14s}")
+print(f"# net counts the 0/1 tasks only ({totals[arms[0]][0][3]} of {totals[arms[0]][3]} items); graded_delta is "
+      f"the score difference summed over the graded items; P is 100 x sum(score) / sum(identity score)")
 EOF
 fi
 # M1: the fused kernel takes bf16 q/k and returns an fp32 LSE, while the chunked fallback can do the matmul in
-# float32. Compare the tier each slot lands in on one real item, and fail the smoke if the two paths disagree.
+# float32. Compare the tier each slot lands in on one real item of the same model revision, and fail the smoke if
+# the two paths disagree. It runs after the arms so the revision it loads can be checked against their protocol.
 if [ "$MODE" = smoke ]; then
   echo "== LSE check: fused-kernel LSE vs chunked fallback on one $LENGTHS item"
   mapfile -t envs < <(arm_env kvzipp-global)
   set +e  # the check decides on its own exit code, reported below
-  ( cd "$KVH" && env "${envs[@]}" "$PY" - "$LENGTHS" "$PER_TASK" "$SKIP" "${TASKS:-}" "$KVH/solutions/v6.py" <<'EOF'
+  ( cd "$KVH" && env "${CLEAN[@]}" "${envs[@]}" KVH_PYTHON="$PY" HF_HUB_OFFLINE=1 "$PY" - \
+      "$LENGTHS" "$PER_TASK" "$SKIP" "${TASKS:-}" "$KVH/solutions/v6.py" "$REVISION" "$OUT/kvzipp-global.jsonl" <<'EOF'
+import json
 import sys
 
 lengths, per_task, skip, tasks, sol = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+revision, arm_jsonl = sys.argv[6], sys.argv[7]
 try:
     import torch
     import harness
@@ -358,9 +397,18 @@ items = harness.load_items([int(x) for x in lengths.split(",")], per_task, "kvh"
 if tasks:
     items = [it for it in items if it["task"] in tasks.split(",")]
 item = items[0]
-tok = AutoTokenizer.from_pretrained(harness.MODEL)
-model = AutoModelForCausalLM.from_pretrained(harness.MODEL, dtype=torch.bfloat16, device_map="cuda",
-                                             attn_implementation="kvh").eval()
+tok = AutoTokenizer.from_pretrained(harness.MODEL, revision=revision)
+model = AutoModelForCausalLM.from_pretrained(harness.MODEL, revision=revision, dtype=torch.bfloat16,
+                                             device_map="cuda", attn_implementation="kvh").eval()
+commit = getattr(model.config, "_commit_hash", None) or revision
+with open(arm_jsonl) as f:
+    protocol = json.loads(f.readline())["protocol"]
+arm_rev = protocol.rsplit("@", 1)[-1]
+print(f"# model={harness.MODEL} revision={revision} commit={commit} arms={arm_rev}")
+if arm_rev != commit:
+    print(f"# the arms ran {arm_rev} but this check loaded {commit}")
+    sys.exit(1)
+
 sep = "\u2063KVHSPLIT\u2063"
 msgs = [{"role": "user", "content": item["context"] + sep + item["question"]}]
 pre = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False).split(sep)[0]
