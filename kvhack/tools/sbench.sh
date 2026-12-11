@@ -29,7 +29,7 @@ arm() {
     lb) cmd="tools/bench2.py --solution $sol --split dev" ;;
     mrcr) cmd="tools/bench2.py --solution $sol --data data/mrcr/mrcr-dev.jsonl" ;;
     mval) cmd="tools/bench2.py --solution $sol --data data/mrcr/mrcr-validation.jsonl" ;;
-    mtest) cmd="tools/bench2.py --solution $sol --data data/mrcr/mrcr-test.jsonl" ;;
+    mtest) cmd="tools/bench2.py --solution $sol --data data/mrcr/mrcr-test.jsonl --split test" ;;
   esac
   env CUDA_VISIBLE_DEVICES=$gpu timeout ${SB_TIMEOUT:-3000} python $cmd --revision $KVH_REV --out $out.tmp.$$ > $out.log 2>&1
   # a private tmp name: several jobs may fill the same cached identity file at once
