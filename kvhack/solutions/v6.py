@@ -181,7 +181,7 @@ def decode_codes(p, b, numel, device):
         return unpack_dense(stream_symbols(p, device), 8 // b, numel)
     half = 1 << (b - 1)
     # the sign plane is stored raw (a bit tensor) or LZMA2-compressed, never Huffman-coded
-    plane = stream_symbols(p[0], device) if isinstance(p[0], dict) else p[0].to(device)
+    plane = stream_symbols(p[0], device).reshape(1, -1) if isinstance(p[0], dict) else p[0].to(device)
     sign = unpack_bits(plane, 1, numel).bool()
     mag = unpack_dense(stream_symbols(p[1], device), 8 // (b - 1), numel)
     return torch.where(sign, mag + half, half - 1 - mag).to(torch.uint8)

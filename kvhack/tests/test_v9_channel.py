@@ -132,6 +132,16 @@ class V9ChannelTests(unittest.TestCase):
                     self.assertLessEqual(k.shape[2], n, (scope, mode))
                     self.assertEqual(int(mask.sum()), int(mask[0].sum().item()), (scope, mode))
 
+    def test_lzma_wrapped_sign_plane_roundtrip(self):
+        # A repeated sign is the case where raw LZMA wins and its dictionary wrapper is exercised.
+        for name in ("v6", "v9_channel"):
+            mod = load(name, KVH_ENT="lzma", KVH_CHANNEL="off")
+            q = torch.full((4096,), 4, dtype=torch.uint8)
+            packed = mod.encode_codes(q, 3)
+            self.assertIsInstance(packed[0], dict, name)
+            unpacked = mod.decode_codes(packed, 3, q.numel(), "cpu")
+            self.assertTrue(torch.equal(unpacked, q), name)
+
     def test_bad_channel_configurations_are_rejected(self):
         for env, word in (({"KVH_CHANNEL": "variance"}, "KVH_CHANNEL"),
                           ({"KVH_CHANNEL": "rms", "KVH_ENT": "lzma"}, "ENT=huff"),
