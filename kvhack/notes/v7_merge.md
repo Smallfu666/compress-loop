@@ -47,9 +47,56 @@ items. The little Qwen model in the CPU contract suite is not quality evidence.
   more likely to damage multikey retrieval. They are separate arms, not one conclusion.
 - Compressed nbytes may move even though the schema and slot counts are fixed. Ratio must be measured, not assumed.
 
+## Independent implementation review
+
+A separate Voldemort (DeepSeek) job reviewed `236d042` and returned GO only for pool 1 and off versus V-only. It
+independently checked nearest-anchor indexing against brute force on 2,105 small cases with no mismatch, and found
+no decompress/model-interface blocker. It could not rerun the Torch suite in its minimal review environment; the
+local 36-test result above remains a separate check.
+
+Findings adopted for the first smoke: pool 31 is excluded because max-pooled credit changes merge weights; K+V is
+excluded because averaging post-RoPE keys can shrink their norms and confuse retrieval. The review also identified
+anchor dilution as a quality risk, not a correctness bug. A future pool>1 version must retain pre-pool merge credit
+and add explicit tests. Raising on non-finite reconstruction scores is kept fail-closed for this smoke. Actual
+entropy-coded nbytes must be measured; identical schema and counts do not guarantee identical bytes.
+
+## Smoke preregistration
+
+Question: can the exact `236d042` solution run through the agnostic production harness in off and V-only modes,
+produce a valid identity-referenced pair, and leave enough per-item evidence to decide whether a stress screen is
+worth doing? The smoke is not powered to answer the quality hypothesis.
+
+Prediction: both candidate arms complete and V-only changes at least one quantized value or saved byte count; no
+direction of task-score change is predicted at n=2.
+
+Claim ceiling: implementation and observability on two named dev items at 4096 length. No claim about P, ratio
+improvement, adoption, 16k quality, RTX 5090 latency, other keeps, pool 31, K+V or the hidden set.
+
+Criteria:
+- PASS: identity, off and V-only each produce both selected dev rows; all three use the same model revision and
+  agnostic protocol; identity hashes match across arms; JSON contains nbytes, score, four `t_*` fields and peak_gb;
+  every finite-artifact/harness assertion succeeds; results land under `out/`.
+- FAIL-STRUCTURAL: any candidate row fails the harness, a hook remains, an output is non-finite, or the two modes
+  have different masks/counts. Do not start a quality screen before reconciling it.
+- VOID-INSTRUMENT: missing files, fewer than two rows in an arm, an arm never reached, baseline/protocol/identity
+  mismatch, or a missing timing field. Never substitute a partial result for a complete two-row pair.
+- INCONCLUSIVE-NOOP: off and V-only have identical saved bytes and predictions on both rows. Inspect artifacts or
+  add an execution marker before spending on a quality screen; do not interpret this as evidence for or against P.
+- TIME-NOT-VALIDATED: record H200 times and peak_gb but make no RTX 5090 claim. Two single-run arms cannot resolve
+  run-to-run timing noise and no ABBA timing claim is intended.
+
+Arms, in order: identity reference; `KVH_MERGE=off`; `KVH_MERGE=v KVH_MERGE_WEIGHT=score`. Every candidate uses
+`KVH_TIERS=0.125:3/2`, layer scope, pool 1, chunk 2048, qsub 1024, KVH_FWD=0, mean aggregation, max lookmix, sink 4,
+tail 16, rotation/centring/Lloyd/zlib enabled and RMS8 disabled. Items are dev `--skip 0`, seed `kvh`, length 4096,
+per-task 1 on `niah_multikey_3,cwe`, exactly once for this smoke. The identity reference supplies baseline scores.
+
+Wall budget: one GPU job with a 20-minute limit, therefore at most 20 SU. Each of the three arms gets a 6-minute
+timeout; a later arm starts only when the inner command has at least 6 minutes remaining. Outputs are written per
+arm before that gate can fire. Only the two candidate configurations count as comparison arms; identity is reference.
+
 ## Next gate
 
-An independent Voldemort (DeepSeek) review of `236d042` is required before any GPU. If it passes, the smallest
-experiment is a two-candidate-arm smoke (`off` versus V-only first), with an identity reference, fixed K3/V2 and
-pool 1. A stress-keep paired screen follows only if artifacts, identities, timing and outputs are valid. K+V and the
-uniform variant are follow-ups, not simultaneous tuning dimensions.
+The independent review is complete. If the smoke passes its structural criteria, a stress-keep paired screen may
+follow after its own preregistration. K+V, pool>1, uniform weights and anchor-preserving reductions are follow-ups,
+not simultaneous tuning dimensions. A waits-for-nobody zero-SU oracle analysis can use A's card 0 once its per-item
+files are available.
