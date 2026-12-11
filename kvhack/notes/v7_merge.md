@@ -107,9 +107,24 @@ allowed from this job. This is the registered VOID-INSTRUMENT case, not a method
 is allowed with solution `236d042`, the preregistered configuration and only the corrected identity command; the
 submitted tree may add this result note without changing solution or experiment settings.
 
+## Smoke execution 2: VOID-INSTRUMENT and stop
+
+Job `1008110`, submitted from the notes-only tree `eb754d1`, ended after 25 allocated seconds with marker
+`exit_status=1`, `rc_main=1` (about 0.42 SU; 0.54 SU total with job `1008065`). The corrected command reached the
+harness, but item loading failed before model loading: `KVH_DATA` was unset and the default repository data path
+does not contain the dev parquet. No candidate arm started and no item result exists.
+
+Comparison with the working calibration instructions found the omitted setup: resolve the pinned public dataset
+revision with `snapshot_download`, set `KVH_DATA` to that returned directory, and assert the requested length files
+exist before any arm. This explains the failure independently of the solution. Nevertheless this is the second
+consecutive instrument failure. Per the registered stop discipline, **no third B1 smoke will be sent by this lead**.
+The correction is recorded for a later explicitly restarted experiment or for another lead; it is not authorization
+to keep retrying. Both failed jobs are VOID-INSTRUMENT and say nothing about soft-merge quality, bytes or latency.
+
 ## Next gate
 
-The independent review is complete. If the smoke passes its structural criteria, a stress-keep paired screen may
-follow after its own preregistration. K+V, pool>1, uniform weights and anchor-preserving reductions are follow-ups,
-not simultaneous tuning dimensions. A waits-for-nobody zero-SU oracle analysis can use A's card 0 once its per-item
-files are available.
+B1 GPU work is stopped after two instrument failures. An explicitly restarted smoke must add the pinned
+data-resolution preflight and pass its structural criteria before a separately preregistered stress screen. K+V,
+pool>1, uniform weights and anchor-preserving reductions remain follow-ups, not simultaneous tuning dimensions.
+Until then this lead proceeds only with zero-SU analysis or a separately reviewed direction. A's card 0 per-item
+files, once available, remain the input to the zero-SU oracle analysis.
