@@ -42,7 +42,9 @@ i=0
   for s in ${SB_SETS:-r16 mrcr r8 lb r4}; do
     for c in $SB_CANDS; do echo "$i $s ${c%%=*} ${c#*=}/compress.py $KVH_O/${s}_${c%%=*}.jsonl"; i=$((i + 1)); done
   done
-} | xargs -P ${SB_PAR:-$((4 * SB_GPUS))} -L 1 bash -c 'arm "$@"' _
+} | xargs -P ${SB_PAR:-$((3 * SB_GPUS))} -L 1 bash -c 'arm "$@"' _
+# copies of the identity files next to the results, so paired P can be recomputed off the cluster
+for s in ${SB_SETS:-r16 mrcr r8 lb r4}; do [ -s $SB_BASE/$s.jsonl ] && cp $SB_BASE/$s.jsonl $KVH_O/base_$s.jsonl; done
 python - <<'PY'
 import json, os
 O, B = os.environ["KVH_O"], os.environ["SB_BASE"]
