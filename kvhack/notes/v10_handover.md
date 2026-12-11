@@ -85,8 +85,9 @@ submits.
 ## Not tested
 - Any P number beyond 11 items; steps coarser than 0.7 / 1.2; keep 0.25 and 0.30 with the per-head basis.
 - The packed per-head files on a GPU (the packed per-layer files ran; the per-head path ran unpacked).
-- Speed alone on a GPU, and anything on an RTX 5090. A vectorised per-head path was being written on
-  `research/lowrank-fast` with a bit-identity test (`tests/test_v10_golden.py`); see #41 for whether it was merged.
+- Speed alone on a GPU, and anything on an RTX 5090. The per-head path was regrouped (72 blocks, not 576) and is
+  bit-identical to the old code (`tests/test_v10_golden.py` against `tests/v10_ref.py`); on CPU it is no faster, and
+  its GPU timing has not been measured. The earlier 24 s / 18 s figures are from the old code.
 - `tools/sens.py` and per-layer step multipliers (v10 has no such option yet).
 
 ## Main risks
