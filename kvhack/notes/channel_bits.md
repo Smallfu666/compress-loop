@@ -1,0 +1,84 @@
+# Channel-mixed K precision
+
+Status: CPU implementation and review iteration. No GPU quality, ratio or official-submission result yet.
+
+## Review history and corrected implementation
+
+Initial `c0540b2` was rejected by an independent DeepSeek review. The decisive issue was real: channel importance had
+been computed on raw K but indexed after mean removal and Hadamard rotation, making the selected channels essentially
+unrelated. Tests that merely called the helper on the original coordinates did not catch that mapping error.
+
+Follow-up `897a4ec`:
+- computes channel order after mean removal/Hadamard, in the coordinates actually quantized;
+- replaces only K bits while preserving V bytes, selection counts and masks;
+- adds active-artifact `channel_profile = {mode, split=[16,112], tiers=TIERS}` and rejects mismatches/missing metadata;
+- rejects invalid selected-row counts and non-permutation channel orders before decompression;
+- preserves default/off byte identity with v6;
+- gains direct tests that recompute the artifact's order from the model cache, check metadata mismatch, and reject
+  bad counts/order, rather than relying on an undifferentiated global correlation.
+
+Full suite at this revision: **50/50 CPU tests, 8.434 s** with two CPU threads. These are structural contracts, not
+model P, ratio or timing evidence. A second independent review is pending; no GPU is authorized by the test count.
+
+## Experiment preregistration (#28)
+
+Question: does assigning K4 to the 16 highest-RMS channels and K2 to the other 112, per layer/head in the actual
+quantization coordinates, improve the current KVzip+ global point over uniform K2/K3? Does it beat an identical
+content-independent position permutation, which is the only nominal matched-profile control?
+
+Claim ceiling: one locally scored comparison on the Qwen3-8B agnostic dev protocol. Hidden-set P, official P, top-team
+method identity, general channel importance and RTX 5090 behavior are explicitly outside the initial claim.
+
+### Frozen base and arms
+
+- base K3/V2 and alternative K2/V2: `solutions/v9_channel.py` with `KVH_CHANNEL=off`. These do not incur channel
+  metadata and provide uniform quantizer comparisons.
+- channel-RMS: `KVH_CHANNEL=rms`, one `0.125:3/2` tier; the tier K's 3 bits are replaced by 4/2 according to the
+  profile. V remains 2-bit.
+- same-profile shuffle: `KVH_CHANNEL=rms-shuffle`, same 16 K4 positions but the computed permutation is
+  `i -> 37i mod 128`, independent of K. This is a deterministic profile-control, not an estimate of random variance.
+- All three active/control comparisons use KVZIP+, global scope, pool 1, full denominator, f32 scoring, no anchor,
+  Huff and no RMS8. The keep remains 0.125 only for the initial comparison; a random/anonymous harness-side baseline
+  for each item is supplied separately. No MIX, other channel widths or LZMA changes are allowed in this wave.
+
+The saved reference is A's existing KVzip+ global result (`230c331`: dev 78, K3/V2, pool 1, P 97.3, R 50.75,
+provisional). Reuse is allowed only after exact item hashes and protocol match. Otherwise the base must be rerun with
+the experiment's full environment; do not compare partial rows as if complete.
+
+### Sequential gates
+
+1. **Independent review, then a two-candidate smoke.** Identity reference plus base K3/V2 versus channel-RMS only.
+   Length 4096, `niah_multikey_3,cwe`, per-task 1, skip 0, seed `kvh`. Allow another 10 SU job maximum. PASS requires
+   every arm to produce both rows with matching identities and masks, finite values, actual config logs, complete
+   artifacts and four timing fields. Missing rows, hook leaks or bad metadata are VOID, not a method-negative result.
+2. **Paired dev**: base, K2, channel-RMS and channel-shuffle. Reuse a valid existing base/reference; never force a
+   new eight-arm sweep. Use all 78 `skip 0` items and their pinned data/model revisions. Nominal profile equality is
+   not actual byte equality: report the absolute difference between RMS and shuffle artifacts; within 1% is required
+   for a nominal-matched-byte interpretation.
+3. **dev2 only for a winner or equivocal signal**: second item split `--skip 2`, same config, no further tuning.
+
+### Criteria
+
+- Structural fail-closed: mismatched identities/masks/channel profile, non-finite values, missing artifacts, a wrong
+  module or environment, or unavailable raw logs means INVALID, not a negative experiment.
+- Main field: aggregate ratio = summed original bf16 bytes / summed `torch.save` bytes, with channel metadata,
+  ordering overhead and actual compression overhead included. Never infer it from the nominal bit average.
+- Also report score sum/P against the identity baseline, binary flips separately from graded changes, per-task and
+  per-length losses, peak GiB, and all four `t_*` fields per arm. Max_t and SU are required in the note.
+- **Preliminary win**: RMS improves overall ratio while local P is at least 97, and RMS dominates the same-profile
+  shuffle in the P/ratio tradeoff. Binary net flips below +2 is a null result; +2/+3 replicates, while +4 supports
+  the comparison rather than an isolated item. No sweeping channels for a threshold.
+- **Candidate gate**: dev2 P at least 97, ratio not worse than the base and no unexplained whole-task collapse. A
+  candidate that trades away this margin is not sent just for the higher ratio.
+- **Drop**: smoke structurally fails twice; RMS does not beat the same-profile shuffle or K2 enough to justify its
+  overhead; or P loses the usable margin. No MIX, other permutations or compensation by unrelated compressors.
+- Timing: record H200 times and peak memory; no RTX 5090 latency claim without measurement. For 16k comparisons use
+  the shared conservative rule (four times worst GPU-stage time plus measured CPU encode/decode time < 50 s), not an
+  average speed claim from a single run.
+
+### Budget
+
+At most 60 SU for the entire direction, including smoke, dev and only a warranted dev2. Existing baseline/reference
+rows should be reused wherever compatible. If a required rerun would break this cap, stop and request direction rather
+than silently exceed it. Same configuration failure twice stops submission. All raw outputs go under `out/` and then a
+manifested shared run directory; no test/hidden data or official-run parameters enter tuning.
