@@ -4,8 +4,13 @@ Nothing is quantized and nothing is entropy-coded, so the score difference from 
 projection error alone.  The basis comes from tools/fit_basis.py.
 
 Env: KVH_BASIS (.pt), KVH_RANK, KVH_OWN=1 (fit the basis on this item's own rows, an upper bound),
-KVH_KNORM=1 (restore each layer/head's key RMS norm), KVH_PATCH (percent of tokens stored verbatim).
+KVH_KNORM (1: restore each layer/head's centered key RMS; 2: every key back to its head's mean norm), KVH_PATCH (percent of tokens stored verbatim),
+KVH_HEAD / KVH_TAIL (first / last tokens stored verbatim and left out of the statistics),
+KVH_BQ (bits per basis entry, 0 = fp16; the rounded basis is re-orthonormalized),
+KVH_CQ (coefficient step as a fraction of the RMS coefficient spread, 0 = bf16 coefficients),
+KVH_PASS=1 (control: no projection), KVH_LOG (jsonl of per-item kept energy and coefficient entropy).
 """
+import json
 import os
 
 import torch
@@ -68,32 +73,51 @@ class KVCompressor:
     query_window = 1  # the codec never looks at the queries
 
     def __init__(self, model, tokenizer):
-        path = os.environ.get("KVH_BASIS") or os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "assets.pt")
-        obj = torch.load(path, map_location="cpu")
-        self.basis = obj["basis"].float()  # [layers*2*heads*dim, rank], layer-major: K block then V block
-        self.layers, self.heads, self.dim = int(obj["layers"]), int(obj["heads"]), int(obj["dim"])
-        self.rank = min(int(os.environ.get("KVH_RANK", "2800")), self.basis.shape[1])
-        self.own = os.environ.get("KVH_OWN", "0") == "1"
-        self.knorm = os.environ.get("KVH_KNORM", "0") == "1"
-        self.patch = float(os.environ.get("KVH_PATCH", "0"))
+        env = os.environ.get
+        self.own = env("KVH_OWN", "0") == "1"
+        self.knorm = int(env("KVH_KNORM", "0"))  # 1: one gain per head; 2: every key back to its head's norm
+        self.passthrough = env("KVH_PASS", "0") == "1"
+        self.patch = float(env("KVH_PATCH", "0"))
+        self.head, self.tail = int(env("KVH_HEAD", "4")), int(env("KVH_TAIL", "0"))
+        self.bq, self.cq = int(env("KVH_BQ", "0")), float(env("KVH_CQ", "0"))
+        self.log = env("KVH_LOG", "")
+        self.rank = int(env("KVH_RANK", "2800"))
+        self.basis = None
+        if model is not None:
+            cfg = model.config
+            theta = getattr(cfg, "rope_theta", None) or cfg.rope_parameters["rope_theta"]
+            assert float(theta) == THETA, theta
+        if not (self.own or self.passthrough):
+            path = env("KVH_BASIS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
+            self.basis = torch.load(path, map_location="cpu")["basis"]
+            self.rank = min(self.rank, self.basis.shape[1])
         self._b = None
 
     def _device_basis(self, dev):
         if self._b is None or self._b.device != dev:
-            self._b = self.basis.to(dev)
+            b = self.basis[:, :self.rank].to(dev).float()
+            if self.bq:
+                # What an assets.pt of that precision could hold: one scale per direction, then symmetric rounding.
+                lim = 2 ** (self.bq - 1) - 1
+                sc = b.abs().amax(0, keepdim=True) / lim if self.bq >= 8 else 2.5 * b.std(0, keepdim=True) / lim
+                b, _ = torch.linalg.qr((b / sc).round().clamp(-lim, lim) * sc)
+            self._b = b.contiguous()
         return self._b
 
-    def _std(self, K, V, cos, sin):
+    def _std(self, K, V, cos, sin, body):
         # One layer of the cache -> the standardized joined block, plus what restoration needs.
         # Everything here is [tokens, heads, dim] so that the position axis is the one RoPE rotates.
         k = rope(K[0].float().transpose(0, 1), cos, sin, inverse=True)
         v = V[0].float().transpose(0, 1)
-        mk, mv = k.mean(0), v.mean(0)  # [heads, dim], the per-segment mean over tokens
+        mk, mv = k[body].mean(0), v[body].mean(0)  # [heads, dim], over the tokens that are not stored verbatim
+        kn = None
+        if self.knorm == 2:  # Qwen3 normalizes each head's key before RoPE, so the raw norm is nearly constant
+            kn = k[body].norm(dim=-1).mean(0)
         k, v = k - mk, v - mv
-        rk = k.pow(2).mean().sqrt().clamp_min(1e-8)  # one scalar per layer and vector kind
-        rv = v.pow(2).mean().sqrt().clamp_min(1e-8)
-        kn = k.pow(2).mean(0).sum(-1).sqrt()  # per head: RMS norm of the centered key
+        rk = k[body].pow(2).mean().sqrt().clamp_min(1e-8)  # one scalar per layer and vector kind
+        rv = v[body].pow(2).mean().sqrt().clamp_min(1e-8)
+        if self.knorm != 2:
+            kn = k[body].pow(2).mean(0).sum(-1).sqrt()  # per head: RMS norm of the centered key
         hd = k.shape[1] * k.shape[2]
         blk = torch.cat([(k / rk).reshape(-1, hd), (v / rv).reshape(-1, hd)], 1)
         return blk, mk, rk, mv, rv, kn
@@ -103,60 +127,93 @@ class KVCompressor:
         L, H, d = len(kv), kv[0][0].shape[1], kv[0][0].shape[3]
         n, dev = kv[0][0].shape[2], kv[0][0].device
         hd, D, r = H * d, 2 * L * H * d, self.rank
+        body = slice(min(self.head, n - 1), max(n - self.tail, min(self.head, n - 1) + 1))
         cos, sin = rope_cos_sin(n, d, dev)
-        b = None if self.own else self._device_basis(dev)[:, :r]
-        x = torch.empty(n, D, dtype=torch.float16, device=dev) if self.own else None
-        coef = None if self.own else torch.zeros(n, r, dtype=torch.float32, device=dev)
+        fixed = not (self.own or self.passthrough)
+        b = self._device_basis(dev) if fixed else None
+        x = None if fixed else torch.empty(n, D, dtype=torch.float16, device=dev)
+        coef = torch.zeros(n, r, dtype=torch.float32, device=dev) if fixed else None
         mk, mv, rk, rv, kn = [], [], [], [], []
         for l, (K, V) in enumerate(kv):
-            blk, a, ra, c, rc, g = self._std(K, V, cos, sin)
-            mk.append(a)
-            mv.append(c)
+            blk, a, ra, c, rc, g = self._std(K, V, cos, sin, body)
+            mk.append(a.bfloat16())
+            mv.append(c.bfloat16())
             rk.append(ra)
             rv.append(rc)
             kn.append(g)
-            if self.own:
-                x[:, l * 2 * hd:(l + 1) * 2 * hd] = blk.half()
-            else:
+            if fixed:
                 coef += blk @ b[l * 2 * hd:(l + 1) * 2 * hd]
+            else:
+                x[:, l * 2 * hd:(l + 1) * 2 * hd] = blk.half()
+        out = dict(mk=torch.stack(mk), mv=torch.stack(mv), rk=torch.stack(rk), rv=torch.stack(rv),
+                   layers=L, heads=H, dim=d, n=n)
+        if self.passthrough:
+            out["x"] = x.bfloat16()
+            return out
         if self.own:
-            bf, _ = rsvd(x, r)
+            r = min(r, body.stop - body.start)
+            bf, _ = rsvd(x[body], r)
             coef = _rows(x, bf, 4096)
-            b = bf.half()
-        out = dict(coef=coef.bfloat16(), mk=torch.stack(mk), mv=torch.stack(mv),
-                   rk=torch.stack(rk), rv=torch.stack(rv), rank=r, layers=L, heads=H, dim=d)
+            b = bf
+            out["basis"] = bf.half()
+        rec_coef, bits = coef, 16.0
+        if self.cq > 0:
+            step = self.cq * coef[body].pow(2).mean().sqrt()
+            q = (coef / step).round().clamp(-32767, 32767)
+            out["q"], out["step"] = q.to(torch.int16), step
+            rec_coef = q * step
+            _, cnt = q[body].unique(return_counts=True)
+            pr = cnt.double() / cnt.sum()
+            bits = float(-(pr * pr.log2()).sum())  # one shared frequency table for the whole item
+        else:
+            out["coef"] = coef.bfloat16()
         if self.knorm:
-            out["kn"] = torch.stack(kn)
-        if self.own:
-            out["basis"] = b
+            out["kn"], out["knorm"] = torch.stack(kn), self.knorm
+        err = torch.zeros(n, device=dev)
+        res, tot = torch.zeros(2, L, device=dev), torch.zeros(2, L, device=dev)
+        for l, (K, V) in enumerate(kv):
+            blk, *_ = self._std(K, V, cos, sin, body)
+            e = (blk - rec_coef @ b[l * 2 * hd:(l + 1) * 2 * hd].T).pow(2)
+            err += e.sum(1)
+            for j in (0, 1):
+                res[j, l] = e[body, j * hd:(j + 1) * hd].sum()
+                tot[j, l] = blk[body, j * hd:(j + 1) * hd].pow(2).sum()
+        idx = torch.cat([torch.arange(body.start, device=dev), torch.arange(body.stop, n, device=dev)])
         if self.patch > 0:
-            cf, bb = out["coef"].float(), b.float()
-            err = torch.zeros(n, device=dev)
-            for l, (K, V) in enumerate(kv):
-                blk, *_ = self._std(K, V, cos, sin)
-                rec = cf @ bb[l * 2 * hd:(l + 1) * 2 * hd].T
-                err += (blk - rec).pow(2).sum(1)
-            idx = err.topk(max(1, int(round(self.patch * n / 100.0)))).indices.sort().values
+            e = err.clone()
+            e[idx] = -1
+            idx = torch.cat([idx, e.topk(max(1, int(round(self.patch * n / 100.0)))).indices]).sort().values
+        if idx.numel():
             out["patch"] = dict(idx=idx, k=torch.stack([K[0][:, idx] for K, V in kv]),
                                 v=torch.stack([V[0][:, idx] for K, V in kv]))
+        if self.log:
+            kept = 1 - res.sum(1) / tot.sum(1)
+            with open(self.log, "a") as f:
+                f.write(json.dumps(dict(n=n, rank=r, kept_k=float(kept[0]), kept_v=float(kept[1]),
+                                        kept_layer=(1 - res / tot).tolist(), coef_bits=bits,
+                                        patched=int(idx.numel()))) + "\n")
         return out
 
     @torch.no_grad()
     def decompress(self, c):
-        L, H, d = c["layers"], c["heads"], c["dim"]
-        n, r = c["coef"].shape
-        dev, hd = c["coef"].device, c["heads"] * c["dim"]
-        b = (c["basis"].float() if "basis" in c else self._device_basis(dev))[:, :r].contiguous()
-        coef = c["coef"].float()
+        L, H, d, n = c["layers"], c["heads"], c["dim"], c["n"]
+        dev, hd = c["rk"].device, c["heads"] * c["dim"]
+        if "x" not in c:
+            coef = c["q"].float() * c["step"] if "q" in c else c["coef"].float()
+            b = c["basis"].float() if "basis" in c else self._device_basis(dev)
         cos, sin = rope_cos_sin(n, d, dev)
         out = []
         for l in range(L):
-            blk = coef @ b[l * 2 * hd:(l + 1) * 2 * hd].T  # [n, 2*hd] fp32
-            k = blk[:, :hd].reshape(n, H, d) * c["rk"][l] + c["mk"][l]
-            v = blk[:, hd:].reshape(n, H, d) * c["rv"][l] + c["mv"][l]
-            if "kn" in c:
-                k = k - c["mk"][l]
-                k = k * (c["kn"][l] / k.pow(2).mean(0).sum(-1).sqrt().clamp_min(1e-6))[:, None] + c["mk"][l]
+            s = slice(l * 2 * hd, (l + 1) * 2 * hd)
+            blk = c["x"][:, s].float() if "x" in c else coef @ b[s].T
+            mk, mv = c["mk"][l].float(), c["mv"][l].float()
+            k = blk[:, :hd].reshape(n, H, d) * c["rk"][l]
+            v = blk[:, hd:].reshape(n, H, d) * c["rv"][l] + mv
+            if c.get("knorm") == 1:
+                k = k * (c["kn"][l] / k.pow(2).mean(0).sum(-1).sqrt().clamp_min(1e-6))[:, None]
+            k = k + mk
+            if c.get("knorm") == 2:
+                k = k * (c["kn"][l] / k.norm(dim=-1).clamp_min(1e-6))[..., None]
             out.append([rope(k, cos, sin).transpose(0, 1)[None].bfloat16(),
                         v.transpose(0, 1)[None].bfloat16()])
         if "patch" in c:
