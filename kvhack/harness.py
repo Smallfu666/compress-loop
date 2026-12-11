@@ -5,6 +5,7 @@ but compress and decompress use two separate KVCompressor instances built with t
 bytes cross from one to the other.
 """
 import argparse
+import hashlib
 import importlib.util
 import io
 import json
@@ -19,6 +20,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 from transformers.modeling_utils import AttentionInterface
+from tools.compare import load_rows, match_rows
 
 MODEL = "Qwen/Qwen3-8B"
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
@@ -26,7 +28,13 @@ TASKS = ["niah_single_1", "niah_single_2", "niah_single_3", "niah_multikey_1", "
          "niah_multivalue", "niah_multiquery", "vt", "cwe", "fwe", "qa_1", "qa_2"]
 
 # Shared between the attention function and the run loop.
-AGNOSTIC = os.environ.get("KVH_AGNOSTIC") == "1"
+MODE = os.environ.get("KVH_AGNOSTIC", "1")
+if MODE not in ("0", "1"):
+    raise ValueError("KVH_AGNOSTIC must be 0 or 1")
+AGNOSTIC = MODE == "1"
+PROTOCOL = "agnostic" if AGNOSTIC else "question-aware-legacy"
+# Debug mask variants must never compare equal to normal evaluation.
+PROTOCOL += ":mask=" + os.environ.get("KVH_MASKMODE", "normal")
 ST = {"mode": "prefill", "W": 64, "queries": {}, "masks": {}, "observe": None, "hidden": {}}
 
 
@@ -78,6 +86,12 @@ def load_items(lengths, per_task, seed, skip):
             for i, r in enumerate(sel[skip:skip + per_task]):
                 items.append(dict(r, id=f"{L}-{t}-{skip + i}", length=L))
     return items
+
+
+def item_identity(item):
+    # IDs alone are not enough: a changed seed/data snapshot can reuse the same ID.
+    payload = [item[k] for k in ("context", "question", "answer_prefix", "answer", "task", "max_new_tokens")]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def score(pred, refs, task):
@@ -211,14 +225,22 @@ def main():
     items = load_items([x if x == "lb" else int(x) for x in a.lengths.split(",")], a.per_task, a.seed, a.skip)
     if a.tasks:
         items = [it for it in items if it["task"] in a.tasks.split(",")]
+    if not items:
+        ap.error("no items selected")
+    identities = [dict(id=it["id"], item_hash=item_identity(it), protocol=PROTOCOL) for it in items]
     base = {}
-    if a.baseline and os.path.exists(a.baseline):
-        base = {r["id"]: r["score"] for r in map(json.loads, open(a.baseline))}
+    if a.baseline:
+        baseline_rows = load_rows(a.baseline)
+        match_rows(baseline_rows, identities)
+        base = {r["id"]: r["score"] for r in baseline_rows}
+        if sum(base.values()) <= 0:
+            ap.error("baseline score sum must be positive")
     torch.cuda.reset_peak_memory_stats()
     rows = []
     with open(a.out, "w") as f:
-        for it in items:
+        for it, identity in zip(items, identities):
             r = run_item(model, tok, comp_c, comp_d, it)
+            r.update(identity)
             r["peak_gb"] = torch.cuda.max_memory_allocated() / 2**30
             rows.append(r)
             f.write(json.dumps(r, ensure_ascii=False) + "\n"); f.flush()
@@ -226,7 +248,7 @@ def main():
                   f"base={base.get(r['id'], float('nan')):.2f} t={r['t_total']:.1f}s pred={r['pred'][:60]!r}", flush=True)
     ratio = sum(r["orig"] for r in rows) / sum(r["nbytes"] for r in rows)
     s = sum(r["score"] for r in rows)
-    summ = dict(solution=a.solution, items=len(rows), ratio=ratio, score_sum=s,
+    summ = dict(solution=a.solution, protocol=PROTOCOL, items=len(rows), ratio=ratio, score_sum=s,
                 kept_frac=sum(r["kept_frac"] for r in rows) / len(rows),
                 max_t=max(r["t_total"] for r in rows), peak_gb=max(r["peak_gb"] for r in rows))
     if base:
