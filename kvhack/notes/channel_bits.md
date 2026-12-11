@@ -83,6 +83,22 @@ the experiment's full environment; do not compare partial rows as if complete.
   the shared conservative rule (four times worst GPU-stage time plus measured CPU encode/decode time < 50 s), not an
   average speed claim from a single run.
 
+## Smoke execution: structural pass, mixed small effect
+
+Job `1011359` used tree `6572874` and completed with marker rc 0 after 97 allocated seconds (1.62 SU). The exact
+2-config smoke has matching two-row identities, masks and layer-kept counts, active profile metadata, configs with
+`channel=off|rms`, finite outputs and no hooks. Baseline/RMS ratios 50.26/56.00 across the same two items (+11.38%),
+with saved bytes falling 10.25% (the artifact including profile overhead, not a nominal-bits estimate). Base total P
+was 100, RMS total P was 95: both scores were unchanged on niah_multikey_3, while cwe fell from 1.0 to 0.9. This N=2
+effect is not an adoption or drop decision and is consciously not extrapolated to dev2 / official behavior. Peak
+allocated memory was 18.35 GiB in both arms; the slowest H200 item in this smoke took 7.53 s (base) versus 6.36 s
+(RMS), but no interleaved timing test was done.
+
+This proves the new path runs through the real agnostic harness and that it can move actual bytes in the intended
+direction. It has not tested whether RMS assignment beats the same-profile shuffle, uniform K2 or its own quantization
+noise. The shared w2 global table and new oracle show the remaining bottleneck is a small number of non-monotone qa
+items, so the ratio improvement alone is insufficient reason to propose a candidate.
+
 ### Budget
 
 At most 60 SU for the entire direction, including smoke, dev and only a warranted dev2. Existing baseline/reference
