@@ -159,7 +159,7 @@ def selftest():
         for r in (64, 32, 16):
             assert recon_bytes(g, rank=r) == n7b.recon_bytes(g, rank=r), f"driver and n7b disagree on k={k} r={r}"
     ct = cost_table(orig, 1)
-    assert abs(ct[3]["ratio_if_global_assets"] - BASE_RATIO / (5 / 8)) < 1e-6, ct[3]
+    assert abs(ct[3]["ratio_if_global_assets"] - BASE_RATIO / (5 / 8)) < 0.01, ct[3]   # rounded to 2 dp
     assert ct[3]["ratio_if_charged_per_item"] < BASE_RATIO, "a charged per-item predictor must not raise the ratio"
     assert ct[1]["ratio_if_global_assets"] > ct[1]["ratio_if_charged_per_item"]
     log(f"selftest ok: 3-group recon recovers all three mixes, fit/apply == intervene_groups, cross-item apply "
