@@ -70,10 +70,11 @@ def main(tight, control, c30, base):
                                                             "bc", "bt")}
     total["tmax"] = max(f["tmax"] for f in fams.values())
     total["src"] = set().union(*(f["src"] for f in fams.values()))
+    pct = lambda a, b: f"{100 * a / b:6.2f}" if b else "   n/a"  # noqa: E731
     print("family  n  identity  control (P)        tight (P)          +/-   ratio ctl -> tight   saved   max t")
     for name, f in [*fams.items(), ("pooled", total)]:
-        print(f"{name:7s} {f['n']:2d} {f['ident']:7.3f}  {f['ctl']:7.3f} ({100 * f['ctl'] / f['ident']:6.2f})  "
-              f"{f['tight']:7.3f} ({100 * f['tight'] / f['ident']:6.2f})  +{f['gain']}/-{f['loss']}  "
+        print(f"{name:7s} {f['n']:2d} {f['ident']:7.3f}  {f['ctl']:7.3f} ({pct(f['ctl'], f['ident'])})  "
+              f"{f['tight']:7.3f} ({pct(f['tight'], f['ident'])})  +{f['gain']}/-{f['loss']}  "
               f"{f['orig'] / f['bc']:7.3f} -> {f['orig'] / f['bt']:7.3f}  {1 - f['bt'] / f['bc']:6.2%}  "
               f"{f['tmax']:5.1f}s  [{','.join(sorted(f['src']))}]")
     print(f"pooled bytes: control {total['bc']:,} tight {total['bt']:,}")

@@ -50,3 +50,32 @@ A pass supports only a submission decision by the person. It is not an official 
 
 Inside a one-GPU allocation, from `kvhack/`, with the team's offline caches: see `job.sh` in the issue.
 Then pair the records with `notes/p08/pair.py`.
+
+## Result (job 527160, H200, 6:21, inner rc tight=0 control=0)
+
+Re-packed `compress.py` a10c56facd33 and `assets.pt` 190b6691ecfc, both matching the candidate. The control packed to
+compress.py ff5c012e66c3 with the same assets.
+
+The two cache checks matched exactly: the same prediction and the same bytes as c30_side, on one MRCR item and one
+RULER item.
+
+| family | n | containment identity / control / tight | +/− vs control | ratio control → tight | bytes saved | max item time |
+|---|---|---|---|---|---|---|
+| MRCR dev | 6 | 1 / 1 / 1 | 0 / 0 | 70.81 → 72.49 | 2.32% | 33.9 s |
+| MRCR validation | 6 | 1 / 0 / 0 | 0 / 0 | 70.81 → 72.26 | 2.00% | 35.6 s |
+| RULER 8k | 6 | 4.9 / 6 / 6 | 0 / 0 | 71.24 → 73.45 | 3.01% | 7.5 s |
+| LongBench dev | 6 | 0 / 1 / 1 | 0 / 0 | 74.47 → 75.02 | 0.73% | 9.4 s |
+| pooled | 24 | 6.9 / 8 / 8 | 0 / 0 | 71.85 → 73.31 | 1.98% | 35.6 s |
+
+- Pooled bytes: 457,707,352 (control) → 448,640,664 (tight).
+- 12 of the 14 same-job pairs give identical text.
+- Peak memory is 21.5 GB.
+- Times are from two processes sharing one H200.
+
+**Reading:**
+- **Quality** is confirmed: 0 net losses against the control, on 24 new items.
+- **Rate** misses #94's 5% bar on these items: 1.98% pooled. On RULER 8k the saving is 3.0%, against #94's 13.5% on
+  RULER 16k offset 2.
+- Most of #94's saving came from those RULER 16k items, so the gain depends on the content and is smaller on this
+  mix.
+- The MRCR identity containment here is 1/6 and 1/6, so containment barely discriminates on these items.
