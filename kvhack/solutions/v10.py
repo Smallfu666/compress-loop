@@ -32,6 +32,11 @@ SINK = 4  # first tokens: v8's 4-bit row quantiser, outside the transform
 # KVH_SINK_EXACT=1: store the sink tokens' K/V as the original bf16 instead (KVTC App. B.3: compressing
 # attention sinks is what collapses accuracy at high ratio). The default "0" leaves every archive unchanged.
 SINK_EXACT = os.environ.get("KVH_SINK_EXACT", "0") == "1"
+# KVH_SCORE=ea: Expected Attention (arXiv 2510.00636): the closed-form expected attention of future queries, from the
+# mean / covariance of the last EA_WINDOW context queries with RoPE averaged over EA_FUTURE positions, times |v|.
+EA_WINDOW, EA_FUTURE = 1024, 512
+# KVH_MERGE=1: fold each evicted body V row into the nearest kept row, weighted by exp(score) (WeightedKV, KeepKV).
+MERGE = os.environ.get("KVH_MERGE", "0") == "1"
 TAIL = int(os.environ.get("KVH_TAIL", "128"))  # last tokens: always kept, coded with a smaller step
 NGRP = 50  # 25 groups per vector kind: clamp(bin, -4, 20) + 4, plus 25 for V
 CTX_U_BUCKETS = int(os.environ.get("KVH_CTX_BUCKETS", "8"))
@@ -948,7 +953,7 @@ class KVCompressor:
 
     def __init__(self, model, tokenizer):
         self.score = os.environ.get("KVH_SCORE", "kvzap")
-        if self.score not in ("kvzap", "kvzip", "kvzip+", "union"):
+        if self.score not in ("kvzap", "kvzip", "kvzip+", "union", "ea"):
             raise ValueError("KVH_SCORE must be kvzap, kvzip, kvzip+ or union")
         self.model, self.tok = model, tokenizer
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
@@ -1065,6 +1070,9 @@ class KVCompressor:
 
     @torch.no_grad()
     def observe_prefill(self, layer_idx, hidden_states, queries, keys, values):
+        if self.score == "ea":
+            self.seen[int(layer_idx)] = self._ea_scores(queries, keys, values)
+            return
         if self.score not in ("kvzap", "union"):
             return
         # KVzap's linear head reads one token's hidden state alone, so the score can be taken here instead of
@@ -1082,6 +1090,55 @@ class KVCompressor:
         for a in range(0, h.shape[1], 4096):
             out[a:a + 4096] = F.linear(h[0, a:a + 4096], w, b).float()
         self.seen[int(layer_idx)] = out.T.contiguous()
+
+    @staticmethod
+    def _ea_scores(queries, keys, values):
+        """log(expected attention of future queries, averaged over the GQA group, times |v|): [kv_heads, n]."""
+        q, k = queries[0].float(), keys[0].float()            # [32, n, d], [8, n, d], post-RoPE
+        Hq, n, d = q.shape
+        Hk = k.shape[0]
+        w = min(EA_WINDOW, n)
+        cos, sin = rope_cos_sin(n + EA_FUTURE, d, q.device)
+        qp = rope(q[:, n - w:].transpose(0, 1), cos[n - w:n], sin[n - w:n], inverse=True).transpose(0, 1)
+        mu = qp.mean(1)
+        xc = qp - mu[:, None]
+        sig = xc.transpose(1, 2) @ xc / w                      # [32, d, d]
+        # mean future rotation R = E_t RoPE(t), t in [n, n + EA_FUTURE): linear in (cos, sin), so average those
+        eye = torch.eye(d, device=q.device)[:, None, :]
+        R = rope(eye, cos[n:].mean(0, keepdim=True), sin[n:].mean(0, keepdim=True))[:, 0, :].T
+        mut, sigt = mu @ R.T, R @ sig @ R.T
+        g = Hq // Hk
+        out = torch.empty(Hk, n, device=q.device)
+        for h in range(Hk):
+            kh = k[h]
+            s = (mut[h * g:(h + 1) * g] @ kh.T) / math.sqrt(d) \
+                + torch.stack([((kh @ sigt[h * g + i]) * kh).sum(-1) for i in range(g)]) / (2 * d)
+            p = torch.softmax(s, -1).mean(0)
+            out[h] = torch.log(p * values[0, h].float().norm(dim=-1) + 1e-30)
+        return out
+
+    @staticmethod
+    def _merge_v(v, keep, score, nsink):
+        """v [n, heads, d] float; keep / score [heads, nbody]. Evicted body rows are folded into the nearest kept row."""
+        out = v.clone()
+        for h in range(keep.shape[0]):
+            kept = keep[h].nonzero().squeeze(1)
+            ev = (~keep[h]).nonzero().squeeze(1)
+            if ev.numel() == 0 or kept.numel() == 0:
+                continue
+            a = torch.exp(score[h] - score[h].max()).float()
+            if kept.numel() == 1:
+                near = torch.zeros_like(ev)
+            else:
+                j = torch.searchsorted(kept, ev).clamp(1, kept.numel() - 1)
+                near = torch.where((ev - kept[j - 1]) <= (kept[j] - ev), j - 1, j)
+            rows = v[nsink + kept, h]
+            wsum = a[kept].clone()
+            vsum = rows * wsum[:, None]
+            wsum.index_add_(0, near, a[ev])
+            vsum.index_add_(0, near, v[nsink + ev, h] * a[ev][:, None])
+            out[nsink + kept, h] = vsum / wsum[:, None].clamp_min(1e-30)
+        return out
 
     def _scores(self, kv):
         n, Hn = kv[0][0].shape[2], kv[0][0].shape[1]
@@ -1455,7 +1512,7 @@ class KVCompressor:
                 # A slot is kept when either selector ranks it high: KVzip holds RULER, KVzap holds MRCR (#71).
                 scores = torch.maximum(_pct(self._scores(kv)), _pct(self._recon_scores(kv, info)))
             else:
-                scores = self._scores(kv) if self.score == "kvzap" else self._recon_scores(kv, info)
+                scores = self._scores(kv) if self.score in ("kvzap", "ea") else self._recon_scores(kv, info)
             mask = self._select(scores, nsink, nbody, ntail)
             layout = self._layout(mask, ntail, steps, tstep, H, var)
             if self.lossless_pred:
@@ -1468,6 +1525,7 @@ class KVCompressor:
             if self.tiers:
                 f, hi, lo = self.tiers
                 tier_bits = self._apply_tiers(layout, var, steps, hi, lo, scores=scores[:, :, nsink:], fraction=f)
+            mscores = scores[:, :, nsink:] if MERGE else None
             del scores
             columns = torch.zeros_like(var, dtype=torch.bool) if self.rnd != 0.5 and nbody > ntail else None
             fitted = torch.zeros((L, 2), dtype=torch.float16, device=dev) if self.auto_shrink and nbody > ntail else None
@@ -1486,6 +1544,8 @@ class KVCompressor:
                 if state:
                     state.layer(l)
                 raw = [K[0].float().transpose(0, 1), V[0].float().transpose(0, 1)]  # [tokens, heads, dim], post-RoPE
+                if MERGE and nbody and self.unit == "head":
+                    raw[1] = self._merge_v(raw[1], mask[l], mscores[l], nsink)
                 if nsink and SINK_EXACT:
                     sk.append(K[0, :, :nsink].transpose(0, 1).contiguous())  # bf16 [nsink, heads, dim], post-RoPE
                     sv.append(V[0, :, :nsink].transpose(0, 1).contiguous())
