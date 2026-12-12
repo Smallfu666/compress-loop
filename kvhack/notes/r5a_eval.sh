@@ -66,6 +66,30 @@ print(f"preflight ok: {len(items)} items, baseline {len(base)} rows, identity sc
       f"{sum(r['score'] for r in base):.2f}")
 PY
 
+# Pack the three arms here, from the committed tables, so the run is reproducible from the commit alone (the packed
+# artifacts are 14 MB each and stay out of git).  Same codec source, same basis, only KVH_KEEPC differs.
+"$PY" - <<'PYPACK' || exit 8
+import hashlib, json, subprocess, sys, os
+alloc = json.load(open("out/r5a_alloc.json"))
+f0 = alloc["control_body_frac"]
+tables = {"kvzap": None, "uni": ",".join([f"{f0:.5f}"] * 288),
+          "mm": ",".join(f"{x:.5f}" for x in alloc["table_maxmin"])}
+common = ["--klt", os.environ.get("R5A_KLT", os.environ["KVH_STORE"] + "/klt_v1.pt"),
+          "--kvzap", os.environ.get("R5A_KVZAP", os.environ["KVH_STORE"] + "/assets_kvzap.pt"),
+          "--unit", "head", "--fit", "all", "--source", "solutions/v15.py"]
+base = ["KVH_KEEP=0.12", "KVH_STEP_K=1.6", "KVH_STEP_V=1.5", "KVH_NORM_K=row"]
+for arm, tab in tables.items():
+    cmd = [sys.executable, "tools/pack_v10.py", *common, "--out-dir", f"out/r5a_{arm}", *base]
+    if tab:
+        cmd.append("KVH_KEEPC=" + tab)
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        print(r.stdout[-2000:], r.stderr[-2000:]); sys.exit(r.returncode)
+    h = hashlib.sha256(open(f"out/r5a_{arm}/compress.py", "rb").read()).hexdigest()
+    a = hashlib.sha256(open(f"out/r5a_{arm}/assets.pt", "rb").read()).hexdigest()
+    print(f"packed {arm}: compress.py sha256={h} assets sha256={a[:16]}")
+PYPACK
+
 DEADLINE=$(( $(date +%s) + ${R5A_BUDGET_S:-700} ))
 left=$(( DEADLINE - $(date +%s) ))
 ARMS=${R5A_ARMS:-"kvzap uni mm"}
