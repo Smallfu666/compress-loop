@@ -98,12 +98,14 @@ def selftest():
         assert k.shape == (1, 8, n, 128) and v.shape == (1, 8, n, 128), (mode, k.shape)
         assert torch.isfinite(k).all() and torch.isfinite(v).all(), mode
         assert torch.equal(k[0, others], kv[0][0][0, others]), f"{mode} touched another group"
-        assert not torch.equal(k[0, 3], kv[0][0][0, 3]), f"{mode} did nothing to group 3"
         if mode == "window25":
+            # Mask-only: the group's K/V are deliberately unchanged, which is exactly why it costs 0.25x.
+            assert torch.equal(k[0, 3], kv[0][0][0, 3]), "window25 must not rewrite the tensors"
             assert mask is not None and tuple(mask.shape) == (1, 8, n), mask
             assert bool(mask[0, 3][n - keep:].all()) and not bool(mask[0, 3][:n - keep].any())
             assert bool(mask[0, others].all()), "window25 must not restrict any other group"
         else:
+            assert not torch.equal(k[0, 3], kv[0][0][0, 3]), f"{mode} did nothing to group 3"
             assert mask is None, f"{mode} must not set a decode mask"
         if mode == "bits2":
             assert len(torch.unique(k[0, 3])) <= 4, torch.unique(k[0, 3])
