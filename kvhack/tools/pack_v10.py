@@ -4,6 +4,7 @@ Usage: python tools/pack_v10.py --klt klt_v1.pt --kvzap assets_kvzap.pt --unit l
            --out-dir out/v10 [--sens sens.pt] [--pred weights.pt [--pred-previous-layer]] [KVH_KEEP=0.2 ...]
 
 For fixed ctx tables use a fit_pred.py --ctx-from bundle with --pred, KVH_PRED=ctx and KVH_CTX_TABLES=fixed.
+For KVH_CTX_PASSES=2 or 3 use --pred with a fit_pred.py --ctx-temporal bundle.
 
 compress.py is solutions/v10.py with the rANS codec inlined and every KVH_* lookup replaced by the value given on
 the command line (the source default otherwise); the output may not read the environment, import a second module or
@@ -214,6 +215,10 @@ def main(argv=None):
     pred_mode = vals.get("KVH_PRED", "1" if a.pred else "0")
     if pred_mode not in (("1", "int", "ctx") if a.pred else ("0",)):
         raise SystemExit("KVH_PRED must agree with --pred")
+    passes = vals.get("KVH_CTX_PASSES", "1")
+    if passes not in ("1", "2", "3") or (passes != "1" and pred_mode != "ctx"):
+        raise SystemExit("KVH_CTX_PASSES expects 1, or 2/3 with KVH_PRED=ctx")
+    passes = int(passes)
     policy = vals.get("KVH_CTX_TABLES", "archive")
     if policy not in ("archive", "fixed") or (policy == "fixed" and pred_mode != "ctx"):
         raise SystemExit("fixed tables require KVH_PRED=ctx and KVH_CTX_TABLES=fixed")
@@ -257,6 +262,13 @@ def main(argv=None):
             raise SystemExit(f"KVH_PRED={pred_mode} requires VK predictor weights")
         if pred_mode == "int" and pred["previous"]:
             raise SystemExit("KVH_PRED=int requires VK independent predictor weights")
+        temporal = pred.pop("ctx_temporal", None)
+        if passes > 1:
+            expected = (*var.shape[:-1], 2, 2, var.shape[-1])
+            if (not isinstance(temporal, torch.Tensor) or temporal.dtype != torch.float16
+                    or temporal.shape != expected or not temporal.isfinite().all()):
+                raise SystemExit("temporal passes require fp16 weights from fit_pred.py --ctx-temporal")
+            pred["ctx_temporal"] = temporal[..., :passes - 1, :, :].contiguous()
         if scale_bins == "1":
             pred.pop("ctx_scale", None)
         else:
@@ -285,12 +297,12 @@ def main(argv=None):
 
     os.makedirs(a.out_dir, exist_ok=True)
     dst = os.path.join(a.out_dir, "assets.pt")
-    limit = CTX_LIMIT if new_ctx else LIMIT
+    limit = CTX_LIMIT if new_ctx and passes == 1 else LIMIT
     with tempfile.TemporaryDirectory(dir=a.out_dir) as scratch:
         staged = os.path.join(scratch, "assets.pt")
         torch.save(assets, staged)
         size = os.path.getsize(staged)
-        if new_ctx and size > limit:
+        if (new_ctx or passes > 1) and size > limit:
             assets["pred"] = deflate_weights(assets["pred"])
             torch.save(assets, staged)
             print(f"lossless fp16 weight packing: {size} -> {os.path.getsize(staged)} asset bytes")

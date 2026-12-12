@@ -9,7 +9,8 @@ Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap 
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
 KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
-KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_PACK2, KVH_ASSETS, KVH_LOG.
+KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_CTX_PASSES,
+KVH_PACK2, KVH_ASSETS, KVH_LOG.
 """
 import json
 import math
@@ -386,6 +387,42 @@ def _ctx_strength(x):
     return x[:, :-1].abs().mean(1, keepdim=True)
 
 
+def _ctx_bucket(u):
+    center = CTX_U_BUCKETS // 2
+    resolution = 2 if CTX_U_BUCKETS == 8 else 4
+    return (resolution * u).round().clamp_(1 - center, center - 1).short() + center
+
+
+def _ctx_passes(count):
+    stride = 1 << (count - 1)
+    yield slice(0, None, stride), 0
+    while stride > 1:
+        gap = stride // 2
+        yield slice(gap, None, stride), gap
+        stride = gap
+
+
+def _ctx_visit_order(rec, passes):
+    rows = torch.arange(rec["rows"].numel(), device=rec["rows"].device)
+    return torch.cat([rows[a:b][part] for a, _, b in rec["spans"] for part, _ in _ctx_passes(passes)])
+
+
+def _ctx_refine(ids, decoded, prediction, step, gap, weights):
+    stride = 2 * gap
+    right = decoded[stride::stride]
+    if not len(right):
+        return
+    # Only rows with both neighbours change bucket. Keep the spread group and scale bucket.
+    interior = slice(gap, -gap, stride)
+    target = ids[interior]
+    mean = (decoded[:-stride:stride].double() + right) * 0.5
+    a, b = weights
+    p = mean * a + prediction[interior] * b
+    location = _ctx_bucket(p / step[interior, None])
+    old = (target // CTX_SCALE_BUCKETS) % CTX_U_BUCKETS
+    target.add_((location - old) * CTX_SCALE_BUCKETS)
+
+
 def _ctx_symbol(s):
     v = s.int()
     return torch.where(v.abs() <= CTX_ALPHA, v + CTX_ALPHA, CTX_SYMBOLS - 1)
@@ -549,15 +586,20 @@ class PredState:
             return x, torch.stack([b[:, -1] for b in blocks], dim=1).any(dim=1)
         return x
 
-    def contexts(self, key, pos, step, width):
-        ctx = torch.zeros((len(pos), width), dtype=torch.int16, device=pos.device)
+    def ctx_prediction(self, key, pos):
         x, present = self.features(key, pos, with_presence=True)
-        if x is not None:
-            x = x.double()
-            u = (x @ self.pred["weights"][key]) / step[:, None]
-            center = CTX_U_BUCKETS // 2
-            resolution = 2 if CTX_U_BUCKETS == 8 else 4
-            buckets = (resolution * u).round().clamp_(1 - center, center - 1).short() + center
+        if x is None:
+            return None, None, None
+        x = x.double()
+        return x @ self.pred["weights"][key], present, x
+
+    def contexts(self, key, pos, step, width, with_prediction=False):
+        ctx = torch.zeros((len(pos), width), dtype=torch.int16, device=pos.device)
+        prediction = torch.zeros_like(ctx, dtype=torch.float64) if with_prediction else None
+        p, present, x = self.ctx_prediction(key, pos)
+        if p is not None:
+            cols = self.pred["cols"][key]
+            buckets = _ctx_bucket(p / step[:, None])
             if CTX_SCALE_BUCKETS > 1:
                 intercept, slope = self.pred["ctx_scale"][key]
                 mad = (intercept + slope * _ctx_strength(x)) / step[:, None]
@@ -565,8 +607,10 @@ class PredState:
                 if CTX_SCALE_BUCKETS == 4:
                     scale += (mad >= 0.25).short() + (mad >= 1).short()
                 buckets = buckets * CTX_SCALE_BUCKETS + scale
-            ctx.index_copy_(1, self.pred["cols"][key], buckets.masked_fill_(~present[:, None], 0))
-        return ctx
+            ctx.index_copy_(1, cols, buckets.masked_fill_(~present[:, None], 0))
+            if with_prediction:
+                prediction.index_copy_(1, cols, p.masked_fill_(~present[:, None], 0))
+        return (ctx, prediction) if with_prediction else ctx
 
     def remember(self, key, pos, decoded):
         cols = self.pred["cols"][key]
@@ -732,6 +776,9 @@ class KVCompressor:
         pred_mode = os.environ.get("KVH_PRED", "0")
         self.int_pred = pred_mode == "int"
         self.ctx_pred = pred_mode == "ctx"
+        self.ctx_passes = int(os.environ.get("KVH_CTX_PASSES", "1"))
+        if self.ctx_passes not in (1, 2, 3) or (self.ctx_passes > 1 and not self.ctx_pred):
+            raise ValueError("KVH_CTX_PASSES expects 1, or 2/3 with KVH_PRED=ctx")
         self.lossless_pred = self.int_pred or self.ctx_pred
         self.ctx_freq = None
         if pred_mode in ("1", "int", "ctx"):
@@ -750,6 +797,8 @@ class KVCompressor:
                     raise ValueError("invalid ctx predictor order or bucket count")
                 if CTX_SCALE_BUCKETS > 1 and "ctx_scale" not in self.pred:
                     raise ValueError("scale buckets require fitted ctx_scale weights")
+                if self.ctx_passes > 1 and "ctx_temporal" not in self.pred:
+                    raise ValueError("temporal passes require fitted ctx_temporal weights")
                 if policy == "fixed":
                     if self.ctx_spec != CTX_726:
                         raise ValueError("fixed ctx tables require independent layers and the original eight buckets")
@@ -781,6 +830,8 @@ class KVCompressor:
                 self._pred["weights"] = {k: w.to(dev, dtype) for k, w in self.pred["weights"].items()}
                 if self.ctx_pred and CTX_SCALE_BUCKETS > 1:
                     self._pred["ctx_scale"] = {k: w.to(dev, dtype) for k, w in self.pred["ctx_scale"].items()}
+                if self.ctx_passes > 1:
+                    self._pred["ctx_temporal"] = self.pred["ctx_temporal"].to(dev, dtype)
             self._ctx_freq = self.ctx_freq.to(dev) if self.ctx_freq is not None else None
             self._on = dev
         return self._B, self._V
@@ -1056,31 +1107,43 @@ class KVCompressor:
     def _ctx_rows(self, state, l, j, rec, cmask, shrink, *, symbols=None, queues=None):
         width = cmask.shape[1]
         step = rec.get("decode_step", rec["stepr"])
-        coeff = torch.empty(cmask.shape, dtype=torch.float32, device=cmask.device)
-        groups = []
+        body = rec["body"]
+        if symbols is None:
+            coeff = torch.empty(cmask.shape, dtype=torch.float32, device=cmask.device)
+            groups = None
+        else:
+            q = symbols.masked_fill(~cmask, 0).float()
+            coeff = self._reconstruct(q, dict(body=body, stepr=step), shrink)
+            groups = torch.empty_like(symbols)
         for h, (a, m, b) in enumerate(rec["spans"]):
             if a == b:
                 continue
             key, pos = (l, j, h), rec["rows"][a:b]
-            ids = state.contexts(key, pos, step[a:b], width)
+            if self.ctx_passes == 1:
+                ids = state.contexts(key, pos, step[a:b], width)
+            else:
+                ids, prediction = state.contexts(key, pos, step[a:b], width, with_prediction=True)
             body_group = rec["gb"][h]
             if "high" in rec:
                 body_group = torch.where(rec["high"][a:m, None], rec["gh"][h], body_group)
             body_rows = m - a
             ids[:body_rows] += body_group.short() * CTX_BUCKETS
             ids[body_rows:] += rec["gt"][h].short() * CTX_BUCKETS
-            live = cmask[a:b]
-            ids = ids[live]
-            if symbols is None:
-                q = torch.zeros_like(coeff[a:b])
-                if ids.numel():
-                    q[live] = queues.take(ids).float()
-            else:
-                groups.append(ids)
-                q = symbols[a:b].masked_fill(~live, 0).float()
-            coeff[a:b] = self._reconstruct(q, dict(body=rec["body"][a:b], stepr=step[a:b]), shrink)
+            for part, gap in _ctx_passes(self.ctx_passes):
+                if gap:
+                    weights = self._pred["ctx_temporal"][l, j, h, gap - 1]
+                    _ctx_refine(ids, coeff[a:b], prediction, step[a:b], gap, weights)
+                if symbols is None:
+                    live = cmask[a:b][part]
+                    q = torch.zeros_like(coeff[a:b][part])
+                    pass_ids = ids[part][live]
+                    if pass_ids.numel():
+                        q[live] = queues.take(pass_ids).float()
+                    coeff[a:b][part] = self._reconstruct(q, dict(body=body[a:b][part], stepr=step[a:b][part]), shrink)
+            if groups is not None:
+                groups[a:b] = ids
             state.remember(key, pos, coeff[a:b])
-        return coeff, torch.cat(groups) if groups else None
+        return coeff, groups
 
     @staticmethod
     def _read_steps(header):
@@ -1274,11 +1337,18 @@ class KVCompressor:
                         shrink = fitted[l, j].float()
                     if self.ctx_pred:
                         q = q.short()
-                        coeff, group = self._ctx_rows(state, l, j, rec, cmask, shrink, symbols=q)
-                    elif state:
-                        data = q if self.int_pred else y
-                        q, coeff = self._pred_rows(state, l, j, data, rec, cmask, shrink, True)
-                    codes = q[cmask]
+                        coeff, ids = self._ctx_rows(state, l, j, rec, cmask, shrink, symbols=q)
+                        if self.ctx_passes > 1:
+                            visit = _ctx_visit_order(rec, self.ctx_passes)
+                            live = cmask[visit]
+                            codes, group = q[visit][live], ids[visit][live]
+                        else:
+                            codes, group = q[cmask], ids[cmask]
+                    else:
+                        if state:
+                            data = q if self.int_pred else y
+                            q, coeff = self._pred_rows(state, l, j, data, rec, cmask, shrink, True)
+                        codes = q[cmask]
                     if self.int_pred:
                         # The rANS escape payload is int16. Reserve its minimum for wider differences.
                         wide = (codes < -32767) | (codes > 32767)
@@ -1335,6 +1405,8 @@ class KVCompressor:
                 obj["pred"] = self.pred_tag
                 if self.ctx_pred and self.ctx_spec != CTX_726:
                     obj["ctx_spec"] = self.ctx_spec
+                if self.ctx_passes > 1:
+                    obj["ctx_passes"] = self.ctx_passes
                 if any(part.numel() for part in wide_parts):
                     obj["pred_wide"] = torch.cat(wide_parts)
             if self.tiers:
@@ -1371,7 +1443,13 @@ class KVCompressor:
                         q, group = next(streams)
                         if self.ctx_pred:
                             group = (group // CTX_BUCKETS).byte()
-                        row, col = self._code_mask(rec).cpu().nonzero(as_tuple=True)
+                        live = self._code_mask(rec).cpu()
+                        if self.ctx_passes > 1:
+                            visit = _ctx_visit_order(rec, self.ctx_passes).cpu()
+                            row, col = live[visit].nonzero(as_tuple=True)
+                            row = visit[row]
+                        else:
+                            row, col = live.nonzero(as_tuple=True)
                         counts = rec["Rl"]
                         head = rec["head"].cpu()[row]
                         starts = torch.tensor([0, *counts[:-1]]).cumsum(0)
@@ -1422,6 +1500,8 @@ class KVCompressor:
                 raise ValueError("archive requires matching predictor assets")
             if self.ctx_pred and c.get("ctx_spec", CTX_726) != self.ctx_spec:
                 raise ValueError("archive requires matching ctx layer and bucket settings")
+            if self.ctx_pred and c.get("ctx_passes", 1) != self.ctx_passes:
+                raise ValueError("archive requires matching ctx pass count")
             state = PredState(nbody, self._pred)
             order = tuple("KV".index(k) for k in self.pred["order"])
         dv = H * d if self.unit == "layer" else d
