@@ -1,0 +1,436 @@
+{
+ "anchor": {
+  "arm": "LIN int8 rank 256",
+  "bytes": 262144,
+  "MB": 0.25,
+  "val": 0.1317,
+  "test": 0.1513,
+  "brief_anchor": 0.0419,
+  "note": "brief's 0.0419 is L18K only; measured L18K here = 0.0462 (same coordinate, val split; the 10% gap is the split)"
+ },
+ "best_nonlinear": {
+  "arm": "mlp_h1024@256",
+  "bytes": 1573888,
+  "MB": 1.501,
+  "val": 0.1281,
+  "test": 0.1527,
+  "rank_equiv": 264.0,
+  "linear_bytes_at_that_rank": 270380,
+  "assets_multiplier_vs_linear": 5.82
+ },
+ "best_linear_at_or_below_that_budget": {
+  "residual": 0.0,
+  "bytes": 1048576,
+  "arm": "int8r1024"
+ },
+ "nonlinear_over_linear_at_equal_bytes": 512906404633.36,
+ "best_linear_within_the_anchor_budget": {
+  "residual": 0.1317,
+  "bytes": 262144,
+  "arm": "int8r256"
+ },
+ "fixed_rank_256_nonlinear_gain_vs_linear": {
+  "val_mean": {
+   "h204": -0.0201,
+   "h1024": -0.0473
+  },
+  "test_mean": {
+   "h204": -0.0022,
+   "h1024": -0.0038
+  }
+ },
+ "per_block_test_gain_h204": {
+  "L0K": -0.0308,
+  "L0V": -0.0305,
+  "L18K": 0.0258,
+  "L18V": 0.0123,
+  "L35K": 0.0079,
+  "L35V": 0.002
+ },
+ "per_block_test_gain_h1024": {
+  "L0K": -0.1369,
+  "L0V": -0.1153,
+  "L18K": 0.0849,
+  "L18V": 0.0856,
+  "L35K": 0.0281,
+  "L35V": 0.0307
+ },
+ "shared_trunk": {
+  "shared_K_256": {
+   "mean_val_shared": 0.3031,
+   "mean_val_per_layer_r256": 0.0639,
+   "bytes_all_36_layers": 262144
+  },
+  "shared_V_256": {
+   "mean_val_shared": 0.5842,
+   "mean_val_per_layer_r256": 0.1937,
+   "bytes_all_36_layers": 262144
+  },
+  "shared_K_512": {
+   "mean_val_shared": 0.1234,
+   "mean_val_per_layer_r256": 0.0639,
+   "bytes_all_36_layers": 524288
+  },
+  "shared_V_512": {
+   "mean_val_shared": 0.3326,
+   "mean_val_per_layer_r256": 0.1937,
+   "bytes_all_36_layers": 524288
+  }
+ },
+ "four_bit": {
+  "xr256": {
+   "int8_val": 0.03024403005838394,
+   "q4g32_val": 0.04269929602742195
+  },
+  "xr512": {
+   "int8_val": 0.010494438000023365,
+   "q4g32_val": 0.0231691375374794
+  }
+ },
+ "rows": [
+  {
+   "arm": "mlp_h1024@256",
+   "bytes": 1573888,
+   "MB": 1.501,
+   "val": 0.1281,
+   "test": 0.1527,
+   "rank_equiv": 264.0,
+   "linear_bytes_at_that_rank": 270380,
+   "assets_multiplier_vs_linear": 5.82
+  },
+  {
+   "arm": "mlp_h512@256",
+   "bytes": 918016,
+   "MB": 0.875,
+   "val": 0.1288,
+   "test": 0.152,
+   "rank_equiv": 263.0,
+   "linear_bytes_at_that_rank": 268818,
+   "assets_multiplier_vs_linear": 3.42
+  },
+  {
+   "arm": "mlp_h204@256",
+   "bytes": 523468,
+   "MB": 0.499,
+   "val": 0.1297,
+   "test": 0.1511,
+   "rank_equiv": 261.0,
+   "linear_bytes_at_that_rank": 266756,
+   "assets_multiplier_vs_linear": 1.96
+  },
+  {
+   "arm": "rf_sqK256@256",
+   "bytes": 591104,
+   "MB": 0.564,
+   "val": 0.1306,
+   "test": null,
+   "rank_equiv": 258.0,
+   "linear_bytes_at_that_rank": 264670,
+   "assets_multiplier_vs_linear": 2.23
+  },
+  {
+   "arm": "rf_tanhK256@256",
+   "bytes": 591104,
+   "MB": 0.564,
+   "val": 0.1313,
+   "test": null,
+   "rank_equiv": 257.0,
+   "linear_bytes_at_that_rank": 263013,
+   "assets_multiplier_vs_linear": 2.25
+  },
+  {
+   "arm": "rf_sqK64@256",
+   "bytes": 345344,
+   "MB": 0.329,
+   "val": 0.1313,
+   "test": null,
+   "rank_equiv": 257.0,
+   "linear_bytes_at_that_rank": 262991,
+   "assets_multiplier_vs_linear": 1.31
+  },
+  {
+   "arm": "ew_cat_sq@256",
+   "bytes": 525312,
+   "MB": 0.501,
+   "val": 0.1315,
+   "test": null,
+   "rank_equiv": 256.0,
+   "linear_bytes_at_that_rank": 262574,
+   "assets_multiplier_vs_linear": 2.0
+  },
+  {
+   "arm": "rf_tanhK64@256",
+   "bytes": 345344,
+   "MB": 0.329,
+   "val": 0.1315,
+   "test": null,
+   "rank_equiv": 256.0,
+   "linear_bytes_at_that_rank": 262515,
+   "assets_multiplier_vs_linear": 1.32
+  },
+  {
+   "arm": "rf_sqK1024@256",
+   "bytes": 1574144,
+   "MB": 1.501,
+   "val": 0.1352,
+   "test": null,
+   "rank_equiv": 249.0,
+   "linear_bytes_at_that_rank": 254605,
+   "assets_multiplier_vs_linear": 6.18
+  },
+  {
+   "arm": "rf_tanhK1024@256",
+   "bytes": 1574144,
+   "MB": 1.501,
+   "val": 0.1395,
+   "test": null,
+   "rank_equiv": 240.0,
+   "linear_bytes_at_that_rank": 245831,
+   "assets_multiplier_vs_linear": 6.4
+  },
+  {
+   "arm": "pure_tanh_h1024",
+   "bytes": 1442816,
+   "MB": 1.376,
+   "val": 0.1604,
+   "test": null,
+   "rank_equiv": 201.0,
+   "linear_bytes_at_that_rank": 206052,
+   "assets_multiplier_vs_linear": 7.0
+  },
+  {
+   "arm": "pure_relu_h1024",
+   "bytes": 1442816,
+   "MB": 1.376,
+   "val": 0.1632,
+   "test": null,
+   "rank_equiv": 197.0,
+   "linear_bytes_at_that_rank": 201262,
+   "assets_multiplier_vs_linear": 7.17
+  },
+  {
+   "arm": "ew_sgnsqrt@256",
+   "bytes": 263168,
+   "MB": 0.251,
+   "val": 0.1849,
+   "test": null,
+   "rank_equiv": 165.0,
+   "linear_bytes_at_that_rank": 168867,
+   "assets_multiplier_vs_linear": 1.56
+  },
+  {
+   "arm": "pure_tanh_h512",
+   "bytes": 721408,
+   "MB": 0.688,
+   "val": 0.1969,
+   "test": null,
+   "rank_equiv": 149.0,
+   "linear_bytes_at_that_rank": 152664,
+   "assets_multiplier_vs_linear": 4.73
+  },
+  {
+   "arm": "pure_relu_h512",
+   "bytes": 721408,
+   "MB": 0.688,
+   "val": 0.2096,
+   "test": null,
+   "rank_equiv": 134.0,
+   "linear_bytes_at_that_rank": 136763,
+   "assets_multiplier_vs_linear": 5.27
+  },
+  {
+   "arm": "ew_relu@256",
+   "bytes": 263168,
+   "MB": 0.251,
+   "val": 0.2934,
+   "test": null,
+   "rank_equiv": 67.0,
+   "linear_bytes_at_that_rank": 68959,
+   "assets_multiplier_vs_linear": 3.82
+  },
+  {
+   "arm": "pure_tanh_h204",
+   "bytes": 287436,
+   "MB": 0.274,
+   "val": 0.2948,
+   "test": null,
+   "rank_equiv": 66.0,
+   "linear_bytes_at_that_rank": 68015,
+   "assets_multiplier_vs_linear": 4.23
+  },
+  {
+   "arm": "pure_relu_h204",
+   "bytes": 287436,
+   "MB": 0.274,
+   "val": 0.3164,
+   "test": null,
+   "rank_equiv": 57.0,
+   "linear_bytes_at_that_rank": 58123,
+   "assets_multiplier_vs_linear": 4.95
+  },
+  {
+   "arm": "ew_cube@256",
+   "bytes": 263168,
+   "MB": 0.251,
+   "val": 0.4255,
+   "test": null,
+   "rank_equiv": 25.0,
+   "linear_bytes_at_that_rank": 26101,
+   "assets_multiplier_vs_linear": 10.08
+  },
+  {
+   "arm": "pure_sq_h1024",
+   "bytes": 1442816,
+   "MB": 1.376,
+   "val": 0.5112,
+   "test": null,
+   "rank_equiv": 14.0,
+   "linear_bytes_at_that_rank": 14569,
+   "assets_multiplier_vs_linear": 99.03
+  },
+  {
+   "arm": "pure_sq_h512",
+   "bytes": 721408,
+   "MB": 0.688,
+   "val": 0.5832,
+   "test": null,
+   "rank_equiv": 9.0,
+   "linear_bytes_at_that_rank": 8879,
+   "assets_multiplier_vs_linear": 81.25
+  },
+  {
+   "arm": "pure_sq_h204",
+   "bytes": 287436,
+   "MB": 0.274,
+   "val": 0.6908,
+   "test": null,
+   "rank_equiv": null,
+   "linear_bytes_at_that_rank": null,
+   "assets_multiplier_vs_linear": null
+  },
+  {
+   "arm": "ew_sq@256",
+   "bytes": 263168,
+   "MB": 0.251,
+   "val": 0.7414,
+   "test": null,
+   "rank_equiv": null,
+   "linear_bytes_at_that_rank": null,
+   "assets_multiplier_vs_linear": null
+  }
+ ],
+ "linear": [
+  {
+   "bits": "int8",
+   "rank": 8,
+   "bytes": 8192,
+   "MB": 0.008,
+   "val": 0.5926,
+   "test": 0.6024
+  },
+  {
+   "bits": "int8",
+   "rank": 16,
+   "bytes": 16384,
+   "MB": 0.016,
+   "val": 0.4902,
+   "test": 0.4967
+  },
+  {
+   "bits": "int8",
+   "rank": 32,
+   "bytes": 32768,
+   "MB": 0.031,
+   "val": 0.3862,
+   "test": 0.3979
+  },
+  {
+   "bits": "int8",
+   "rank": 64,
+   "bytes": 65536,
+   "MB": 0.062,
+   "val": 0.2985,
+   "test": 0.3162
+  },
+  {
+   "bits": "q4g32",
+   "rank": 128,
+   "bytes": 73728,
+   "MB": 0.07,
+   "val": 0.2231,
+   "test": null
+  },
+  {
+   "bits": "int8",
+   "rank": 128,
+   "bytes": 131072,
+   "MB": 0.125,
+   "val": 0.2143,
+   "test": 0.2357
+  },
+  {
+   "bits": "q4g32",
+   "rank": 256,
+   "bytes": 147456,
+   "MB": 0.141,
+   "val": 0.1413,
+   "test": null
+  },
+  {
+   "bits": "int8",
+   "rank": 192,
+   "bytes": 196608,
+   "MB": 0.188,
+   "val": 0.1659,
+   "test": 0.1869
+  },
+  {
+   "bits": "int8",
+   "rank": 256,
+   "bytes": 262144,
+   "MB": 0.25,
+   "val": 0.1317,
+   "test": 0.1513
+  },
+  {
+   "bits": "q4g32",
+   "rank": 512,
+   "bytes": 294912,
+   "MB": 0.281,
+   "val": 0.064,
+   "test": null
+  },
+  {
+   "bits": "int8",
+   "rank": 384,
+   "bytes": 393216,
+   "MB": 0.375,
+   "val": 0.0849,
+   "test": 0.1008
+  },
+  {
+   "bits": "int8",
+   "rank": 512,
+   "bytes": 524288,
+   "MB": 0.5,
+   "val": 0.0537,
+   "test": 0.0654
+  },
+  {
+   "bits": "int8",
+   "rank": 768,
+   "bytes": 786432,
+   "MB": 0.75,
+   "val": 0.0159,
+   "test": 0.0202
+  },
+  {
+   "bits": "int8",
+   "rank": 1024,
+   "bytes": 1048576,
+   "MB": 1.0,
+   "val": 0.0,
+   "test": 0.0
+  }
+ ]
+}

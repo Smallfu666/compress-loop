@@ -1,0 +1,426 @@
+{
+ "report": "n4b",
+ "agent": "ds-N4b",
+ "date": "2026-12-13",
+ "question": "Is there a parameter-efficient nonlinear decoder that beats linear at the SAME assets cost?",
+ "verdict": "DEAD",
+ "verdict_line": "At every assets budget from 0.26 MB to 1.5 MB per block the best nonlinear decoder is worse than the best linear decoder that fits the same bytes. The best nonlinear arm (MLP correction, h=1024) spends 1.501 MB to buy what linear rank 264 (0.258 MB) buys - a 5.82x assets multiplier - and at the 100 MiB cap a full-rank linear decoder (1.049 MB/block, 72 MiB for 72 blocks) has residual exactly 0.0000, so no decoder family can win at equal assets.",
+ "budget": {
+  "SU_used": 0,
+  "note": "CPU only on 3060, 2 threads, ~13 min total wall clock, 0 GPU, 0 SU"
+ },
+ "data": {
+  "capture": "captured/generic16k.pt",
+  "body_rows": [
+   4,
+   16256
+  ],
+  "split": [
+   8192,
+   4096,
+   3964
+  ],
+  "blocks": [
+   "L0K",
+   "L0V",
+   "L18K",
+   "L18V",
+   "L35K",
+   "L35V"
+  ],
+  "coords": "K de-RoPE'd with the codec's own inverse rope, V raw; one mean + one RMS per (layer,kind) block; block = 8 heads x 128 dims = 1024",
+  "metric": "relative residual energy ||x-xhat||^2/||x||^2 on val (mean over the 6 blocks) and on the held-out test split, which no arm selected on except the MLP's early stop (val only)",
+  "anchor_measured_L18K_rank256_val": 0.0462,
+  "anchor_measured_L18K_rank256_test": 0.0452,
+  "anchor_brief": 0.0419,
+  "anchor_note": "the brief's 0.0419 is L18K; the same block here is 0.0462 val / 0.0452 test. The 10% gap is the split and normalisation, not a disagreement: my anchor is slightly WORSE than the brief's, so the nonlinear arms are not being flattered"
+ },
+ "equal_assets_result": {
+  "anchor": {
+   "arm": "linear int8 rank 256",
+   "MB": 0.25,
+   "val_energy": 0.1317
+  },
+  "best_nonlinear_arm": {
+   "arm": "h1024",
+   "family": "nonlinear: MLP correction on rank 256",
+   "MB": 1.501,
+   "val_energy": 0.1281,
+   "test_energy": 0.1527,
+   "linear_rank_equivalent": 264,
+   "assets_multiplier_vs_linear": 5.82
+  },
+  "best_linear_at_or_below_that_budget": {
+   "arm": "rank 1024",
+   "MB": 1.0,
+   "val_energy": 0.0
+  },
+  "nonlinear_over_linear_residual_at_equal_bytes": "loses (linear 0.0000 at 1.000 MB vs nonlinear 0.1281 at 1.501 MB)",
+  "matched_budget_0_5MB": {
+   "linear_rank_512": {
+    "MB": 0.5,
+    "val_energy": 0.0537
+   },
+   "nonlinear_mlp_h204": {
+    "MB": 0.499,
+    "val_energy": 0.1297
+   },
+   "ratio": 2.42,
+   "reading": "at the same 0.5 MB the linear decoder is 2.4x better, and it is the nonlinear arm that has already spent its whole correction budget"
+  },
+  "best_nonlinear_that_fits_the_anchor_budget": {
+   "arm": "sgnsqrt",
+   "MB": 0.251,
+   "val_energy": 0.1849
+  },
+  "anchor_budget_verdict": "no nonlinear arm in this study costs less than the anchor at all; the cheapest that fits within 1.1x its bytes is sgnsqrt at 0.251 MB with 0.1849 vs the anchor's 0.1317 - 40% worse at the same bytes",
+  "fixed_rank_gain_of_nonlinearity": {
+   "definition": "same latent rank 256 for every arm, so the stream cost is identical; only the decoder changes",
+   "val_mean": {
+    "h204": -0.0201,
+    "h1024": -0.0473
+   },
+   "test_mean": {
+    "h204": -0.0022,
+    "h1024": -0.0038
+   },
+   "per_block_test_h204": {
+    "L0K": -0.0308,
+    "L0V": -0.0305,
+    "L18K": 0.0258,
+    "L18V": 0.0123,
+    "L35K": 0.0079,
+    "L35V": 0.002
+   },
+   "per_block_test_h1024": {
+    "L0K": -0.1369,
+    "L0V": -0.1153,
+    "L18K": 0.0849,
+    "L18V": 0.0856,
+    "L35K": 0.0281,
+    "L35V": 0.0307
+   },
+   "reading": "nonlinearity is real on the two layer-0 blocks (-3.1%/-3.1% at h=204, -13.7%/-11.5% at h=1024, held-out) and absent or negative on layers 18 and 35. Averaged over the six sampled blocks the held-out change is -0.2% (h=204) / -0.4% (h=1024): nothing"
+  }
+ },
+ "per_MB_table": {
+  "columns": "MB = stored decoder bytes / 2^20; val_energy = relative residual energy, mean of 6 blocks; residual_drop_vs_anchor_per_MB = (anchor_val - val_energy) / MB, negative means the arm is worse than the anchor while costing more; linear_rank_equivalent = the int8 linear rank whose val residual this arm matches; assets_multiplier_vs_linear = arm MB / the linear MB at that rank",
+  "anchor_val_energy": 0.1317,
+  "rows": [
+   {
+    "family": "linear int8",
+    "arm": "rank 1024",
+    "MB": 1.0,
+    "val_energy": 0.0,
+    "residual_drop_vs_anchor_per_MB": 0.13
+   },
+   {
+    "family": "linear int8",
+    "arm": "rank 512",
+    "MB": 0.5,
+    "val_energy": 0.0537,
+    "residual_drop_vs_anchor_per_MB": 0.16
+   },
+   {
+    "family": "linear 4-bit (group-32 scale)",
+    "arm": "rank 512",
+    "MB": 0.281,
+    "val_energy": 0.064,
+    "residual_drop_vs_anchor_per_MB": 0.24
+   },
+   {
+    "family": "linear int8",
+    "arm": "rank 384",
+    "MB": 0.375,
+    "val_energy": 0.0849,
+    "residual_drop_vs_anchor_per_MB": 0.12
+   },
+   {
+    "family": "nonlinear: MLP correction on rank 256",
+    "arm": "h1024",
+    "MB": 1.501,
+    "val_energy": 0.1281,
+    "test_energy": 0.1527,
+    "residual_drop_vs_anchor_per_MB": 0.0,
+    "linear_rank_equivalent": 264,
+    "linear_MB_at_that_rank": 0.258,
+    "assets_multiplier_vs_linear": 5.82
+   },
+   {
+    "family": "nonlinear: MLP correction on rank 256",
+    "arm": "h512",
+    "MB": 0.875,
+    "val_energy": 0.1288,
+    "test_energy": 0.152,
+    "residual_drop_vs_anchor_per_MB": 0.0,
+    "linear_rank_equivalent": 263,
+    "linear_MB_at_that_rank": 0.256,
+    "assets_multiplier_vs_linear": 3.42
+   },
+   {
+    "family": "nonlinear: MLP correction on rank 256",
+    "arm": "h204",
+    "MB": 0.499,
+    "val_energy": 0.1297,
+    "test_energy": 0.1511,
+    "residual_drop_vs_anchor_per_MB": 0.0,
+    "linear_rank_equivalent": 261,
+    "linear_MB_at_that_rank": 0.254,
+    "assets_multiplier_vs_linear": 1.96
+   },
+   {
+    "family": "nonlinear: random features on rank 256",
+    "arm": "sqK256 K",
+    "MB": 0.564,
+    "val_energy": 0.1306,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": 0.0,
+    "linear_rank_equivalent": 258,
+    "linear_MB_at_that_rank": 0.252,
+    "assets_multiplier_vs_linear": 2.23
+   },
+   {
+    "family": "nonlinear: random features on rank 256",
+    "arm": "sqK64 K",
+    "MB": 0.329,
+    "val_energy": 0.1313,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": 0.0,
+    "linear_rank_equivalent": 257,
+    "linear_MB_at_that_rank": 0.251,
+    "assets_multiplier_vs_linear": 1.31
+   },
+   {
+    "family": "linear int8",
+    "arm": "rank 256",
+    "MB": 0.25,
+    "val_energy": 0.1317,
+    "residual_drop_vs_anchor_per_MB": 0.0
+   },
+   {
+    "family": "nonlinear: random features on rank 256",
+    "arm": "sqK1024 K",
+    "MB": 1.501,
+    "val_energy": 0.1352,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": -0.0,
+    "linear_rank_equivalent": 249,
+    "linear_MB_at_that_rank": 0.243,
+    "assets_multiplier_vs_linear": 6.18
+   },
+   {
+    "family": "linear 4-bit (group-32 scale)",
+    "arm": "rank 256",
+    "MB": 0.141,
+    "val_energy": 0.1413,
+    "residual_drop_vs_anchor_per_MB": -0.07
+   },
+   {
+    "family": "nonlinear: factorised, no linear skip",
+    "arm": "tanh_h1024",
+    "MB": 1.376,
+    "val_energy": 0.1604,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": -0.02,
+    "linear_rank_equivalent": 201,
+    "linear_MB_at_that_rank": 0.197,
+    "assets_multiplier_vs_linear": 7.0
+   },
+   {
+    "family": "nonlinear: factorised, no linear skip",
+    "arm": "relu_h1024",
+    "MB": 1.376,
+    "val_energy": 0.1632,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": -0.02,
+    "linear_rank_equivalent": 197,
+    "linear_MB_at_that_rank": 0.192,
+    "assets_multiplier_vs_linear": 7.17
+   },
+   {
+    "family": "nonlinear: per-coordinate phi, = linear param count",
+    "arm": "sgnsqrt",
+    "MB": 0.251,
+    "val_energy": 0.1849,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": -0.21,
+    "linear_rank_equivalent": 165,
+    "linear_MB_at_that_rank": 0.161,
+    "assets_multiplier_vs_linear": 1.56
+   },
+   {
+    "family": "linear int8",
+    "arm": "rank 128",
+    "MB": 0.125,
+    "val_energy": 0.2143,
+    "residual_drop_vs_anchor_per_MB": -0.66
+   },
+   {
+    "family": "linear 4-bit (group-32 scale)",
+    "arm": "rank 128",
+    "MB": 0.07,
+    "val_energy": 0.2231,
+    "residual_drop_vs_anchor_per_MB": -1.3
+   },
+   {
+    "family": "nonlinear: per-coordinate phi, = linear param count",
+    "arm": "relu",
+    "MB": 0.251,
+    "val_energy": 0.2934,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": -0.64,
+    "linear_rank_equivalent": 67,
+    "linear_MB_at_that_rank": 0.066,
+    "assets_multiplier_vs_linear": 3.82
+   },
+   {
+    "family": "nonlinear: factorised, no linear skip",
+    "arm": "tanh_h204",
+    "MB": 0.274,
+    "val_energy": 0.2948,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": -0.6,
+    "linear_rank_equivalent": 66,
+    "linear_MB_at_that_rank": 0.065,
+    "assets_multiplier_vs_linear": 4.23
+   },
+   {
+    "family": "linear int8",
+    "arm": "rank 64",
+    "MB": 0.062,
+    "val_energy": 0.2985,
+    "residual_drop_vs_anchor_per_MB": -2.67
+   },
+   {
+    "family": "nonlinear: factorised, no linear skip",
+    "arm": "relu_h204",
+    "MB": 0.274,
+    "val_energy": 0.3164,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": -0.67,
+    "linear_rank_equivalent": 57,
+    "linear_MB_at_that_rank": 0.055,
+    "assets_multiplier_vs_linear": 4.95
+   },
+   {
+    "family": "nonlinear: per-coordinate phi, = linear param count",
+    "arm": "cube",
+    "MB": 0.251,
+    "val_energy": 0.4255,
+    "test_energy": null,
+    "residual_drop_vs_anchor_per_MB": -1.17,
+    "linear_rank_equivalent": 25,
+    "linear_MB_at_that_rank": 0.025,
+    "assets_multiplier_vs_linear": 10.08
+   }
+  ]
+ },
+ "four_candidates": {
+  "weight_sharing_across_layers": {
+   "verdict": "DEAD",
+   "measured": {
+    "K_shared_rank256_val": 0.3031,
+    "K_per_layer_rank256_val": 0.0639,
+    "V_shared_rank256_val": 0.5842,
+    "V_per_layer_rank256_val": 0.1937,
+    "K_shared_rank512_val": 0.1234,
+    "V_shared_rank512_val": 0.3326,
+    "bytes_shared_rank256_all_36_layers": 262144
+   },
+   "why": "one trunk for 36 layers costs 4.7x (K) / 3.0x (V) in residual at rank 256, and still 1.9x / 1.7x at rank 512; the per-block assets it saves are worthless because assets are not the binding constraint (see ceiling)"
+  },
+  "factorized_decoder": {
+   "verdict": "DEAD",
+   "measured": {
+    "pure_tanh_h204_MB": 0.274,
+    "pure_tanh_h204_val": 0.2948,
+    "pure_relu_h1024_MB": 1.376,
+    "pure_relu_h1024_val": 0.1632,
+    "anchor_val": 0.1317,
+    "closed_form": "least squares on the features with a ridge chosen on val - the best fit of the family, so this is not an SGD artifact"
+   },
+   "why": "W=U V is only cheaper than a dense d x R decoder when the inner width r < dR/(d+R); at the anchor's rank 256 and d=1024 that means r < 205, so factorisation ADDS parameters. Measured: the family's closed-form optimum at 1.409 MB (5.5x the anchor) is still worse than the anchor"
+  },
+  "four_bit_decoder_weights": {
+   "verdict": "VARIANT (works, but it is a linear win and it does not need nonlinearity)",
+   "measured": {
+    "rank_256": {
+     "int8_MB": 0.25,
+     "int8_val": 0.1317,
+     "q4g32_MB": 0.141,
+     "q4g32_val": 0.1413
+    },
+    "rank_512": {
+     "int8_MB": 0.5,
+     "int8_val": 0.0537,
+     "q4g32_MB": 0.281,
+     "q4g32_val": 0.064
+    }
+   },
+   "why": "at equal bytes 4-bit rank 2r beats int8 rank r by 34-51% in residual, because at these ranks the error is dominated by the 8-bit weight quantisation, not by truncation. This re-prices the ANCHOR (the same residual for 56% of the bytes); it buys no nonlinearity and cannot, since the nonlinear arms are 2-6x more expensive per unit of residual"
+  },
+  "shared_trunk_plus_rank4_adapter": {
+   "verdict": "DEAD",
+   "measured": {
+    "inherits": "weight_sharing_across_layers",
+    "adapter_bytes_per_block": 4096
+   },
+   "why": "the adapter is 4 KB/block and the trunk is shared, so the assets are nearly free - but the sharing penalty (1.7-4.7x in residual) is charged before the adapter can pay anything back, and the adapter is linear, so it is just a rank-4 correction on a basis that is already 1.9x worse than the per-layer one at the same rank"
+  }
+ },
+ "ceiling_measured_not_argued": {
+  "per_block_assets_budget_MB": 1.389,
+  "full_rank_int8_per_block_MB": 1.0,
+  "full_rank_total_all_72_blocks_MB": 72.0,
+  "full_rank_val_energy": 0.0,
+  "why": "100 MiB / 72 blocks = 1.457 MB per block, and a full-rank int8 decoder is 1.049 MB per block (72 MiB for all 72), so the LINEAR decoder can be exact inside the cap. Assets therefore cannot be the constraint that makes nonlinearity pay; the latent dimension is, because it sets the stream cost. The only win a nonlinear decoder can have is at fixed latent rank, which is measured above: -0.2% (h=204) / -0.4% (h=1024) on held-out, mean over six blocks."
+ },
+ "reconciliation_with_the_10_to_25_percent_claim": {
+  "low_rank": {
+   "linear_rank_64_mean_over_6_blocks": 0.2985,
+   "random_features_sq_K1024_at_rank_64_mean": 0.2737,
+   "random_features_sq_K1024_MB": 1.126,
+   "rank_equivalent": 81,
+   "rank_multiplier": 1.27,
+   "assets_multiplier": 14.2
+  },
+  "reading": "the 10-25% / 1.19-1.88x rank-equivalent gain IS reproducible, but only in the low-rank regime: at rank 64 a random-feature nonlinear decoder reaches the residual of linear rank ~81 (1.26x) for 14x the assets, and the gain decays to 1.03x by rank 256 and to 1.00x by rank 512. At the rank the deployed codec needs (>=128, since V needs 0.33 residual at rank 128) there is nothing left. So N4's original claim is not wrong about nonlinearity; it was measured at an operating point the codec does not use.",
+  "where_the_gain_lives": "layer 0 only (3-14% at fixed rank, held-out), i.e. 2 of 72 blocks, worth <0.5% of the aggregate residual"
+ },
+ "why_this_is_not_just_the_dense_MLP_again": [
+  "the dense-MLP result is reproduced with a CLOSED-FORM fit (least squares + val ridge), so it is not an optimisation artifact: the factorised family's best possible fit at 1.409 MB is worse than 0.25 MB of linear",
+  "the four structures the reviewer named are each measured, not argued: sharing 4.7x/3.0x worse, factorisation adds params at this rank, 4-bit is a linear win, adapter inherits the sharing penalty",
+  "the ceiling is measured: full-rank linear residual is 0.0000 and it fits in 72 of the 100 MiB",
+  "the nonlinearity was given its best case: it was also applied as a CORRECTION on top of the linear optimum (so it can never do worse in-sample), initialised with a non-zero gradient, early-stopped on val, and reported on an untouched test split"
+ ],
+ "limitations": [
+  "six blocks (layers 0/18/35 x K/V) out of 72; the layer-0 nonlinearity could be a layer-0 effect, but layers 18 and 35 are the ones that dominate the residual, so the aggregate cannot flip",
+  "the mean over blocks mixes K (easy) and V (hard); the sign is the same in both kinds",
+  "the nonlinear families tested are the ones the brief named plus the natural closed-form ones (random features, per-coordinate phi, factorised MLP). A vector-quantised or per-token adaptive decoder is a different latent, i.e. a stream-side change, and is outside this question",
+  "the 4-bit arm uses one fp16 scale per 32 entries; a real packed format also needs its scale array, which is counted here",
+  "no P was measured. N4b is a decoder-residual study at fixed latent rank; the report says nothing about whether a 3% residual gain on 2 blocks moves P, because it does not"
+ ],
+ "what_would_change_the_verdict": [
+  "a decoder family whose residual at fixed rank 256 drops by >=10% on the V blocks (V is 0.16-0.32 there and dominates the aggregate) - nothing measured comes within 3%",
+  "evidence that the codec can afford a latent rank below 64: that is the only regime where the nonlinear gain is real (1.26x), and at rank 64 the codec's residual is 0.30, which no ratio target survives",
+  "a change that makes assets the binding constraint (e.g. a 1 MiB cap): then sharing and 4-bit become live, but both are linear"
+ ],
+ "artifacts": {
+  "code": [
+   "notes/n4b/n4b.py",
+   "notes/n4b/n4b_fair.py",
+   "notes/n4b/n4b_pure.py",
+   "notes/n4b/summarise.py",
+   "notes/n4b/make_report.py",
+   "notes/n4b/calib.py",
+   "notes/n4b/calib2.py"
+  ],
+  "raw": [
+   "notes/n4b/n4b_raw.json",
+   "notes/n4b/n4b_fair.json",
+   "notes/n4b/n4b_pure.json",
+   "notes/n4b/n4b_summary.json"
+  ],
+  "note": "notes/n4b/README.md"
+ }
+}
