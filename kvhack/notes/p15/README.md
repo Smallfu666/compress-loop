@@ -11,3 +11,16 @@ Measure full-model KL, top-1 agreement and target NLL on independent lookups 4, 
 
     OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 python -m pytest -q kvhack/notes/p15
     OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 python -u kvhack/notes/p15/crossfit.py
+
+## Result at d6ac415
+
+All three unit tests and three synthetic documents finished. The 18 held lines contained 381 scored positions. See [issue #108](https://github.com/Smallfu666/compress-loop/issues/108).
+
+| Selector | Pooled KL | Top-1 agreement | NLL |
+|---|---:|---:|---:|
+| T | 1.14798 | 59.32% | 3.39931 |
+| R | 0.73953 | 65.62% | 3.03543 |
+| F | 0.71579 | 66.14% | 3.00926 |
+| X | 0.73357 | 63.78% | 3.02613 |
+
+X improved on the trailing-window baseline but lost to F on all three documents. The proposed exclusion failed. F was a control selected after the comparison. Its KL was 37.65% below T and 3.21% below R. Check it on fresh data and under quantization before attributing value to the sensitivity score.
