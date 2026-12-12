@@ -121,6 +121,7 @@ def measure(original, decoded, mask):
     for l, ((k, v), (rk, rv, _)) in enumerate(zip(original, decoded)):
         for h in range(k.shape[1]):
             positions = torch.cat([torch.arange(4), 4 + mask[l, h].nonzero().flatten()])
+            compact = torch.arange(positions.numel())  # decompressed rows are compacted, not at original positions
             for j, (before, after) in enumerate(((k[0, h], rk[0, h]), (v[0, h], rv[0, h]))):
                 kind = "K" if j == 0 else "V"
                 for part, select in (
@@ -128,9 +129,9 @@ def measure(original, decoded, mask):
                     ("body", (positions >= 4) & (positions < n - 128)),
                     ("tail", positions >= n - 128),
                 ):
-                    add_rows(stats[kind][part], before[positions[select]], after[positions[select]])
+                    add_rows(stats[kind][part], before[positions[select]], after[compact[select]])
                     if part != "sink":
-                        add_rows(stats[kind]["all"], before[positions[select]], after[positions[select]])
+                        add_rows(stats[kind]["all"], before[positions[select]], after[compact[select]])
     return {kind: {part: finish_stats(values) for part, values in parts.items()}
             for kind, parts in stats.items()}
 
