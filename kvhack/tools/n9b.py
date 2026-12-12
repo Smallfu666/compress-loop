@@ -118,7 +118,8 @@ def forward_layers(model, ids, start, past=None, mask=None, cap=None, scores=Non
     cfg = model.config
     T = ids.shape[1]
     cos, sin = v10.rope_cos_sin(start + T, cfg.head_dim, DEV)
-    cos, sin = cos[start:start + T], sin[start:start + T]
+    dt = model.model.embed_tokens.weight.dtype          # HF casts cos/sin to the input dtype; do the same, or
+    cos, sin = cos[start:start + T].to(dt), sin[start:start + T].to(dt)   # RoPE upcasts q,k and not v
     h = model.model.embed_tokens(ids)
     for l, lay in enumerate(model.model.layers):
         hn = lay.input_layernorm(h)
