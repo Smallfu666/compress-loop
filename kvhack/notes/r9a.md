@@ -73,3 +73,53 @@ bytes; then the same at 4k, then each **packed** `compress.py` loaded by path an
 # GPU (one job, 15-minute cap, three arms, A first):
 dsrun r9a --time 00:15:00 -- bash kvhack/notes/r9a_eval.sh
 ```
+
+---
+
+# RESULT — the curve is measured: the first 22% of ratio is free, the next 21% costs 3 P
+
+One job (`dsrun r9a`, 6 GPU-minutes of the 60-minute cap, elapsed 5:28, one H200, torch 2.14.1+cu130 /
+transformers 5.19.0). Same 13 items, same identity baseline (`base_sum` 11.50), same image as r7a. **A reproduced
+r7a's control to the digit (93.04 / 102.06x)**, so the comparison is against a measured control, not a re-derived one.
+
+| arm | K/V step | kept | bits / kept value | ratio | P | dP vs A |
+|---|---|---|---|---|---|---|
+| A (control) | 1.6 / 1.5 | .1202 | 1.345 | 102.06x | **93.04** | — |
+| B | 2.0 / 1.9 | .1202 | 1.100 | **124.81x** | **92.17** | **-0.87** |
+| C | 2.4 / 2.3 | .1202 | 0.908 | **151.07x** | **89.13** | **-3.91** |
+
+Paired per item (1.0 of score = 8.70 P, smallest task step 0.25 = 2.2 P):
+
+| comparison | dP | better | worse | equal | sign test one-sided |
+|---|---|---|---|---|---|
+| B - A | -0.87 | 1 | 2 | 10 | p = .50 |
+| C - A | -3.91 | 1 | 3 | 9 | p = .31 |
+| C - B | -3.04 | 2 | 2 | 9 | p = .69 |
+
+## What the curve says
+
+* **B is free.** +22.3% ratio for -0.87 P, which is 0.4 of one resolution step and a net-wash item pattern
+  (+1 `niah_multikey_1`, -1 `qa_2`, -0.10 on `cwe`). 124.81x / P 92.17 is the best rate this codec has ever reached
+  at this quality.
+* **C is not free.** +21.0% more ratio costs -3.04 P, 3.5x the price of the first increment, and the item direction
+  agrees (1 better, 3 worse). The curve is convex: 0.39 P per 10% ratio from A to B, 1.45 P per 10% from B to C.
+* **Drop-if did not fire** (C is -3.91 P, not -10) and **the ceiling did not fire either** (C is 89.13, not >= 92).
+  Coarse quantisation at keep .12 is affordable; it is just not affordable *enough* to reach the gate on its own.
+* The two priors bracket the answer and both were wrong in an informative way: r6b's distortion accounting predicted
+  -0.3 to -0.6 P (measured -3.91, so P responds ~7-10x more steeply than 16.7-33.6 P/unit), and the 663-vs-574 pair
+  predicted -7.1 P (so the response at keep .12 is shallower than the keep-.20 pair implied). The step response is
+  superlinear in the step, not in the keep.
+
+## The comparison this round existed to make
+
+At the same ~124x, **buying ratio with the step instead of with keep is worth ~6-7 P**:
+
+| point | ratio | P | slice |
+|---|---|---|---|
+| keep .10, 1.6/1.5 (r3b) | 123.37x | 84.93 | 26 items s16, control 92.14 |
+| keep .12, 2.0/1.9 (r9a B) | 124.81x | 92.17 | 13 items s16, control 93.04 |
+
+And the leaderboard comparison the brief asked for: our C sits at **151.07x / P 89.13** against the #2 entry's
+154.35x / P 98.92 — a **9.8 P gap at essentially the same archive size**. So 154x is *nearly* reachable with a step
+change alone (3.9 P, not 10), but the 9.8 P that #2 has at that rate is structure we do not have: no step policy
+closes it, because our own step curve says the ratio at 151x already costs everything it can.
