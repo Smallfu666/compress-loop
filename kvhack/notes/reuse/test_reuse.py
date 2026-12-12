@@ -40,11 +40,29 @@ def test_dictionary_in_another_process(tmp_path, case, previous, ctx):
     plain = encode(None)
     unique = encode(torch.arange(n)[None])
     assert serialize(plain) == serialize(unique)
+    # Inspect the actual coefficients presented to inverse KLT, independently
+    # of the wire encoder. These must equal the direct control at each root.
+    inputs = []
+    inverse = codec._raw_rows
+
+    def tap(coeff, rec, *args):
+        source = rec.get("source", torch.arange(len(coeff)))
+        inputs.append((coeff.clone(), source.clone()))
+        return inverse(coeff, rec, *args)
+
+    codec._raw_rows = tap
     expected = codec.decompress(plain)
+    direct = inputs.copy()
+    inputs.clear()
     wire = encode(ids)
     assert len(serialize(wire)) < len(serialize(plain))
     item = mod._unpack2_blob(wire["pack2"])
     assert item["reuse"][1].numel()
+    local = codec.decompress(wire)
+    assert len(inputs) == len(direct) == 2 * L
+    for (coeff, root), (baseline, _) in zip(inputs, direct):
+        assert torch.equal(coeff, baseline[root])
+    assert any((root != torch.arange(len(root))).any() for _, root in inputs)
     torch.save(wire, path / "wire.pt")
     subprocess.run([sys.executable, "-B", "-c", """
 import compress, torch
@@ -52,13 +70,23 @@ decoder = compress.KVCompressor(None, None)
 torch.save(decoder.decompress(torch.load('wire.pt', weights_only=True)), 'decoded.pt')
 """], cwd=path, check=True, env=dict(os.environ, PYTHONPATH="", KVH_REUSE="0"))
     actual = torch.load(path / "decoded.pt", weights_only=True)
-    for base, restored in zip(expected, actual):
+    for base, restored, in_process in zip(expected, actual, local, strict=True):
+        assert all(torch.equal(x, y) for x, y in zip(restored, in_process, strict=True))
         assert torch.equal(base[2], restored[2])
         for h, count in enumerate(restored[2][0].sum(-1).tolist()):
             for j in (0, 1):
                 a, b = base[j][0, h], restored[j][0, h]
                 assert torch.isfinite(b).all()
                 assert torch.equal(a[:4], b[:4]) and torch.equal(a[count-16:], b[count-16:])
+    if ctx:
+        # Isolate the coder on exactly the same input, backend and K norm mode.
+        ref = pack("direct", [], ["KVH_KEEP=0.55", "KVH_TAIL=16", "KVH_PACK2=1",
+                                 "KVH_SIDE=1", "KVH_NORM_K=row", "KVH_REUSE=1.35"])
+        direct_codec = ref.KVCompressor(None, None)
+        direct_codec.seen = scores.copy()
+        archive = direct_codec.compress(kv, None, {"input_ids": ids})
+        for layer, other in zip(actual, direct_codec.decompress(archive), strict=True):
+            assert all(torch.equal(a, b) for a, b in zip(layer, other, strict=True))
     print("serialized bytes", len(serialize(plain)), len(serialize(wire)))
 
 
