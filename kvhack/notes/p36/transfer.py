@@ -42,6 +42,8 @@ def sources(panel):
             for task in sorted({r["task"] for r in rows if r["task"].startswith("lb_")}):
                 members = [r for r in rows if r["task"] == task]
                 yield panel, members[min(1, len(members)-1)]
+                if len(members) >= 4:
+                    yield panel, members[3]
     else:
         raise ValueError(panel)
 
