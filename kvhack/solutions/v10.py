@@ -8,7 +8,7 @@ below the step is not coded at all, since rounding it to zero is already its che
 Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap scorer and the fitted basis as int8
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
-KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_VSHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
+KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_VSHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V, KVH_QK,
 KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_CTX_PASSES,
 KVH_CTX_MODEL, KVH_SIDE, KVH_PACK2, KVH_ASSETS, KVH_LOG.
 """
@@ -474,7 +474,7 @@ def load_assets(path):
         blocks = flat.split([math.prod(shape) for shape in shapes.values()])
         pred["weights"] = {key: block.view(shapes[key]) for key, block in zip(shapes, blocks)}
     return dict(w=w, b=b, q=q, scale=scale.float(), var=var.float(), unit=unit, mult=mult,
-                pred=pred, ctx_freq=a.get("ctx_freq"))
+                pred=pred, ctx_freq=a.get("ctx_freq"), qk_u=a.get("qk_u"))
 
 
 def pred_sources(key, order, previous):
@@ -996,6 +996,13 @@ class KVCompressor:
         self.norm = (os.environ.get("KVH_NORM_K", "0"), os.environ.get("KVH_NORM_V", "0"))
         if any(mode not in ("0", "head", "row") for mode in self.norm):
             raise ValueError("KVH_NORM_K and KVH_NORM_V accept 0, head or row")
+        # Qwen3 normalises every key with a per-layer RMSNorm (weight w over head_dim) before RoPE, so a true
+        # pre-RoPE key row k has mean(k^2 / w^2) = 1 up to the norm's eps. KVH_QK=alpha moves each decoded K row
+        # toward that constraint by the gain (1 / mean(k^2 u))^(alpha / 2), u = 1 / w^2; 0 is off. It costs no bits:
+        # u comes from assets.pt, fitted on calibration keys by tools/fit_qk.py.
+        self.qk = float(os.environ.get("KVH_QK", "0"))
+        if not 0 <= self.qk <= 1:
+            raise ValueError("KVH_QK expects a number in [0, 1]")
         self.pack2 = os.environ.get("KVH_PACK2", "0") == "1"
         self.log = os.environ.get("KVH_LOG", "")
         if model is not None:
@@ -1008,6 +1015,9 @@ class KVCompressor:
             path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
         a = load_assets(path)
         self.w, self.b, self.unit, self.mult = a["w"], a["b"], a["unit"], a["mult"]
+        self.qk_u = a["qk_u"].float() if a["qk_u"] is not None else None
+        if self.qk and (self.qk_u is None or tuple(self.qk_u.shape) != (a["q"].shape[0], a["q"].shape[-1])):
+            raise ValueError("KVH_QK needs qk_u [layers, dim] in assets.pt (tools/fit_qk.py)")
         self.pred = None
         pred_mode = os.environ.get("KVH_PRED", "0")
         self.int_pred = pred_mode == "int"
@@ -1414,6 +1424,11 @@ class KVCompressor:
                     x = x * g[a:b, None]
                 raw[a:b] = x * scale[h] + mu[h]
         return raw[:, None, :]
+
+    def _qk_restore(self, raw, l):
+        # Decoder only: the coded symbols and the predictor state never see this gain.
+        energy = (raw.square() * self.qk_u[l].to(raw.device)).mean(-1, keepdim=True)
+        return raw * energy.clamp_min(1e-12).rsqrt().clamp(0.5, 2.0).pow(self.qk)
 
     def _norm_reference(self, rec, mu, scale):
         # The existing fp16 header supplies a typical physical norm for each head.
@@ -1869,6 +1884,8 @@ class KVCompressor:
                     zeros = self._restore_norm(raw, rec, norm_data, reference)
                     if report_zeros and row_codes is not None:
                         zero_rows[j] += zeros
+                if j == 0 and self.qk:
+                    raw = self._qk_restore(raw, l)
                 if self.unit == "head":
                     for h, (a, m, b) in enumerate(rec["spans"]):
                         if b > a:

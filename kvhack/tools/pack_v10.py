@@ -136,6 +136,7 @@ def parse_args(argv, *, sensitivity=False):
         p.add_argument("--pred-previous-layer", action="store_true", help="pack the fit that uses the previous layer")
         p.add_argument("--ctx-temporal-from", help="take temporal weights from a matching c29 predictor bundle")
         p.add_argument("--bytes-probe", help="c26 per-item JSONL for choosing the KVH_PACK2=1 layout")
+    p.add_argument("--qk", help="fit_qk.py output (u = 1 / w^2 per layer) for KVH_QK")
     p.add_argument("overrides", nargs="*", metavar="KVH_NAME=value")
     return p.parse_args(argv)
 
@@ -320,6 +321,13 @@ def main(argv=None):
         if not (mult.isfinite() & (mult > 0)).all():
             raise SystemExit(f"{a.sens}: mult must contain only finite positive step multipliers")
         assets["mult"] = mult
+    if float(vals.get("KVH_QK", "0")) and not a.qk:
+        raise SystemExit("KVH_QK needs --qk")
+    if a.qk:
+        u = torch.load(a.qk, map_location="cpu", weights_only=True)["u"].float().contiguous()
+        if tuple(u.shape) != (q.shape[0], q.shape[-1]) or not (u.isfinite() & (u > 0)).all():
+            raise SystemExit(f"{a.qk}: u must be finite, positive and [{q.shape[0]}, {q.shape[-1]}]")
+        assets["qk_u"] = u
 
     os.makedirs(a.out_dir, exist_ok=True)
     dst = os.path.join(a.out_dir, "assets.pt")
