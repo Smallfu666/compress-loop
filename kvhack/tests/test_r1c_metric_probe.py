@@ -66,14 +66,14 @@ def ref_rope(x, cos, sin):
     return out
 
 
-def ref_post_rope(mod, hidden, d, cos, sin, norm=True):
+def ref_post_rope(mod, hidden, d, cos, sin, norm=True, rotate=True):
     """q_proj -> (optional RMSNorm over head_dim) -> rotate_half, with the duplicated-frequency cos/sin."""
     x = mod.q_proj(hidden).view(*hidden.shape[:-1], -1, d)
     if norm:
         rms = x.pow(2).mean(-1, keepdim=True).add(1e-6).sqrt()
         x = x / rms * mod.q_norm.weight
     x = x.transpose(1, 2)  # [1, heads, m, d]
-    return ref_rope(x, cos[:, None], sin[:, None])
+    return ref_rope(x, cos[:, None], sin[:, None]) if rotate else x
 
 
 def positions(m, d, theta=10_000.0):
@@ -94,6 +94,7 @@ class TinyAttn(torch.nn.Module):
         self.with_embeddings = with_embeddings
         self.q_proj = torch.nn.Linear(hidden, heads * d, bias=True)
         self.q_norm = torch.nn.RMSNorm(d, eps=1e-6)
+        self.o_proj = torch.nn.Linear(heads * d, hidden, bias=False)
 
     def forward(self, hidden_states=None, position_embeddings=None):
         if not self.with_embeddings:
@@ -115,14 +116,15 @@ class TinyModel(torch.nn.Module):
             TinyLayer(TinyAttn(hidden, heads, d, i)) for i in range(layers))
 
 
-def tiny(hidden=10, heads=4, d=3, layers=2, seed=0):
+def tiny(hidden=10, heads=4, d=4, layers=2, seed=0):
     torch.manual_seed(seed)
     return TinyModel(hidden, heads, d, layers)
 
 
-def tiny_forward(model, cos, sin):
+def tiny_forward(model, cos, sin, hidden=None):
     def run(ids):
-        h = torch.randn(1, ids.shape[1], model.model.layers[0].self_attn.q_proj.in_features)
+        h = hidden if hidden is not None else torch.randn(1, ids.shape[1],
+                                                         model.model.layers[0].self_attn.q_proj.in_features)
         model._last_hidden = h
         for layer in model.model.layers:
             layer.self_attn(hidden_states=h, position_embeddings=(cos, sin))
@@ -139,7 +141,7 @@ def test_post_rope_matches_independent_pair_rotation():
     hidden = torch.randn(1, 7, mod.q_proj.in_features)
     got = probe.post_rope(mod, hidden, "q_proj", "q_norm", cos, sin)
     want = ref_post_rope(mod, hidden, mod.head_dim, cos, sin)
-    assert tuple(got.shape) == (1, 4, 7, 3)
+    assert tuple(got.shape) == (1, 4, 7, 4)
     assert torch.allclose(got, want, atol=1e-6)
 
 
@@ -150,17 +152,15 @@ def test_post_rope_actually_rotates_and_normalises():
     cos, sin = positions(7, mod.head_dim)
     hidden = torch.randn(1, 7, mod.q_proj.in_features)
     got = probe.post_rope(mod, hidden, "q_proj", "q_norm", cos, sin)
-    unrotated = ref_post_rope(mod, hidden, mod.head_dim, cos, sin, norm=True)
-    assert not torch.allclose(got, unrotated * torch.tensor([1.0, 1.0, 1.0]))
-    # a pure rotation preserves each head vector's norm; a skipped q_norm does not preserve it either, so
-    # compare against the norm-free reference instead
+    no_rotation = ref_post_rope(mod, hidden, mod.head_dim, cos, sin, rotate=False)
+    assert not torch.allclose(got, no_rotation), "RoPE was skipped"
+    assert torch.allclose(got.norm(dim=-1), no_rotation.norm(dim=-1), atol=1e-5), "a rotation keeps the norm"
     without_norm = ref_post_rope(mod, hidden, mod.head_dim, cos, sin, norm=False)
-    assert not torch.allclose(got, without_norm, atol=1e-3)
-    assert torch.allclose(got.norm(dim=-1), unrotated.norm(dim=-1), atol=1e-5)
-    # and with sin = 0 (position 0 only) the output equals the normed, unrotated projection
+    assert not torch.allclose(got, without_norm, atol=1e-3), "q_norm was skipped"
+    # at position 0 cos = 1 and sin = 0, so the rotation is the identity and only q_norm is left
     cos0, sin0 = positions(1, mod.head_dim)
     first = probe.post_rope(mod, hidden[:, :1], "q_proj", "q_norm", cos0, sin0)
-    normed = ref_post_rope(mod, hidden[:, :1], mod.head_dim, cos0, sin0)
+    normed = ref_post_rope(mod, hidden[:, :1], mod.head_dim, cos0, sin0, rotate=False)
     assert torch.allclose(first, normed, atol=1e-6)
 
 
@@ -209,18 +209,21 @@ def test_sigma_q_uses_contiguous_gqa_groups():
 
 
 def test_sigma_q_heads_do_not_crosstalk():
-    q = torch.zeros(4, 6, 3)
-    q[3] = 2.0  # last head, group 1
-    got = probe.sigma_q(q, kv_heads=2)
+    one = torch.zeros(4, 6, 3)
+    one[3] = 2.0  # only the last head, which belongs to group 1
+    got = probe.sigma_q(one, kv_heads=2)
     assert torch.allclose(got[0], torch.zeros(3, 3))
-    assert torch.allclose(got[1], ref_sigma(q, kv_heads=2)[1], atol=1e-7)
-    # permuting two heads inside a group leaves that group unchanged; moving one across groups changes it
+    assert torch.allclose(got[1], ref_sigma(one, kv_heads=2)[1], atol=1e-7)
+    # with energy in both heads of group 0: permuting inside the group changes nothing, moving one across does
+    q = torch.zeros(4, 6, 3)
+    q[0], q[1], q[3] = 1.0, 3.0, 2.0
+    base = probe.sigma_q(q, kv_heads=2)
     perm = q.clone()
     perm[[0, 1]] = perm[[1, 0]]
-    assert torch.allclose(probe.sigma_q(perm, kv_heads=2), got, atol=1e-7)
+    assert torch.allclose(probe.sigma_q(perm, kv_heads=2), base, atol=1e-7)
     cross = q.clone()
     cross[[1, 2]] = cross[[2, 1]]
-    assert not torch.allclose(probe.sigma_q(cross, kv_heads=2), got, atol=1e-6)
+    assert not torch.allclose(probe.sigma_q(cross, kv_heads=2), base, atol=1e-6)
 
 
 def test_sigma_q_accumulator_chunks_equal_one_shot():
@@ -301,14 +304,14 @@ def test_out_gram_detaches():
 
 def test_collect_uses_hooks_and_orders_layers():
     model = tiny()
-    cos, sin = positions(6, 3)
+    cos, sin = positions(6, 4)
     got, tokens = probe.collect(model, tiny_forward(model, cos, sin),
-                                [torch.zeros(1, 6, dtype=torch.long)], kv_heads=2, head_dim=3)
+                                [torch.zeros(1, 6, dtype=torch.long)], kv_heads=2, head_dim=4)
     assert len(got) == 2 and tokens == [6, 6]
     hidden = model._last_hidden
     for i, layer in enumerate(model.model.layers):
         mod = layer.self_attn
-        want = ref_sigma(ref_post_rope(mod, hidden, 3, cos, sin)[0], kv_heads=2)
+        want = ref_sigma(ref_post_rope(mod, hidden, 4, cos, sin)[0], kv_heads=2)
         assert torch.allclose(got[i], want, atol=1e-6), f"layer {i}"
     # hooks must be removed, whatever happened
     assert all(len(layer.self_attn._forward_pre_hooks) == 0 for layer in model.model.layers)
@@ -316,12 +319,14 @@ def test_collect_uses_hooks_and_orders_layers():
 
 def test_collect_accumulates_segments():
     model = tiny()
-    cos, sin = positions(6, 3)
-    run = tiny_forward(model, cos, sin)
-    one, t1 = probe.collect(model, run, [torch.zeros(1, 6, dtype=torch.long)], kv_heads=2, head_dim=3)
-    two, t2 = probe.collect(model, run, [torch.zeros(1, 3, dtype=torch.long)] * 2, kv_heads=2, head_dim=3)
-    assert t2 == [6, 6]
-    # the fake forward draws fresh hidden states per call, so only the token count and shape are comparable
+    seg = torch.zeros(1, 3, dtype=torch.long)
+    fixed = torch.randn(1, 3, 10)
+    run = tiny_forward(model, *positions(3, 4), hidden=fixed)
+    one, t1 = probe.collect(model, run, [seg], kv_heads=2, head_dim=4)
+    two, t2 = probe.collect(model, run, [seg, seg], kv_heads=2, head_dim=4)
+    assert t1 == [3, 3] and t2 == [6, 6], "tokens must accumulate per layer"
+    # the same rows seen twice must average to the same second moment, not overwrite the first segment
+    assert torch.allclose(two[0], one[0], atol=1e-7)
     assert [tuple(x.shape) for x in two] == [tuple(x.shape) for x in one]
 
 
@@ -335,7 +340,7 @@ def test_collect_fails_closed_without_position_embeddings():
             layer.self_attn(hidden_states=h)
 
     with pytest.raises(ValueError, match="position_embeddings"):
-        probe.collect(model, run, [torch.zeros(1, 4, dtype=torch.long)], kv_heads=2, head_dim=3)
+        probe.collect(model, run, [torch.zeros(1, 4, dtype=torch.long)], kv_heads=2, head_dim=4)
 
 
 def test_real_geometry_shapes_without_a_model():
@@ -351,7 +356,47 @@ def test_real_geometry_shapes_without_a_model():
     assert tuple(sigma.shape) == (36, 8, 128, 128)
     assert tuple(mv.shape) == (36, 8, 128, 128)
     assert sigma.dtype == torch.float32 and mv.dtype == torch.float32
-    assert tokens == [2, 2]
+    assert tokens == [2] * 36
+
+
+# ---------------------------------------------------------------- attention equivalence gate
+
+
+def test_attention_probs_matches_direct_reference():
+    torch.manual_seed(7)
+    q, k = torch.randn(4, 5, 3), torch.randn(2, 5, 3)
+    got = probe.attention_probs(q, k, heads_per_group=2)
+    assert tuple(got.shape) == (4, 5, 5)
+    for h in range(2):
+        for j in range(2):
+            head = h * 2 + j
+            for t in range(5):
+                logit = [float((q[head, t].double() * k[h, s].double()).sum() / math.sqrt(3))
+                         for s in range(5)]
+                keep = [x if s <= t else -math.inf for s, x in enumerate(logit)]
+                top = max(keep)
+                ex = [math.exp(x - top) if x > -math.inf else 0.0 for x in keep]
+                want = torch.tensor([x / sum(ex) for x in ex])
+                assert torch.allclose(got[head, t], want, atol=1e-6), (head, t)
+    assert torch.allclose(got.sum(-1), torch.ones(4, 5), atol=1e-6)
+    assert torch.allclose(torch.triu(got, diagonal=1), torch.zeros(4, 5, 5), atol=1e-7)
+
+
+def test_check_attention_fails_closed():
+    torch.manual_seed(8)
+    q, k = torch.randn(4, 5, 3), torch.randn(2, 5, 3)
+    ours = probe.attention_probs(q, k, heads_per_group=2)
+    assert probe.check_attention(ours, ours.clone()) == pytest.approx(0.0, abs=1e-7)
+    off = ours.clone()
+    off[0, 0, 0] += 0.5
+    with pytest.raises(ValueError, match="attention"):
+        probe.check_attention(ours, off)
+    with pytest.raises(ValueError, match="shapes"):
+        probe.check_attention(ours, ours[:3])
+    nan = ours.clone()
+    nan[1, 2, 3] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        probe.check_attention(ours, nan)
 
 
 # ---------------------------------------------------------------- store, manifest, provenance
