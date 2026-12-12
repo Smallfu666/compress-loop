@@ -305,6 +305,31 @@ def decode_arm(archive, capture, assets=None, check=False):
     return out
 
 
+def rebuild_v(capture, assets=None):
+    """The parent-decoded V in the compacted cache layout (identical across arms, never coded).
+
+    Per layer: zeros, the decoded sinks, then the capture's V rows compacted at nsink.. in the
+    same head-major ascending order, and the prefix validity mask - v10's own V placement.
+    """
+    validate_capture(capture)
+    n, d, dev = capture["n"], capture["dim"], capture["mu"].device
+    nsink = capture["nsink"]
+    hm = hadamard(d).to(dev)
+    out = []
+    for l in range(len(capture["K_sel"])):
+        V = torch.zeros(capture["heads"], n, d)
+        V[:, :nsink] = (sink_dequant(capture["sink_v"][l], d, dev) @ hm.T) \
+            .view(nsink, capture["heads"], d).permute(1, 0, 2)
+        off = 0
+        for h in range(capture["heads"]):
+            R = int(capture["counts"][l][h])
+            if R:
+                V[h, nsink:nsink + R] = capture["V_dec"][l][off:off + R].float()
+            off += R
+        out.append(V[None].bfloat16())
+    return out
+
+
 def compare_arms(archives, capture):
     """Payload ratios of H and B against A.  H is not optional: the gate refuses without it."""
     missing = {"A", "H", "B"} - set(archives)

@@ -187,6 +187,28 @@ class TestArms(unittest.TestCase):
         with self.assertRaises(ValueError):  # H is not optional
             g.compare_arms({"A": archs[0], "B": archs[2]}, cap)
 
+    def test_rebuild_v_places_rows_like_the_parent(self):
+        cap = synth_capture(seed=8)
+        V = g.rebuild_v(cap)
+        self.assertEqual(len(V), L)
+        self.assertEqual(V[0].shape, (1, H, cap["n"], D))
+        for l in range(L):
+            ns, d = cap["nsink"], cap["dim"]
+            hm = g.hadamard(d)
+            want_sink = (g.sink_dequant(cap["sink_v"][l], d, cap["mu"].device) @ hm.T) \
+                .view(ns, H, d).permute(1, 0, 2)
+            self.assertTrue(torch.equal(V[l][0, :, :ns].float(), want_sink.float()))
+            off = 0
+            for h in range(H):
+                R = int(cap["counts"][l][h])
+                if R:
+                    self.assertTrue(torch.equal(V[l][0, h, ns:ns + R].float(),
+                                                cap["V_dec"][l][off:off + R].float()))
+                off += R
+            # slots beyond the last kept row are zero, like the parent's decompress
+            last = ns + int(cap["counts"][l].max())
+            self.assertEqual(float(V[l][0, :, last:].abs().sum()), 0.0)
+
     def test_kill_payload_rule_and_fit(self):
         fits = [synth_capture(seed=10 + i) for i in range(2)]
         kills = [synth_capture(seed=20 + i) for i in range(2)]
