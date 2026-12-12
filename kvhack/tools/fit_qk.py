@@ -3,7 +3,10 @@
     python tools/fit_qk.py --out qk.pt
 
 Every pre-RoPE key row k (after k_norm, before RoPE) has mean(k^2 * u) = 1 up to the norm's eps, so u is the
-least-squares solution of (k^2) u = dim over many rows. The keys come from prefilling public WikiText-103 (fit_basis.py's
+least-squares solution of (k^2) u = dim over many rows. About 5% of Qwen3-8B's key channels have a near-zero norm
+weight: they carry almost nothing in k, so their share of the constraint is unobservable. Those channels get u = 0
+(found from the data as channels whose key RMS is under DEAD x the layer's median) and the fit on the rest absorbs
+their average share; the held-out error printed at the end is the precision the decoder can expect. The keys come from prefilling public WikiText-103 (fit_basis.py's
 first source; never RULER, MRCR or LongBench); the module weights are not read.
 """
 import argparse
@@ -15,6 +18,22 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from solutions.v10 import rope, rope_cos_sin  # noqa: E402  the decoder de-rotates with the same two
 from tools.fit_basis import FILES, MODEL, MREV, cache_kv, texts  # noqa: E402
+
+DEAD = 0.05
+
+
+def solve(gram, rhs, alive):
+    # Least squares on the live channels, dropping any that come out non-positive until none do.
+    u = torch.zeros_like(rhs)
+    live = alive.clone()
+    while live.any():
+        idx = live.nonzero().flatten()
+        sub = torch.linalg.solve(gram[idx][:, idx], rhs[idx])
+        if (sub > 0).all():
+            u[idx] = sub
+            break
+        live[idx[sub <= 0]] = False
+    return u
 
 
 def main():
@@ -55,12 +74,15 @@ def main():
         g = torch.stack([x.T @ x for x in sq])
         r = torch.stack([x.sum(0) * x.shape[1] for x in sq])
         gram, rhs = (g, r) if gram is None else (gram + g, rhs + r)
-    u = torch.linalg.solve(gram, rhs.unsqueeze(-1)).squeeze(-1)
+    power = gram.diagonal(dim1=1, dim2=2).sqrt()  # [layers, dim], RMS of k^2 per channel up to a constant
+    alive = power.sqrt() >= DEAD * power.sqrt().median(1, keepdim=True).values
+    u = torch.stack([solve(g, r, a) for g, r, a in zip(gram, rhs, alive)])
+    print(f"channels with u = 0 per layer: {(u == 0).sum(1).tolist()}")
     err = torch.stack([(x @ ul / x.shape[1]).sub(1).abs() for x, ul in zip(held, u)])
     print(f"held-out |mean(k^2 u) - 1|: median {err.median():.2e} p99 {err.quantile(0.99):.2e} max {err.max():.2e}; "
           f"u min {u.min():.3g} max {u.max():.3g}")
-    if not (u.isfinite() & (u > 0)).all():
-        raise SystemExit("fitted u is not finite and positive")
+    if not (u.isfinite() & (u >= 0)).all() or ((u > 0).sum(1) < u.shape[1] // 2).any():
+        raise SystemExit("fitted u is not finite and non-negative on most channels")
     torch.save({"u": u.float().cpu()}, args.out)
 
 

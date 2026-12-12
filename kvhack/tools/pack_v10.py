@@ -325,8 +325,9 @@ def main(argv=None):
         raise SystemExit("KVH_QK needs --qk")
     if a.qk:
         u = torch.load(a.qk, map_location="cpu", weights_only=True)["u"].float().contiguous()
-        if tuple(u.shape) != (q.shape[0], q.shape[-1]) or not (u.isfinite() & (u > 0)).all():
-            raise SystemExit(f"{a.qk}: u must be finite, positive and [{q.shape[0]}, {q.shape[-1]}]")
+        if tuple(u.shape) != (q.shape[0], q.shape[-1]) or not (u.isfinite() & (u >= 0)).all() \
+                or not (u > 0).any(-1).all():
+            raise SystemExit(f"{a.qk}: u must be finite, non-negative and [{q.shape[0]}, {q.shape[-1]}]")
         assets["qk_u"] = u
 
     os.makedirs(a.out_dir, exist_ok=True)
