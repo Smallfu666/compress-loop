@@ -8,7 +8,7 @@ below the step is not coded at all, since rounding it to zero is already its che
 Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap scorer and the fitted basis as int8
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
-KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
+KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_VSHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
 KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_CTX_PASSES,
 KVH_CTX_MODEL, KVH_SIDE, KVH_PACK2, KVH_ASSETS, KVH_LOG.
 """
@@ -636,6 +636,32 @@ def _ctx_freq(counts, fixed):
     return freq.short()
 
 
+def _vshrink_rows(scores, mask, ntail):
+    """Protect the top quarter of kept body slots globally, including ties."""
+    eligible = mask.clone()
+    if ntail:
+        eligible[:, :, -ntail:] = False
+    kept = scores[eligible]
+    if kept.numel():
+        cutoff = kept.topk((kept.numel() + 3) // 4).values[-1]
+        eligible &= scores < cutoff
+    return eligible
+
+
+def _vshrink_symbols(symbols, scaled, step, eligible, live, groups, counts, price):
+    """Estimate archive prices from provisional V contexts through this layer."""
+    counts.add_(_ctx_counts(symbols[live], groups[live]))
+    bits = 12 - _ctx_freq(counts, False).float().clamp_min_(1).log2_()
+    bits[:, -1] += 16
+    smaller = symbols - symbols.sign()
+    offset = groups.int() * CTX_SYMBOLS
+    saving = bits.flatten()[offset + _ctx_symbol(symbols)] - bits.flatten()[offset + _ctx_symbol(smaller)]
+    margin = scaled.abs() - symbols.abs() + 0.5
+    added = 2 * margin * step[:, None].square()
+    change = live & eligible[:, None] & (symbols != 0) & (margin >= 0) & (margin <= 0.25)
+    return torch.where(change & (saving > price * added), smaller, symbols)
+
+
 def valid_ctx_freq(freq):
     return (isinstance(freq, torch.Tensor) and freq.dtype == torch.int16
             and freq.shape == (NGRP * 8, CTX_SYMBOLS) and bool((freq > 0).all())
@@ -1026,6 +1052,11 @@ class KVCompressor:
                     self.param_cost = (-256 * (self.ctx_freq.float() / 4096).log2()).round().short().flatten()
         elif pred_mode != "0":
             raise ValueError("KVH_PRED must be 0, 1, int or ctx")
+        self.vshrink = float(os.environ.get("KVH_VSHRINK", "0"))
+        if not 0 <= self.vshrink < math.inf:
+            raise ValueError("KVH_VSHRINK must be finite and nonnegative")
+        if self.vshrink and (not self.ctx_pred or self.ctx_freq is not None or self.shrink or self.auto_shrink):
+            raise ValueError("KVH_VSHRINK requires ctx archive histograms and KVH_SHRINK=0")
         if self.tiers and self.unit != "head":
             raise ValueError("per-head KVH_TIERS requires a head basis")
         self.q, self.scale, self.var = a["q"], a["scale"], a["var"]  # int8 [layers, 2, (heads), dim, dim]
@@ -1465,6 +1496,9 @@ class KVCompressor:
             if self.tiers:
                 f, hi, lo = self.tiers
                 tier_bits = self._apply_tiers(layout, var, steps, hi, lo, scores=scores[:, :, nsink:], fraction=f)
+            if self.vshrink:
+                eligible = _vshrink_rows(scores[:, :, nsink:], mask, ntail)
+                vcounts = torch.zeros((CTX_GROUPS, CTX_SYMBOLS), dtype=torch.int64, device=dev)
             del scores
             columns = torch.zeros_like(var, dtype=torch.bool) if self.rnd != 0.5 and nbody > ntail else None
             fitted = torch.zeros((L, 2), dtype=torch.float16, device=dev) if self.auto_shrink and nbody > ntail else None
@@ -1556,6 +1590,10 @@ class KVCompressor:
                     if self.ctx_pred:
                         q = q.short()
                         coeff, ids = self._ctx_rows(state, l, j, rec, cmask, shrink, symbols=q)
+                        if self.vshrink and j == 1:
+                            rows = eligible[l, rec["head"], rec["rows"]]
+                            q = _vshrink_symbols(q, scaled, rec["stepr"], rows, cmask, ids, vcounts, self.vshrink)
+                            coeff, ids = self._ctx_rows(state, l, j, rec, cmask, shrink, symbols=q)
                         if self.ctx_passes > 1:
                             visit = _ctx_visit_order(rec, self.ctx_passes)
                             live = cmask[visit]

@@ -5,6 +5,7 @@ Usage: python tools/pack_v10.py --klt klt_v1.pt --kvzap assets_kvzap.pt --unit l
 
 For fixed ctx tables use a fit_pred.py --ctx-from bundle with --pred, KVH_PRED=ctx and KVH_CTX_TABLES=fixed.
 For KVH_CTX_PASSES=2 or 3 use --pred with a fit_pred.py --ctx-temporal bundle.
+KVH_VSHRINK prices V body changes in bits per squared coefficient error; zero disables it.
 
 compress.py is solutions/v10.py with the rANS codec inlined and every KVH_* lookup replaced by the value given on
 the command line (the source default otherwise); the output may not read the environment, import a second module or
@@ -226,6 +227,15 @@ def main(argv=None):
         raise SystemExit("KVH_CTX_MODEL=param requires KVH_PRED=ctx and archive table policy")
     if vals.get("KVH_SIDE", "0") not in ("0", "1"):
         raise SystemExit("KVH_SIDE expects 0 or 1")
+    try:
+        vshrink = float(vals.get("KVH_VSHRINK", "0"))
+    except ValueError:
+        raise SystemExit("KVH_VSHRINK expects a number") from None
+    if not 0 <= vshrink < float("inf"):
+        raise SystemExit("KVH_VSHRINK must be finite and nonnegative")
+    if vshrink and ((pred_mode, policy, ctx_model) != ("ctx", "archive", "archive")
+                    or vals.get("KVH_SHRINK") == "auto" or float(vals.get("KVH_SHRINK", "0")) != 0):
+        raise SystemExit("KVH_VSHRINK requires ctx archive histograms and KVH_SHRINK=0")
     if a.ctx_temporal_from and passes == 1:
         raise SystemExit("--ctx-temporal-from requires 2 or 3 passes")
     if policy not in ("archive", "fixed") or (policy == "fixed" and pred_mode != "ctx"):
