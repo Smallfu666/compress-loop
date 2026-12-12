@@ -12,10 +12,10 @@ py_dir=$("${KVH_PYTHON:-python}" -c 'import os, sys; print(os.path.dirname(sys.e
 export PATH="$py_dir:$PATH"
 stage=${V20_STAGE:-full}
 case "$stage" in
-    probe|gate|swap) sets="lb mrcr r16" ;;
+    probe|gate|swap|alloc) sets="lb mrcr r16" ;;
     dev) sets="lb mrcr r16" ;;
     full) sets="lb lbv lbt mrcr r16 s16 t16 r8" ;;
-    *) echo "V20_STAGE must be probe, gate, swap, dev or full" >&2; exit 2 ;;
+    *) echo "V20_STAGE must be probe, gate, swap, alloc, dev or full" >&2; exit 2 ;;
 esac
 if [[ $stage != probe && $stage != gate ]]; then
     : "${KVH_C28_WEIGHTS:?set KVH_C28_WEIGHTS to the previous-layer VK predictor}"
@@ -131,6 +131,13 @@ if [[ $stage == swap ]]; then
         KVH_MATCH=0 KVH_SWAP=16 KVH_KEEP=0.08 KVH_STEP_K=1.85 KVH_STEP_V=1.8 KVH_TAILSTEP=0.44 KVH_QK=0.5 \
         > "$run/pack_probe.log"
     python -u kvhack/tools/swap_v20.py "$run" | tee "$run/swap.log"
+    exit "${PIPESTATUS[0]}"
+fi
+if [[ $stage == alloc ]]; then
+    # P04: plain keep .08 on the full lossless stack; the allocation is a no-wire diagnostic.
+    python kvhack/tools/pack_v20.py "${common[@]}" "${pred[@]}" --qk "$qk" --out-dir "$run/probe" "${coding[@]}" \
+        KVH_MATCH=0 KVH_KEEP=0.08 KVH_STEP_K=1.85 KVH_STEP_V=1.8 KVH_TAILSTEP=0.44 KVH_QK=0.5 > "$run/pack_probe.log"
+    python -u kvhack/tools/alloc_v20.py "$run" | tee "$run/alloc.log"
     exit "${PIPESTATUS[0]}"
 fi
 cands=""

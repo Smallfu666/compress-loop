@@ -1,4 +1,5 @@
 """Fit retained values to repeat queries during compression. The wire and decoder are v10."""
+import math
 import os
 import sys
 
@@ -14,6 +15,30 @@ else:
 # The packer appends this section to the standalone v10 codec.
 GATED_FIELDS = 7
 SWAP_FIELDS = 9
+# P04 menu per (layer, KV head): body rows times a keep factor, and K and V step factors.
+ALLOC_KEEP = (0.5, 0.71, 1.0, 1.41, 2.0)
+ALLOC_STEP = (0.8, 1.0, 1.25)
+ALLOC_FIELDS = 10
+
+
+def _column_bits(codes, live):
+    """Zeroth-order empirical entropy per row, in bits, summed over the live columns; rows are the samples."""
+    if codes.shape[0] == 0:
+        return 0.0
+    c = codes.long()
+    c = c - c.min(0).values
+    width = int(c.max()) + 1
+    counts = torch.zeros(c.shape[1] * width, device=c.device)
+    counts.index_add_(0, (c + torch.arange(c.shape[1], device=c.device) * width).flatten(),
+                      torch.ones(c.numel(), device=c.device))
+    p = counts.view(c.shape[1], width) / c.shape[0]
+    bits = -(p * p.clamp_min(1e-30).log2()).sum(1)
+    return float((bits * live).sum())
+
+
+def _h2(p):
+    p = p.clamp(1e-9, 1 - 1e-9)
+    return -(p * p.log2() + (1 - p) * (1 - p).log2())
 
 
 def _delta_sse(logit, lse, out, err, value, insert):
@@ -101,11 +126,7 @@ class KVCompressor(v10.KVCompressor):
             raise ValueError("KVH_SWAP needs a non-negative count and KVH_MATCH=0")
         if self.match not in (0, 1) or self.samples < 1:
             raise ValueError("expected KVH_MATCH=0 or 1 and positive KVH_MATCH_Q")
-        if (self.match or self.swap) and (self.unit != "head" or self.score != "kvzap" or self.tiers or self.rownorm
-                           or self.norm != ("0", "0") or self.mult is not None or self.rnd != .5
-                           or self.auto_shrink or self.shrink or self.vshrink
-                           or (self.pred and (not self.ctx_pred or self.pred["order"] != "VK"))
-                           or self.ctx_freq is not None or v10.CTX_MODEL != "archive"):
+        if (self.match or self.swap) and not self._exact():
             raise ValueError("v20 requires head KVzap, ordinary rounding, plain or VK ctx archive coding")
         if self.match and (not 0 < self.keep <= 1 or min(*self.step, self.tailstep) <= 0):
             raise ValueError("invalid v20 keep or step")
@@ -284,6 +305,14 @@ class KVCompressor(v10.KVCompressor):
         finally:
             self.seen.clear()
 
+    def _exact(self):
+        """True when _grid previews exactly the rows the decoder will return."""
+        return not (self.unit != "head" or self.score != "kvzap" or self.tiers or self.rownorm
+                    or self.norm != ("0", "0") or self.mult is not None or self.rnd != .5
+                    or self.auto_shrink or self.shrink or self.vshrink
+                    or (self.pred and (not self.ctx_pred or self.pred["order"] != "VK"))
+                    or self.ctx_freq is not None or v10.CTX_MODEL != "archive")
+
     def _select(self, S, nsink, nbody, ntail):
         mask = super()._select(S, nsink, nbody, ntail)
         if self._swap_args is not None:
@@ -383,6 +412,123 @@ class KVCompressor(v10.KVCompressor):
                                               sse(o20, held)]).double()
                     probe[4:] += probe.new_tensor([k if accept else 0, accept, k > 0, 1, mask[l, h].sum().item()])
         return out
+
+    @torch.no_grad()
+    def diagnose_alloc(self, kv, info):
+        """P04, no wire: held-out SSE of plain keep, allocated (ungated) and allocated if positions 3 mod 5 agree;
+        estimated bits of plain and allocated (with the option table); accepted; heads moved; heads; plain and
+        allocated body rows."""
+        if self.samples < 5 or not self._exact():
+            raise ValueError("diagnosis needs exact previews and at least five samples")
+        probe = torch.zeros(ALLOC_FIELDS, device=kv[0][0].device, dtype=torch.float64)
+        n = kv[0][0].shape[2]
+        try:
+            S = self._scores(kv)
+            nbody = n - v10.SINK
+            mask = v10.KVCompressor._select(self, S, v10.SINK, nbody, min(v10.TAIL, nbody))
+            self._alloc(S, mask, kv, info, probe)
+            return probe.tolist()
+        finally:
+            self.seen.clear()
+
+    def _alloc(self, S, mask, kv, info, probe):
+        """Per (layer, KV head), measure the replay output error of every menu option on the decoded rows, estimate
+        its bits, then choose options under the plain bit total by one Lagrange multiplier fitted on replay positions
+        0-2 mod 5. Positions 3 mod 5 accept or refuse the whole allocation; 4 mod 5 only score."""
+        L, H, nbody = mask.shape
+        n, d, dev = kv[0][0].shape[2], kv[0][0].shape[3], mask.device
+        nsink, ntail = n - nbody, min(v10.TAIL, nbody)
+        movable = nbody - ntail
+        basis, var = self._dev(dev)
+        header = torch.tensor([round(x * 1e4) for x in (*self.step, self.tailstep)], dtype=torch.int64)
+        steps, tail = self._read_steps(header)
+        kept = mask.clone()
+        kept[..., movable:] = False
+        count = kept.sum(-1)
+        score = S[:, :, nsink:].float().clone()
+        score[..., movable:] = -float("inf")
+        rank = torch.empty_like(score, dtype=torch.long)
+        order = score.argsort(-1, descending=True)
+        rank.scatter_(-1, order, torch.arange(nbody, device=dev).expand_as(order))
+        limits = [(count.float() * f).round().long().clamp(max=movable) for f in ALLOC_KEEP]
+        union = (rank < limits[-1][..., None]) | kept
+        union[..., movable:] = True
+        layouts = [self._layout(union, ntail, (steps[0] * f, steps[1] * f), (tail[0] * f, tail[1] * f), H, var)
+                   for f in ALLOC_STEP]
+        refs, samples = self._references(kv, info)
+        hm = v10.hadamard(d).to(dev)
+        cos, sin = v10.rope_cos_sin(n, d, dev)
+        nk, ns = len(ALLOC_KEEP), len(ALLOC_STEP)
+        err = torch.zeros(L, H, nk, ns, ns, 3, device=dev, dtype=torch.float64)
+        bits = torch.zeros(L, H, nk, ns, ns, device=dev, dtype=torch.float64)
+        rows = torch.zeros(L, H, nk, device=dev, dtype=torch.float64)
+        sink_on = torch.ones(nsink, dtype=torch.bool, device=dev)
+        for l, pair in enumerate(kv):
+            pinned = []
+            for j in (0, 1):
+                x = pair[j][0].float().transpose(0, 1)
+                sink = v10.sink_quant(x[:nsink].reshape(-1, d) @ hm, raw=v10.SIDE)
+                block = dict(sink, raw=sink["q"]) if v10.SIDE else sink
+                pin = v10.sink_dequant(block, d, dev) @ hm.T
+                pinned.append(pin.view(nsink, H, d).transpose(0, 1).bfloat16().float())
+            grids = [[self._grid(pair[j][0].float().transpose(0, 1), lay[l][j], basis[l, j], l, j, cos, sin)
+                      for lay in layouts] for j in (0, 1)]
+            q, mass, prefix = refs[l]
+            group = (torch.arange(samples, device=dev) % 5).repeat_interleave(q.shape[1] // samples)
+            for h, (a, m, b) in enumerate(layouts[0][l][1]["spans"]):
+                pos = layouts[0][l][1]["rows"][a:b]
+                query = q[h].float()
+                teacher = _read(query, pair[0][0, h], pair[1][0, h], mass[h], prefix[h])[1]
+                members = []
+                for i, limit in enumerate(limits):
+                    body = kept[l, h, pos[:m - a]] if ALLOC_KEEP[i] == 1 else rank[l, h, pos[:m - a]] < limit[l, h]
+                    members.append(torch.cat((sink_on, body, torch.ones(b - m, dtype=torch.bool, device=dev))))
+                    rows[l, h, i] = float(body.sum())
+                base = members[ALLOC_KEEP.index(1.0)][nsink:nsink + m - a]
+                for si in range(ns):
+                    for j in (0, 1):
+                        codes, live = grids[j][si][2], grids[j][si][3]
+                        per_body = _column_bits(codes[a:m][base], live[a]) if m > a else 0.0
+                        per_tail = _column_bits(codes[m:b], live[m]) if b > m else 0.0
+                        add = rows[l, h] * per_body + (b - m) * per_tail
+                        if j == 0:
+                            bits[l, h, :, si, :] += add[:, None]
+                        else:
+                            bits[l, h, :, :, si] += add[:, None]
+                bits[l, h] += (movable * _h2(rows[l, h] / max(movable, 1)))[:, None, None]
+                for ki in range(ns):
+                    logit = (query @ torch.cat((pinned[0][h], grids[0][ki][-1][a:b])).T) * d ** -0.5
+                    for i, member in enumerate(members):
+                        full = torch.cat((logit.masked_fill(~member, -float("inf")), mass[h][:, None]), 1)
+                        p = full.softmax(1)
+                        for vi in range(ns):
+                            vals = torch.cat((pinned[1][h], grids[1][vi][-1][a:b]))
+                            e = (p[:, :-1] @ vals + p[:, -1:] * prefix[h].float() - teacher).square().sum(1)
+                            err[l, h, i, ki, vi] = torch.stack([e[group < 3].sum(), e[group == 3].sum(),
+                                                                e[group == 4].sum()]).double()
+        plain = (ALLOC_KEEP.index(1.0), ALLOC_STEP.index(1.0), ALLOC_STEP.index(1.0))
+        flat_err, flat_bits = err.view(L * H, -1, 3), bits.view(L * H, -1)
+        table = L * H * math.log2(flat_bits.shape[1])
+        budget = float(bits[(slice(None), slice(None)) + plain].sum()) - table
+        index = plain[0] * ns * ns + plain[1] * ns + plain[2]
+
+        def choose(lam):
+            pick = (flat_err[..., 0] + lam * flat_bits).argmin(1)
+            return pick, float(flat_bits.gather(1, pick[:, None]).sum())
+
+        lo, hi = -30.0, 30.0
+        for _ in range(80):
+            mid = (lo + hi) / 2
+            lo, hi = (lo, mid) if choose(10 ** mid)[1] <= budget else (mid, hi)
+        pick, used = choose(10 ** hi)
+        chosen = flat_err.gather(1, pick[:, None, None].expand(-1, 1, 3))[:, 0]
+        plain_err = flat_err[:, index]
+        accept = bool(chosen[:, 1].sum() < plain_err[:, 1].sum())
+        keep_pick = pick // (ns * ns)
+        probe += probe.new_tensor([
+            plain_err[:, 2].sum(), chosen[:, 2].sum(), (chosen if accept else plain_err)[:, 2].sum(),
+            budget + table, used + table, accept, float((pick != index).sum()), L * H,
+            float(rows[..., plain[0]].sum()), float(rows.view(L * H, -1).gather(1, keep_pick[:, None]).sum())])
 
     @torch.no_grad()
     def diagnose_swap(self, kv, info):
