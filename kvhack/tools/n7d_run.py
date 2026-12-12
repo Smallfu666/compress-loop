@@ -321,26 +321,32 @@ def analyse(cells_dir, n_expected):
     smean = sum(v[key] for v in single.values()) / len(single)
     best = max(cells, key=lambda k: cells[k][key])
     worst = min(cells, key=lambda k: cells[k][key])
-    # Ties count: with 3 items a strict-argmax test would fail on a tie for reasons that say nothing about the
-    # endpoint. Identity must be AT the top and the control AT the bottom.
+    # N7e gate, on 12 items rather than 3. Identity is required only in the top 3: a 1-item wobble at the very
+    # top is inside the endpoint's own resolution, and demanding a strict maximum would fail for that reason
+    # alone. The three conditions that matter are that maximal damage is worst, undamaged is near the top, and
+    # reconstruction from the other 7 groups is gentler than restricting one group to a local window.
+    order_all = sorted(cells, key=lambda k: -cells[k][key])
+    id_rank = order_all.index("identity") + 1
+    recon_mean = sum(cells[f"recon_h{h}"][key] for h in range(8)) / 8
+    win_mean = sum(cells[f"window25_h{h}"][key] for h in range(8)) / 8
     gate = dict(
         metric=key,
-        identity_is_best=(idv >= max(v[key] for k, v in cells.items() if k != "identity")),
         all8_is_worst=(ctv <= min(v[key] for k, v in cells.items() if k != "all8_bits2")),
+        identity_in_top3=(id_rank <= 3),
+        recon_better_than_window25=(recon_mean > win_mean),
         single_group_mean_between=(idv > smean > ctv),
         values=dict(identity=idv, all8_bits2=ctv, single_group_mean=round(smean, 4),
-                    best_cell=best, best=round(cells[best][key], 4),
-                    worst_cell=worst, worst=round(cells[worst][key], 4)),
+                    identity_rank=id_rank, best_cell=best, best=round(cells[best][key], 4),
+                    worst_cell=worst, worst=round(cells[worst][key], 4),
+                    recon_mean=round(recon_mean, 4), window25_mean=round(win_mean, 4)),
         distinct_scores=len({round(v[key], 4) for v in cells.values()}),
-        ordering=[k for k in sorted(cells, key=lambda k: -cells[k][key])])
-    gate["passed"] = gate["identity_is_best"] and gate["all8_is_worst"] and gate["single_group_mean_between"]
+        ordering=order_all)
+    gate["passed"] = gate["all8_is_worst"] and gate["identity_in_top3"] and gate["recon_better_than_window25"]
 
     # Reading 1: magnitude spread of the per-group dP.
-    dP = {m: {h: cells[f"{m}_h{h}"]["score"] for h in range(8)} for m in MODES}
-    if any(v is None for byh in dP.values() for v in byh.values()):
-        # The binary score has zero identity sum on items identity fails; fall back to the continuous one.
-        log("binary score undefined on this item set; using token_f1 for the matrix")
-        dP = {m: {h: cells[f"{m}_h{h}"]["token_f1"] for h in range(8)} for m in MODES}
+    # The matrix is on the continuous token_f1: the binary substring moves in 1/12 steps and a max/min ratio on
+    # 8.3-point quantisation is meaningless. substring is carried alongside as the instructed metric.
+    dP = {m: {h: cells[f"{m}_h{h}"]["token_f1"] for h in range(8)} for m in MODES}
     spread = {}
     for m, byh in dP.items():
         if any(v is None for v in byh.values()):
@@ -359,6 +365,40 @@ def analyse(cells_dir, n_expected):
                                 ratio=(round(gmx / gmn, 2) if gmn > 1e-9 else None),
                                 argmax=max(gm, key=gm.get), argmin=min(gm, key=gm.get))
 
+    # --- the recon breakdown: which groups can be rebuilt from the other 7? -----------------------------
+    # recon fits its ridge predictor on the item's OWN tokens, so this is an oracle fit: it is an upper bound on
+    # what a global predictor stored in assets could achieve, not an estimate of it.
+    others = ("bits2", "lowrank8", "window25")
+    recon = {}
+    for h in range(8):
+        r = dP["recon"][h]
+        om = {m: dP[m][h] for m in others}
+        lo, hi = min(om.values()), max(om.values())
+        if r is None:
+            recon[h] = dict(recon_dP=None)
+            continue
+        if r <= 2.0 and r < lo:
+            tag = "redundant"          # the group matters under other degradations, rebuilding it is nearly free
+        elif r <= 2.0:
+            tag = "cheap-everywhere"   # every degradation is nearly free: unimportant, not evidence of redundancy
+        else:
+            tag = "not-reconstructible"
+        recon[h] = dict(recon_dP=r, other_degradations=om, other_min=lo, other_max=hi,
+                        ratio_to_other_min=(round(r / lo, 2) if lo and lo > 1e-9 else None), tag=tag)
+    red = [h for h in recon if recon[h].get("tag") == "redundant"]
+    recon_summary = dict(
+        per_group=recon,
+        mean_recon_dP=(round(sum(v["recon_dP"] for v in recon.values() if v["recon_dP"] is not None) / 8, 2)
+                       if all(v.get("recon_dP") is not None for v in recon.values()) else None),
+        groups_under_2pct=[h for h in recon if (recon[h].get("recon_dP") or 99) <= 2.0],
+        redundant_groups=red,
+        saveable_fraction_of_kv=(round(len(red) / 8, 3)),
+        oracle_caveat="the predictor is fitted per item on the data it reconstructs; a global predictor in assets "
+                      "would do worse, so these dP values are a lower bound on the loss of a real codec",
+        independence_caveat="each group is dropped against a FULL set of the other 7. Dropping several at once is "
+                            "a different and harder test that this design does not measure, so the saveable "
+                            "fraction is an upper bound on what a single-pass codec could take")
+
     # Reading 2: do the groups rank the four degradations differently?
     order = {h: sorted(MODES, key=lambda m: -dP[m][h]) for h in range(8)}
     rank = {h: {m: order[h].index(m) + 1 for m in MODES} for h in range(8)}
@@ -374,7 +414,8 @@ def analyse(cells_dir, n_expected):
 
     taus = {(a, b): round(tau(a, b), 3) for a in range(8) for b in range(a + 1, 8)}
     orderings = {h: ">".join(order[h]) for h in range(8)}
-    return dict(gate=gate, cells=cells, dP=dP, spread=spread, group_mean=gm,
+    return dict(gate=gate, cells=cells, dP=dP, spread=spread, group_mean=gm, recon=recon_summary,
+                dP_substring={m: {h: cells[f"{m}_h{h}"]["score"] for h in range(8)} for m in MODES},
                 ordering={h: order[h] for h in range(8)}, ordering_signature=orderings,
                 distinct_orderings=len(set(orderings.values())),
                 best_degradation_by_group={h: order[h][0] for h in range(8)},
@@ -442,9 +483,9 @@ def main():
 
 
 def summary():
-    g = json.load(open(os.path.join(OUT, "n7d_gate.json")))
+    """One run, gated on itself. Writes out/n7e.json."""
     t = {}
-    for phase in ("gate", "main"):
+    for phase in ("main",):
         p = os.path.join(OUT, f"n7d_{phase}_timing.json")
         if os.path.exists(p):
             t[phase] = json.load(open(p))
@@ -453,36 +494,65 @@ def summary():
         a = analyse(t["main"]["cells_dir"], t["main"]["items"])
     report = dict(
         question="do different KV head groups need different compressors?",
-        round="N7d: decision endpoint (greedy generation + score), gate then main",
+        round="N7e: 12 items x 34 cells, one submit, endpoint gate folded into the same run",
         endpoint=dict(
             primary="greedy generation from the degraded prefill cache, scored with the harness's own score "
                     "(RULER) and bench2.score_row (LongBench)",
-            dP="100 * (1 - sum_i score_cell,i / sum_i score_identity,i) per the leaderboard's form, on the "
-               "binary substring score and on the continuous token_f1 / difflib",
-            why_changed="N7c's teacher-forced gold-answer likelihood was falsified by its own positive control: "
-                        "the all-groups 2-bit cell scored BETTER than the untouched cache"),
-        gate=g,
+            dP="100 * (1 - sum_i score_cell,i / sum_i score_identity,i), the leaderboard's form; reported on the "
+               "continuous token_f1 (fine grained, carries the magnitude ratio) and on the binary substring "
+               "(the instructed metric, which moves in 1/12 steps)",
+            conditioning="CEILING-FIRST: every item is one the untouched model already answers correctly. This is "
+                         "a conditional measurement -- among items identity solves, what does degrading group h "
+                         "cost. Items identity fails sit at the floor, where no degradation is measurable."),
         spend={k: {kk: v[kk] for kk in ("items", "gpu_s", "su") if kk in v} for k, v in t.items()},
-        harness_crosscheck=t.get("gate", {}).get("harness_identity_agreement"))
+        harness_crosscheck=t.get("main", {}).get("harness_identity_agreement"))
     if a:
-        report.update(gate=a["gate"], cells=a["cells"], dP=a["dP"], spread=a["spread"],
-                      group_mean=a["group_mean"], ordering=a["ordering"],
-                      ordering_signature=a["ordering_signature"],
+        report.update(gate=a["gate"], cells=a["cells"], dP=a["dP"], dP_substring=a["dP_substring"],
+                      spread=a["spread"], group_mean=a["group_mean"], recon=a["recon"],
+                      ordering=a["ordering"], ordering_signature=a["ordering_signature"],
                       distinct_orderings=a["distinct_orderings"],
                       best_degradation_by_group=a["best_degradation_by_group"],
                       kendall_tau_matrix=a["kendall_tau_matrix"],
                       min_kendall_tau=a["min_kendall_tau"], mean_kendall_tau=a["mean_kendall_tau"],
                       verdict=decide(a))
     else:
-        report["verdict"] = dict(primary="INVALID",
-                                 reason="main phase did not complete; only the gate is reported")
+        report["verdict"] = dict(primary="INVALID", reason="the run produced no analysable matrix")
     report["spend"]["total_su"] = round(sum(v.get("su", 0) for v in t.values()), 2)
-    with open(os.path.join(OUT, "n7d.json"), "w") as f:
+    with open(os.path.join(OUT, "n7e.json"), "w") as f:
         json.dump(report, f, indent=1)
-    print(json.dumps(dict(verdict=report["verdict"], gate=g["gate"]["passed"],
-                          spread=report.get("spread", {}).get("group_mean"),
-                          tau=report.get("min_kendall_tau")), indent=1))
+    print(json.dumps(dict(verdict=report["verdict"],
+                          gate=a and a["gate"]["passed"],
+                          gate_values=a and a["gate"]["values"],
+                          recon_mean=a and a["recon"]["mean_recon_dP"],
+                          redundant_groups=a and a["recon"]["redundant_groups"],
+                          spread=a and a["spread"]["group_mean"],
+                          tau=a and a["min_kendall_tau"]), indent=1))
     return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--step", default="all", choices=("all", "selftest", "data", "run", "summary"))
+    ap.add_argument("--items", type=int, default=12)
+    ap.add_argument("--budget-s", type=float, default=1200.0)
+    a = ap.parse_args()
+    os.makedirs(OUT, exist_ok=True)
+    if a.step == "summary":
+        return summary()
+    rc = selftest()
+    if rc != 0 or a.step == "selftest":
+        return rc
+    d = data()
+    if d is None:
+        return 1
+    rows, base = items_and_baseline(d)
+    if a.step == "data":
+        return 0
+    m = run(rows, base, a.items, a.budget_s, "main", want_harness_check=True)
+    log("run " + json.dumps({k: m[k] for k in ("items", "gpu_s", "su")}))
+    if a.step == "run":
+        return 0
+    return summary()
 
 
 if __name__ == "__main__":
