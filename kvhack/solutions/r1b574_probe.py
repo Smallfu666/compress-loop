@@ -109,7 +109,7 @@ def finish_stats(stats):
         denominator = stats["reference"] if prefix != "relative_norm_mse" else stats["norm_reference"]
         if prefix == "mean_cosine_distance":
             denominator = stats["rows"]
-        out[prefix] = numerator / max(denominator, 1e-30)
+        out[prefix] = stats[numerator] / max(denominator, 1e-30)
     return out
 
 
