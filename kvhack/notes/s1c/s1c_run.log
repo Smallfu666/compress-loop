@@ -1,0 +1,9 @@
+calibration: 5818 tokens of docstrings, 25 s
+records: P=2338 held lines 30  A out 1.000 logZ 1.000  Z64 out 0.981 logZ 0.919  Z64q4 out 0.981 logZ 0.925  Z32q4 out 1.010 logZ 1.028
+records: P=2378 held lines 30  A out 1.000 logZ 1.000  Z64 out 0.970 logZ 0.916  Z64q4 out 0.970 logZ 0.924  Z32q4 out 1.005 logZ 1.036
+docstrings: P=2341 held lines 30  A out 1.000 logZ 1.000  Z64 out 0.911 logZ 0.895  Z64q4 out 0.913 logZ 0.919  Z32q4 out 1.052 logZ 1.414
+docstrings: P=2761 held lines 30  A out 1.000 logZ 1.000  Z64 out 0.868 logZ 0.889  Z64q4 out 0.871 logZ 0.924  Z32q4 out 1.155 logZ 1.567
+records: A out 1.0000 logZ 1.0000  Z64 out 0.9758 logZ 0.9175  Z64q4 out 0.9760 logZ 0.9243  Z32q4 out 1.0076 logZ 1.0322
+docstrings: A out 1.0000 logZ 1.0000  Z64 out 0.8930 logZ 0.8918  Z64q4 out 0.8957 logZ 0.9214  Z32q4 out 1.0951 logZ 1.4906
+pooled: A out 1.0000 logZ 1.0000  Z64 out 0.9706 logZ 0.9145  Z64q4 out 0.9710 logZ 0.9239  Z32q4 out 1.0131 logZ 1.0860
+gate (Z64q4 pooled out <= 0.8 A, logZ <= A, each kind out < A): FAIL; latent 32 B/token + 128 B per document at 8B; total 265 s
