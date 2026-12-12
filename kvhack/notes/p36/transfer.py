@@ -37,16 +37,18 @@ def sources(panel):
             for index in (1, 6, 10, 15, 17, 22):
                 yield panel, rows[index]
         else:
-            for task in sorted({r["task"] for r in rows}):
+            for task in sorted({r["task"] for r in rows if r["task"].startswith("lb_")}):
                 members = [r for r in rows if r["task"] == task]
-                yield panel, members[1]
+                yield panel, members[min(1, len(members)-1)]
     else:
         raise ValueError(panel)
 
 
 def select(panel, tok):
     panels = ("mrcr", "lb") if panel == "dialog" else (panel,)
-    excluded = {harness.item_identity(it) for name in ("primary", "confirm") for _, it in items(name)}
+    previous = [it for name in ("primary", "confirm") for _, it in items(name)]
+    excluded = {harness.item_identity(it) for it in previous}
+    contexts = {it["context"] for it in previous}
     todo = []
     seen = set()
     for name in panels:
@@ -57,6 +59,10 @@ def select(panel, tok):
                 continue
             key = harness.item_identity(it)
             assert key not in seen and key not in excluded
+            if it["context"] in contexts:
+                print("excluded repeated context", it["id"], flush=True)
+                continue
+            contexts.add(it["context"])
             seen.add(key)
             todo.append((shard, it, n))
     assert todo
@@ -125,7 +131,9 @@ def main(panel, arms):
             print(shard, a, "score P ratio worst peak losses gains changed aux",
                   *(r.get(k) for k in ("score", "P", "ratio", "slowest", "peak",
                                       "loss_vs_control", "gain_vs_control", "text_changes", "aux_sum")))
-    summary = dict(panel=panel, items=digest, gpu=torch.cuda.get_device_name(),
+    summary = dict(panel=panel, items=digest, ids=[harness.item_identity(it) for _, it, _ in todo],
+                   contexts=[hashlib.sha256(it["context"].encode()).hexdigest() for _, it, _ in todo],
+                   hashes=hashes, gpu=torch.cuda.get_device_name(),
                    report=report, seconds=time.monotonic() - start)
     (out / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
     print("elapsed", summary["seconds"], flush=True)
