@@ -57,9 +57,14 @@ rotation with spread → PROMISING; control not worst → INVALID.
 
 ## Items and cost
 
-Headroom-first ordering from N7b: the 11 LongBench dev items the identity run scores 1.0 (identity is 11.0/39
-there), then RULER s16 items below 1.0 (identity 24.20/26, 23 items already perfect, so RULER's whole
-headroom is 5.1 P points of the 65-item total). 12 items = 11 LB + 1 RULER.
+**Ceiling-first, not headroom-first** — this is a correction to N7b/N7c. Those took items with identity score
+< 1.0 because a likelihood endpoint gives signal anywhere. A score endpoint cannot: on binary LongBench those
+items sit at 0, where no degradation is measurable, and the first attempt died on exactly that (identity sum
+zero, dP undefined). Damage is only visible on items identity already solves, so this is a **conditional**
+measurement: among items the untouched model gets right, what does degrading group h cost?
+
+So: the 11 LongBench dev items the identity run scores 1.0 (identity is 11.0/39 there), then RULER s16 items
+the identity run solves (identity 24.20/26). 12 items = 11 LB + 1 RULER.
 
 Cost, measured rather than guessed: 34.4 GPU-s per item for 34 cells on the N7b structure. Generation adds
 decode, so the gate is budgeted 400 s and the main run 1150 s, both self-stopping with the cells in lockstep.

@@ -131,12 +131,16 @@ def items_and_baseline(d):
     missing = [r["id"] for r in rows if r["id"] not in base]
     if missing:
         raise SystemExit(f"{len(missing)} items lack a committed identity baseline: {missing[:3]}")
-    # Headroom first, LongBench before RULER: identity is 11.0/39 on LB and 24.20/26 on RULER, so RULER is at
-    # ceiling and its whole headroom is 5.1 P points of the 65-item total.
+    # CEILING first, not headroom. N7b/N7c took items with identity score < 1.0 because a likelihood endpoint
+    # gives signal anywhere; a score endpoint cannot. On a binary LongBench score those items are at 0, where no
+    # degradation can be measured. Damage is only visible on items identity already solves, so this is a
+    # conditional measurement: among items the untouched model gets right, what does degrading group h cost?
     for r in rows:
-        r["headroom"] = base[r["id"]]["score"] < 1.0
+        r["solved"] = base[r["id"]]["score"] >= 1.0
         r["item_hash"] = harness.item_identity(r)
-    rows.sort(key=lambda r: (not r["headroom"], r["set"] != "lb"))
+    rows.sort(key=lambda r: (not r["solved"], r["set"] != "lb"))
+    n_solved = sum(1 for r in rows if r["solved"])
+    log(f"items with identity score 1.0: {n_solved} of {len(rows)}")
     return rows, base
 
 
@@ -333,12 +337,23 @@ def analyse(cells_dir, n_expected):
 
     # Reading 1: magnitude spread of the per-group dP.
     dP = {m: {h: cells[f"{m}_h{h}"]["score"] for h in range(8)} for m in MODES}
+    if any(v is None for byh in dP.values() for v in byh.values()):
+        # The binary score has zero identity sum on items identity fails; fall back to the continuous one.
+        log("binary score undefined on this item set; using token_f1 for the matrix")
+        dP = {m: {h: cells[f"{m}_h{h}"]["token_f1"] for h in range(8)} for m in MODES}
     spread = {}
     for m, byh in dP.items():
+        if any(v is None for v in byh.values()):
+            spread[m] = dict(max=None, min=None, ratio=None, note="undefined: identity sum is zero")
+            continue
         mx, mn = max(byh.values()), min(byh.values())
         spread[m] = dict(max=mx, min=mn, argmax=max(byh, key=byh.get), argmin=min(byh, key=byh.get),
                          ratio=(round(mx / mn, 2) if mn > 1e-9 else None))
     gm = {h: sum(dP[m][h] for m in MODES) / len(MODES) for h in range(8)}
+    if any(v is None for v in gm.values()):
+        return dict(gate=gate, cells=cells, dP=dP, spread=spread, group_mean=gm, undefined=True,
+                    ordering={}, ordering_signature={}, distinct_orderings=0, best_degradation_by_group={},
+                    kendall_tau_matrix={}, min_kendall_tau=None, mean_kendall_tau=None)
     gmx, gmn = max(gm.values()), min(gm.values())
     spread["group_mean"] = dict(max=round(gmx, 2), min=round(gmn, 2),
                                 ratio=(round(gmx / gmn, 2) if gmn > 1e-9 else None),
