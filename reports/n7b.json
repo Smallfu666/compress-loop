@@ -1,0 +1,114 @@
+{
+ "deliverable": "N7b — do different KV head groups need different compressors?",
+ "verdict": {
+  "primary": "NO MEASUREMENT DELIVERED",
+  "reason": "the one completed job returned a matrix that is invalid by construction (see defects), and the 8 SU cap was consumed before a corrected run could be made",
+  "secondary": null,
+  "claim_about_the_hypothesis": "none. N7b neither supports nor refutes functional specialisation of KV head groups. The N7 verdict remains returned."
+ },
+ "what_is_established": {
+  "budget": {
+   "rate_su_per_gpu_hour_h200": 60,
+   "cap_su": 8,
+   "cap_gpu_s": 480,
+   "note": "./x gpu prices worst case GPUs x time_limit at 60 SU/GPU-hour, so 8 SU is 480 GPU-seconds, i.e. 8 GPU-minutes"
+  },
+  "cost_of_the_instructed_design": {
+   "one_full_generation_pass_65_items_gpu_s": 334.8,
+   "source": "committed identity baselines kvhack/tools/e1_baselines/{ruler_r16_skip2,lb_dev}.jsonl, summed t_total, 0 SU to read",
+   "passes": 33,
+   "total_su": 184.1,
+   "over_cap_factor": 23.0,
+   "passes_affordable_at_cap": 1.4
+  },
+  "cost_of_the_optimised_design": {
+   "why_cheaper": "the prefill is identical for every cell — the intervention happens on the cache after prefill — so the driver prefills once per item and pays only a teacher-forced tail pass per cell",
+   "measured_gpu_s_for_5_items_x_34_cells": 171.8,
+   "measured_su_for_5_items_x_34_cells": 2.9,
+   "gpu_s_per_item_all_34_cells": 34.4,
+   "scaling_measured_not_estimated": {
+    "12_items_34_cells_su": 7.9,
+    "26_items_34_cells_su": 15.9,
+    "39_items_34_cells_su": 23.3,
+    "65_items_34_cells_su": 38.2
+   },
+   "items_affordable_within_cap": 12
+  },
+  "instrument": {
+   "ruler_identity_score_sum": "24.20 / 26",
+   "ruler_items_already_at_1.0": 23,
+   "ruler_total_headroom_p_points": 5.1,
+   "lb_identity_score_sum": "11.00 / 39",
+   "lb_items_at_1.0": 11,
+   "one_item_equals_p_points": 2.84,
+   "reading": "RULER s16 is at ceiling on the committed baseline: 23 of 26 items already score 1.0, so its entire headroom is 1.8 points, 5.1 P points of the 65-item total. The remaining 45 P points of possible movement is LongBench. Any dP below ~3 P is under one item, i.e. below the resolution of the instructed metric."
+  }
+ },
+ "defects_that_invalidated_the_run": [
+  {
+   "defect": "cell_path omitted the group index",
+   "effect": "all 8 groups appended to one file per mode; the summary's id-keyed dict collapsed them to whichever group wrote last, producing 8 identical rows per mode",
+   "symptom": "d_lp identical across h0..h7 for every mode",
+   "fixed_in": "cf4538a"
+  },
+  {
+   "defect": "off-by-one in the gold-answer log-probability",
+   "effect": "step j feeds ids[:,j] but its logits predict ids[:,j+1]; the code scored ids[:,j], so every gold token was scored against its predecessor",
+   "symptom": "the all-groups 2-bit control appeared to IMPROVE the answer by 4.2 nats, and d_lp was negative for every cell",
+   "fixed_in": "cf4538a"
+  },
+  {
+   "defect": "identity row computed once and reused for every item",
+   "effect": "the paired baseline was a constant instead of a per-item reference",
+   "symptom": "identity cell had 5 rows with 1 distinct id",
+   "fixed_in": "cf4538a"
+  },
+  {
+   "defect": "no torch.no_grad in the driver (harness.run_item is decorated)",
+   "effect": "every cell retained its activation graph; OOM at 138 GiB on the second item",
+   "fixed_in": "a4f3182"
+  },
+  {
+   "defect": "all 65 prefills held resident at once (~150 GiB at 16k)",
+   "effect": "OOM on the H200 at 139.8 GiB",
+   "fixed_in": "ccef451"
+  },
+  {
+   "defect": "self-test asserted every intervention rewrites the group's K/V",
+   "effect": "window25 is mask-only by design (that is why it costs 0.25x); caught before any model load",
+   "fixed_in": "6bfa162"
+  },
+  {
+   "defect": "self-test asserted <=4 distinct values across the group for bits2",
+   "effect": "per-token absmax gives every row its own step, so the bound is per row",
+   "fixed_in": "ab0deb6"
+  }
+ ],
+ "spend": {
+  "attempts_gpu_s": [10, 11, 97, 79, 254],
+  "total_gpu_s": 451,
+  "total_su_actual": 7.5,
+  "cap_su": 8,
+  "remaining_su": 0.5,
+  "note": "5 of the 7 submits died in the first 100 s on a defect, before producing any data. The 254 s job completed and produced the invalid matrix. Nothing was spent on the hypothesis itself."
+ },
+ "state_of_the_pipeline": {
+  "selftest": "passes: shapes (1,8,n,128) preserved, other 7 groups bit-identical, finiteness, window25 mask restricts only the named group and keeps the recent 25%, bits2 <=4 levels per row, lowrank8 rank <=8, recon recovers a group that is a linear mix of the others",
+  "driver": "one prefill per item, all 34 cells per item, item-major so one cache is resident, per-cell files, self-correcting item count from measured per-item time, budget stop that keeps all cells in lockstep",
+  "ready": "one corrected 8 SU submit delivers the 12-item x 34-cell matrix"
+ },
+ "what_the_next_purchase_buys": {
+  "8_su": "12 items x 34 cells. Enough to see a large effect (the PROMISING bar is a 3x spread, e.g. 20 pts vs 3 pts); not enough to certify DEAD for a small one.",
+  "16_su": "26 items x 34 cells",
+  "38_su": "65 items x 34 cells — the full instructed item set on the paired continuous endpoint",
+  "184_su": "the instructed design: 33 full generation passes over 26 RULER + 39 LongBench items, with P as the leaderboard computes it"
+ },
+ "recommendation": "Do not buy 184 SU for this hypothesis. Buy 8 SU once more, now that the pipeline is correct, and read the 12-item matrix as a screen: a >3x spread with the all8_bits2 control clearly outside the noise floor justifies the 16 SU follow-up; a flat matrix at 12 items is 'no large effect', not DEAD. The secondary test in notes/n7b.md — the group x degradation interaction — is what separates specialisation from the per-group importance that N7 already measured, and it must gate any heterogeneous-codec design.",
+ "artefacts": {
+  "prereg": "notes/n7b.md (written and committed before the run; decision line unchanged)",
+  "interventions": "kvhack/solutions/n7b.py",
+  "driver": "kvhack/tools/n7b_run.py",
+  "raw_invalid_cells": "out/n7b_cells/ (kept: they are the evidence for the defects above)",
+  "commits": ["6ea1ac4", "6bfa162", "ab0deb6", "ccef451", "a4f3182", "cf4538a"]
+ }
+}

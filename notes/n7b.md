@@ -114,6 +114,39 @@ Verdict per the instructed table on the group-mean Δ, with the pre-registered q
 Recorded as a claim only if the cell ordering is identical to this note and the identity cell reproduces
 the committed baseline.
 
-## Result
+## Result — NO MEASUREMENT DELIVERED
 
-See `reports/n7b.json`. Numbers and verdict are filled in after the run; nothing above was edited.
+`reports/n7b.json`. The decision line above was not edited.
+
+The 8 SU was spent on the pipeline, not on the hypothesis. Five of seven submits died in the first
+100 s on a defect, and the one that completed (254 s) returned a matrix that is invalid by
+construction: `cell_path` omitted the group index, so all 8 groups appended to one file and the
+id-keyed summary collapsed them to the last writer; the gold-answer log-probability was off by one
+(step `j` predicts `ids[j+1]`, the code scored `ids[j]`), which inverted the sign so the all-groups
+2-bit control appeared to *improve* the answer by 4.2 nats; and the identity row was computed once
+and reused for every item. All three are fixed in `cf4538a`; the self-test and driver now refuse the
+failure modes that produced them.
+
+What the run did buy is a measured price list, which is the thing that was actually blocking this
+question:
+
+| items × 34 cells | GPU-s | SU |
+|---|---|---|
+| 5 (measured) | 171.8 | 2.9 |
+| 12 | 472 | **7.9 — the whole cap** |
+| 26 | 953 | 15.9 |
+| 65 | 2293 | 38.2 |
+
+Per item across all 34 cells: **34.4 GPU-s**. The instructed design — 33 full generation passes over
+26 RULER + 39 LongBench items — is **184 SU**, 23× the cap, and one full pass alone is 5.6 SU.
+
+Two facts from the free committed baselines bound the instrument regardless of budget: RULER s16
+identity is **24.20/26 with 23 items already at 1.0**, so RULER's entire headroom is 5.1 P points of
+the 65-item total, and one item is 2.84 P points. Any ΔP under ~3 P is below the resolution of the
+instructed metric, so the PROMISING bar (a 3× spread, e.g. 20 pts vs 3 pts) is the only effect size
+this design can see at any affordable item count.
+
+Next purchase, in order: **8 SU once more** for the corrected 12-item matrix — read it as a screen,
+where a flat result means "no large effect", not DEAD — then 16 SU for 26 items. The group ×
+degradation interaction is what separates specialisation from the per-group importance N7 already
+measured, and it should gate any heterogeneous-codec design.
