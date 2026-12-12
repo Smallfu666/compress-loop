@@ -356,24 +356,26 @@ class KVCompressor:
         `mask` is the KVzap selection, so each cell's count is exactly KVzap's count -- the starvation
         structure a global mass top-k destroys.  Mass sums to hq/hk = 4 inside every cell, so it carries no
         cross-cell information at all and can only be used this way, inside one cell.
+
+        Vectorised: a per-(layer, head) Python loop cost 13.5 s of a 55 s item in the first attempt (288
+        argsorts, each followed by a device sync), so the whole thing is one sort plus one scatter.
         """
         L, H, _ = mask.shape
+        if len(self.measured) != L:
+            raise RuntimeError(f"KVH_SEL=hybrid ranks inside a cell by measured mass, but observe_prefill "
+                               f"measured {len(self.measured)} of {L} layers")
+        mass = torch.stack([self.measured[l][0] for l in range(L)])  # [L, H, n]
+        if tuple(mass.shape) != (L, H, nbody + nsink):
+            raise RuntimeError(f"measured {tuple(mass.shape)} slots, the cache has {(L, H, nbody + nsink)}")
+        nfree = nbody - ntail
         out = torch.zeros_like(mask)
         out[:, :, nbody - ntail:] = True  # the forced tail is structural, not a choice
-        for l in range(L):
-            got = self.measured.get(l)
-            if got is None:
-                raise RuntimeError(f"KVH_SEL=hybrid ranks inside a cell by measured mass, but observe_prefill "
-                                   f"never measured layer {l}")
-            mass = got[0]
-            if tuple(mass.shape) != (H, nbody + nsink):
-                raise RuntimeError(f"layer {l}: measured {tuple(mass.shape)} slots, the cache has {(H, nbody + nsink)}")
-            for h in range(H):
-                free = int(mask[l, h].sum()) - ntail
-                if free <= 0:
-                    continue
-                seg = mass[h, nsink:mass.shape[-1]][: nbody - ntail]  # body rows, tail excluded
-                out[l, h, seg.argsort(descending=True)[:min(free, seg.numel())]] = True
+        seg = mass[:, :, nsink:mass.shape[-1] - ntail] if ntail else mass[:, :, nsink:]
+        free = (mask.sum(-1) - ntail).clamp_(min=0, max=nfree)  # [L, H] free slots per cell
+        order = seg.argsort(-1, descending=True)
+        rank = torch.empty_like(order)
+        rank.scatter_(-1, order, torch.arange(seg.shape[-1], device=seg.device).expand_as(order))
+        out[:, :, :nfree] |= rank < free[:, :, None]
         return out
 
     def _select_base(self, S, nsink, nbody, ntail):
