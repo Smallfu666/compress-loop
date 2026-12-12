@@ -73,12 +73,15 @@ def evaluate(docs):
             def gain(key):
                 base = sum(r[key][0] for r in rows)
                 return 1 - sum(r[key][i] for r in rows)/base if base else None
-            wins = sum(r["far"][i] < r["far"][0] for r in rows)
+            informative = [r for r in rows if r["recall_queries"] > 0 and r["far"][0] > 0]
+            wins = sum(r["far"][i] < r["far"][0] for r in informative)
             removed = sum(r["gaps"][name]["pre"]-r["gaps"][name]["post"] for r in rows)
             all_gain, far_gain = gain("sse"), gain("far")
             passed = (all_gain is not None and all_gain >= -.05 and removed > 0 and wins >= 3
                       and far_gain is not None and far_gain > 0)
-            report[f"{rate}-{name}"] = dict(sse=all_gain, far=far_gain, wins=wins, fewer_gaps=removed, passed=passed)
+            report[f"{rate}-{name}"] = dict(sse=all_gain, far=far_gain, wins=wins,
+                                            informative=len(informative), documents=len(rows),
+                                            fewer_gaps=removed, passed=passed)
     return report
 
 
