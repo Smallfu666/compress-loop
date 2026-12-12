@@ -1,0 +1,141 @@
+{
+ "question": "can h3 be dropped, and does that compose with a second group?",
+ "round": "N7f: 13 cells, substring metric, passage_retrieval excluded",
+ "verdict": {
+  "primary": "DEAD",
+  "reason": "arm 2 (h3 + one group, mean 10.21%) and arm 3 (two non-h3 groups, mean 9.53%) differ by 0.68 points -- 0.05 of one item. Dropping two groups costs about the same whether h3 is one of them or not, so h3's specialness does not exist. The second condition also failed on its own: only 2 of 7 arm-2 pairs lose <=5%, against the required 3.",
+  "rule_applied": "PROMISING needed >=3 of 7 arm-2 pairs at <=5% AND arm 3 clearly worse by >=5 points. Got 2 of 7 and a 0.68-point margin. Arm 2 and arm 3 within 5 points -> DEAD.",
+  "caveat_n": "n=7 items, so the substring quantum is 14.29%. The <=5% threshold therefore means 'zero items lost', and the arm-2 vs arm-3 margin resolves nothing finer than one item. DEAD is the correct reading of this data, and it is also the only reading the resolution allows: there is no arm-2 advantage visible at all."
+ },
+ "gate": {
+  "passed": true,
+  "metric": "substring",
+  "n": 7,
+  "identity_at_top_with_ties": true,
+  "all8_is_worst": true,
+  "identity_dP": 0.0,
+  "all8_dP": 100.0,
+  "cells_tied_with_identity": [
+   "control_2_5",
+   "identity",
+   "recon_h3",
+   "recon_h3_2",
+   "recon_h3_7"
+  ]
+ },
+ "harness_crosscheck": {
+  "agree": 7,
+  "of": 7
+ },
+ "arms": {
+  "arm1_h3_alone": 0.0,
+  "arm2": {
+   "recon_h3_0": 14.29,
+   "recon_h3_1": 14.29,
+   "recon_h3_2": 0.0,
+   "recon_h3_4": 14.29,
+   "recon_h3_5": 14.29,
+   "recon_h3_6": 14.29,
+   "recon_h3_7": 0.0
+  },
+  "arm3": {
+   "control_0_1": 14.29,
+   "control_2_5": 0.0,
+   "control_4_7": 14.29
+  },
+  "arm2_mean": 10.21,
+  "arm3_mean": 9.53,
+  "arm2_pairs_le_5pct": 2,
+  "pred_changed": {
+   "identity": 0,
+   "recon_h3": 1,
+   "recon_h3_0": 2,
+   "recon_h3_1": 3,
+   "recon_h3_2": 2,
+   "recon_h3_4": 3,
+   "recon_h3_5": 3,
+   "recon_h3_6": 2,
+   "recon_h3_7": 2,
+   "control_0_1": 3,
+   "control_2_5": 2,
+   "control_4_7": 3,
+   "all8_bits2": 7
+  }
+ },
+ "structure_that_did_appear": {
+  "free_pairs": [
+   "recon_h3_2",
+   "recon_h3_7",
+   "control_2_5"
+  ],
+  "groups_in_a_free_pair": [
+   "2",
+   "5",
+   "7"
+  ],
+  "reading": "three of the ten pairs lose nothing at all: (3,2), (3,7) and (2,5). So droppability is not random -- groups 2, 5 and 7 recur -- but it is not centred on h3 either, which is exactly what the control arm was for. h3 appears in two free pairs and in five costly ones; group 2 appears in two free pairs. At n=7 this is a hint about which groups to test next, not a finding."
+ },
+ "worth_continuing": {
+  "answer": "no",
+  "why": "two independent reasons. (1) h3 is not special: the control arm shows dropping two arbitrary groups costs the same as dropping h3 plus one. (2) Even if arm 2 had succeeded completely, h3+1 removes 25% of the rows and takes 86.82 to 115.76x -- still 34.2x short of 150x.",
+  "ladder": {
+   "drop_1_of_8": {
+    "rows_removed_pct": 12.5,
+    "ratio": 99.22,
+    "clears_150x": false,
+    "short_by": 50.8
+   },
+   "drop_2_of_8": {
+    "rows_removed_pct": 25.0,
+    "ratio": 115.76,
+    "clears_150x": false,
+    "short_by": 34.2
+   },
+   "drop_3_of_8": {
+    "rows_removed_pct": 37.5,
+    "ratio": 138.91,
+    "clears_150x": false,
+    "short_by": 11.1
+   },
+   "drop_4_of_8": {
+    "rows_removed_pct": 50.0,
+    "ratio": 173.64,
+    "clears_150x": true,
+    "short_by": 0.0
+   },
+   "drop_5_of_8": {
+    "rows_removed_pct": 62.5,
+    "ratio": 231.52,
+    "clears_150x": true,
+    "short_by": 0.0
+   }
+  },
+  "fraction_of_archive_needed_pct": 42.1,
+  "groups_needed": 4,
+  "the_real_bar": "150x needs 42.1% of the archive gone, i.e. 4 of the 8 head groups droppable at once. Three reaches only 138.91x. So the question was never 'is h3 free' but 'can half the head dimension go', and this design answers neither."
+ },
+ "why_the_item_pool_collapsed": {
+  "n": 7,
+  "cause": "ceiling-first selection on LongBench leaves 11 items at identity score 1.0, and excluding lb_passage_retrieval_en (188-193 s/item, which timed out N7e) leaves 7. The pool was 7 before the run, not a budget stop: the job finished in 130 s of its 400 s budget.",
+  "consequence": "substring at n=7 has a 14.29% quantum, so any threshold below that is 'zero items'. To resolve a 5% loss the metric needs >=20 items, or a continuous score that is monotone in correctness -- which token_f1 is not (N7e).",
+  "fix": "the 23 RULER s16 items at identity score 1.0 are the obvious larger pool, at roughly 2 s per cell per item; 23 items x 13 cells is about 10 minutes, so it needs a 10 SU submit rather than 8."
+ },
+ "cost_caveat": {
+  "oracle": "the ridge predictor is fitted per item on the data it reconstructs, so every loss here is a LOWER bound on a real codec's; a global predictor would do worse",
+  "multi_group": "with two groups dropped the predictors cost 1.5x the bytes of the two groups themselves per item, so this is a probe of existence, not a costed codec"
+ },
+ "spend": {
+  "gpu_s": 130.0,
+  "su": 2.17,
+  "cells": 13,
+  "items": 7,
+  "note": "one submit was lost to apptainer not being on the node (exit 127 at 0 s, no SU); the rerun completed in 220 s"
+ },
+ "artefacts": {
+  "prereg": "notes/n7f.md (arms and decision line written before the run, unchanged)",
+  "driver": "kvhack/tools/n7f_run.py",
+  "interventions": "kvhack/solutions/n7b.py (intervene_groups)",
+  "cells": "out/n7f_cells/",
+  "raw": "out/n7f.json"
+ }
+}

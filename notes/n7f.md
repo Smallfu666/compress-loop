@@ -62,6 +62,44 @@ in `assets` would do worse, so every loss reported here is a **lower bound** on 
 groups dropped the predictors cost 1.5× the bytes of the two groups themselves per item, so this is a probe
 of *existence*, not a costed codec.
 
-## Result
+## Result — DEAD
 
-Filled in after the run; nothing above was edited. See `reports/n7f.json`.
+`reports/n7f.json`. Arms and decision line not edited. Job 1023710, COMPLETED, 130 s of run time,
+**2.17 SU**. Gate passed, harness cross-check **7/7**.
+
+| arm | mean substring loss | detail |
+|---|---|---|
+| 1 — h3 alone | **0.0 %** | confirms N7e |
+| 2 — h3 + one (7 cells) | **10.21 %** | only **2 of 7** pairs at ≤ 5 % (`h3+2`, `h3+7`) |
+| 3 — two non-h3 (3 cells) | **9.53 %** | `(2,5)` also free; `(0,1)` and `(4,7)` at 14.29 % |
+
+Arm 2 and arm 3 differ by **0.68 points — 0.05 of one item.** Dropping two groups costs the same whether h3
+is one of them or not. The second condition failed independently too: 2 of 7 pairs at ≤ 5 % against the
+required 3. **h3's specialness does not survive composition.**
+
+### What did appear
+
+Three of the ten pairs lose nothing: **(3,2), (3,7), (2,5)**. Droppability is not random — groups **2, 5, 7**
+recur — but it is not centred on h3, which is exactly what the control arm was built to catch. At n=7 this is
+a hint about what to test next, not a finding.
+
+### Is the try worth continuing? No, twice over
+
+1. h3 is not special, so the premise is gone.
+2. Even a **fully successful** arm 2 would remove 25 % of rows and take 86.82 → **115.76×, still 34.2× short**
+   of 150×. Three groups reaches 138.91×; **four is the first that clears, at 173.64×**.
+
+The question was never "is h3 free" but "can half the head dimension go", and this design answers neither.
+
+### Why n=7, and it was not the budget
+
+Ceiling-first on LongBench leaves 11 items at identity 1.0; excluding `lb_passage_retrieval_en` leaves **7**.
+The job used 130 s of its 400 s budget — the pool was 7 before the run. At n=7 the `substring` quantum is
+**14.29 %**, so any threshold below that means "zero items", and the arm-2 vs arm-3 margin cannot resolve
+better than one item.
+
+To resolve a 5 % loss the metric needs ≥ 20 items, or a continuous score monotone in correctness —
+`token_f1` is not (N7e). The **23 RULER s16 items** at identity 1.0 are the larger pool, at roughly 2 s per
+cell per item: 23 × 13 cells ≈ 10 minutes, so it needs a ~10 SU submit rather than 8.
+
+One submit was lost to `apptainer: command not found` on the node (exit 127 at 0 s, no SU).
