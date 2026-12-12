@@ -9,7 +9,7 @@ Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap 
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
 KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_VSHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V, KVH_QK,
-KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_CTX_PASSES,
+KVH_REUSE, KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_CTX_PASSES,
 KVH_CTX_MODEL, KVH_SIDE, KVH_PACK2, KVH_ASSETS, KVH_LOG.
 """
 import json
@@ -136,6 +136,98 @@ def unpack_mask(p, rows, n):
         return torch.zeros(rows, 0, dtype=torch.bool, device=p.device)
     w = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.int16, device=p.device)
     return ((p.to(torch.int16)[:, :, None] & w) > 0).reshape(rows, -1)[:, :n]
+
+
+def _reuse_order(ids, nsink):
+    """Anonymous suffix order shared by every layer, head and K/V stream."""
+    # The Qwen vocabulary fits in 18 bits. Mark class boundaries by sign.
+    key = (ids[nsink:] << 36) | (ids[nsink-1:-1] << 18) | ids[nsink-2:-2]
+    order = key.argsort(stable=True)
+    token = ids[nsink:][order]
+    first = torch.ones_like(token, dtype=torch.bool)
+    first[1:] = token[1:] != token[:-1]
+    return torch.where(first, ~order, order).short()
+
+
+def _reuse_classes(table):
+    order = table.long()
+    first = order < 0
+    pos = torch.where(first, ~order, order)
+    rank = torch.empty_like(order)
+    rank[pos] = torch.arange(order.numel(), device=order.device)
+    return rank, first.long().cumsum(0)[rank]
+
+
+def _reuse_peers(rec, classes):
+    """Group by head and token, then sort by two preceding tokens."""
+    rows = rec["rows"]
+    rank, token = classes
+    group = (rec["head"] << 16) | token[rows]
+    order = ((group << 16) | rank[rows]).argsort()
+    labels = group[order]
+    starts = torch.ones_like(labels, dtype=torch.bool)
+    starts[1:] = labels[1:] != labels[:-1]
+    rank = torch.arange(rows.numel(), device=rows.device)
+    offset = rank - torch.where(starts, rank, 0).cummax(0).values
+    peers = []
+    for block in (64, 8, 2):
+        source = torch.empty_like(rows)
+        source[order] = order[rank - offset.remainder(block)]
+        peers.append(source)
+    return peers
+
+
+def _reuse_rows(rec, y, q, cmask, peers, limit):
+    """Bound each substitution against the error of the *actual* baseline code.
+
+    Every block leader is also a leader at all finer levels. If it already
+    points elsewhere, test its final root directly. Never store a chain.
+    """
+    reconstructed = q.masked_fill(~cmask, 0) * rec["stepr"][:, None]
+    budget = (y - reconstructed).square().sum(1) * limit
+    idx = torch.arange(y.size(0), device=y.device)
+    root = idx
+    choice = torch.zeros_like(idx, dtype=torch.uint8)
+    for level, peer in enumerate(peers, 1):
+        candidate = root[peer]
+        error = (y - reconstructed[candidate]).square().sum(1)
+        take = rec["body"] & rec["body"][candidate] & (root == idx) & (error <= budget)
+        choice.masked_fill_(take & (candidate != idx), level)
+        root = torch.where(take, candidate, root)
+    rec["source"] = root
+    cmask &= (root == idx)[:, None]
+    return choice
+
+
+def _reuse_pack(parts, table):
+    flags = torch.cat(parts).cpu()
+    if not flags.any():
+        return None
+    rows = F.pad(flags, (0, -flags.numel() % 4)).view(-1, 4)
+    packed = rows[:, 0] | (rows[:, 1] << 2) | (rows[:, 2] << 4) | (rows[:, 3] << 6)
+    data = zlib.compress(packed.numpy().tobytes(), 1)
+    return table, torch.frombuffer(bytearray(data), dtype=torch.uint8)
+
+
+def _reuse_read(data, layout, dev):
+    table, packed = data
+    classes = _reuse_classes(table.to(dev))
+    raw = zlib.decompress(packed.cpu().numpy().tobytes())
+    words = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(dev)
+    flags = ((words[:, None] >> torch.arange(0, 8, 2, device=dev, dtype=torch.uint8)) & 3).flatten()
+    at = 0
+    for pair in layout:
+        peers = _reuse_peers(pair[0], classes)
+        for rec in pair:
+            size = rec["rows"].numel()
+            choice = flags[at:at + size]
+            root = torch.arange(size, device=dev)
+            for level, peer in enumerate(peers, 1):
+                root = torch.where(choice == level, root[peer], root)
+            rec["source"] = root
+            at += size
+    if flags.numel() != (at + 3) // 4 * 4:
+        raise ValueError("invalid reuse stream length")
 
 
 def _fold_sink(pairs):
@@ -1062,10 +1154,15 @@ class KVCompressor:
                     self.param_cost = (-256 * (self.ctx_freq.float() / 4096).log2()).round().short().flatten()
         elif pred_mode != "0":
             raise ValueError("KVH_PRED must be 0, 1, int or ctx")
+        self.reuse = float(os.environ.get("KVH_REUSE", "0"))
+        if self.reuse and (not 1 <= self.reuse < math.inf or self.unit != "head"
+                           or self.tiers or self.rnd != 0.5 or self.auto_shrink or self.shrink
+                           or (self.pred and not self.ctx_pred)):
+            raise ValueError("KVH_REUSE needs a finite error factor >= 1 and uniform head quantization, plain or ctx")
         self.vshrink = float(os.environ.get("KVH_VSHRINK", "0"))
         if not 0 <= self.vshrink < math.inf:
             raise ValueError("KVH_VSHRINK must be finite and nonnegative")
-        if self.vshrink and (not self.ctx_pred or self.ctx_freq is not None or self.shrink or self.auto_shrink):
+        if self.vshrink and (self.reuse or not self.ctx_pred or self.ctx_freq is not None or self.shrink or self.auto_shrink):
             raise ValueError("KVH_VSHRINK requires ctx archive histograms and KVH_SHRINK=0")
         if self.tiers and self.unit != "head":
             raise ValueError("per-head KVH_TIERS requires a head basis")
@@ -1288,10 +1385,15 @@ class KVCompressor:
             else:
                 cmask[a:m] = rec["cb"][h]
             cmask[m:b] = rec["ct"][h]
+        if "source" in rec:
+            cmask &= (rec["source"] == torch.arange(nrow, device=dev))[:, None]
         return cmask
 
     def _grps(self, rec, cmask=None):
         """The group id of every symbol, in the order the column mask flattens the block (head -> row -> column)."""
+        if "source" in rec:
+            groups = torch.where(rec["body"][:, None], rec["gb"][rec["head"]], rec["gt"][rec["head"]])
+            return groups[cmask]
         if "high" in rec:
             if cmask is None:
                 cmask = self._code_mask(rec)
@@ -1515,6 +1617,14 @@ class KVCompressor:
                 eligible = _vshrink_rows(scores[:, :, nsink:], mask, ntail)
                 vcounts = torch.zeros((CTX_GROUPS, CTX_SYMBOLS), dtype=torch.int64, device=dev)
             del scores
+            ids = info.get("input_ids") if self.reuse and nbody > ntail and nsink >= 2 else None
+            classes = None
+            if ids is not None:
+                if nbody > 32767:
+                    raise ValueError("reuse order requires at most 32767 body tokens")
+                table = _reuse_order(ids.reshape(n).to(device=dev, dtype=torch.long), nsink)
+                classes = _reuse_classes(table)
+            reuse_parts = []
             columns = torch.zeros_like(var, dtype=torch.bool) if self.rnd != 0.5 and nbody > ntail else None
             fitted = torch.zeros((L, 2), dtype=torch.float16, device=dev) if self.auto_shrink and nbody > ntail else None
             hm = hadamard(d).to(dev)
@@ -1549,6 +1659,8 @@ class KVCompressor:
                     sl.append(s.half())
                 mus.append(torch.stack(ml))
                 ss.append(torch.stack(sl))
+                peers = _reuse_peers(layout[l][0], classes) if classes is not None else None
+                choices = [None, None]
                 for j in order:
                     rec = layout[l][j]
                     nrow = rec["rows"].numel()
@@ -1594,6 +1706,8 @@ class KVCompressor:
                             live = rec["cb"]
                         columns[l, j] = live.view_as(columns[l, j])
                     cmask = self._code_mask(rec)
+                    if peers is not None:
+                        choices[j] = _reuse_rows(rec, y, q, cmask, peers, self.reuse)
                     shrink = self.shrink or None
                     if fitted is not None:
                         use = cmask & rec["body"][:, None] & (q != 0)
@@ -1627,9 +1741,12 @@ class KVCompressor:
                         codes.masked_fill_(wide, -32768)
                     syms.append(codes.to(torch.int16))
                     grps.append(group if self.ctx_pred else self._grps(rec, cmask))
-                    if mode == "head" or (mode == "row" and self.log):
+                    if mode == "head" or self.log:
                         if not state:
                             coeff = self._reconstruct(q.masked_fill(~cmask, 0), rec, shrink)
+                        if "source" in rec:
+                            coeff = coeff[rec["source"]]
+                    if mode == "head" or (mode == "row" and self.log):
                         decoded = self._raw_rows(coeff, rec, B[l, j], ml[j].float(), sl[j].float(), g)
                         if mode == "head":
                             norm_data = self._head_gain(original, decoded, rec)
@@ -1641,8 +1758,6 @@ class KVCompressor:
                             err[j] += (decoded - original).square().sum(dtype=torch.float64)
                             den[j] += original.square().sum(dtype=torch.float64)
                     elif self.log:
-                        if not state:
-                            coeff = self._reconstruct(q.masked_fill(~cmask, 0), rec, shrink)
                         e = (coeff - y).pow(2)
                         if g is not None:
                             e = e * g[:, None].pow(2)
@@ -1655,6 +1770,8 @@ class KVCompressor:
                             den[j] += (x0.view(nrow, H, d) * s_f[None, :, None] + mu_f[None]).pow(2).double().sum()
                     if norm_data is not None:
                         norm_parts[j].append(norm_data.flatten())
+                if choices[0] is not None:
+                    reuse_parts.extend(choices)
                 # Queue symbols follow predictor order. Row gains and legacy streams keep K,V order.
                 if order[0] == 1 and layout[l][0]["rows"].numel():
                     for parts in ((rn,) if self.ctx_pred else (syms, grps, rn, wide_parts)):
@@ -1678,6 +1795,10 @@ class KVCompressor:
                        mu=torch.stack(mus), s=torch.stack(ss), sink=dict(k=sk, v=sv),
                        rn=torch.cat(rn) if rn else None,
                        steps=header)
+            if reuse_parts:
+                refs = _reuse_pack(reuse_parts, table)
+                if refs is not None:
+                    obj["reuse"] = refs
             if state:
                 obj["pred"] = self.pred_tag
                 if CTX_MODEL == "param":
@@ -1795,6 +1916,8 @@ class KVCompressor:
         mask = _decode_mask2(c["mask"], nrows, nbody, ntail)
         mask = mask.view(L, H, nbody) if self.unit == "head" else mask.view(L, nbody)
         layout = self._layout(mask, ntail, steps, tstep, H, var)
+        if "reuse" in c:
+            _reuse_read(c["reuse"], layout, dev)
         if "tiers" in c:
             hi, lo, packed = c["tiers"]
             self._apply_tiers(layout, var, steps, hi, lo, packed=packed)
@@ -1879,6 +2002,10 @@ class KVCompressor:
                             reference = self._norm_reference(rec, mu, s)
                 if rms[j] is not None:
                     g = self._row_gain(rms[j], row_codes, rec["body"])
+                # Predictor feedback always uses zero for skipped symbols.
+                # Gather before row gains and RoPE, both depend on the destination.
+                if "source" in rec:
+                    y = y[rec["source"]]
                 raw = self._raw_rows(y, rec, B[l, j], mu, s, g)
                 if norm_data is not None:
                     zeros = self._restore_norm(raw, rec, norm_data, reference)
