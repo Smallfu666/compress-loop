@@ -1,5 +1,51 @@
 # r3b report — public-calibration kill gate: implemented, CPU-verified, ready for the controller's H200 run
 
+**Update (post controller source review):** all eight pre-GPU defects found in `e039733` are
+fixed with regression tests (commits `d3eea67`, `43a7c41`; 12 arms + 8 driver tests green,
+plan shows the real count). The corrections, each pinned by a test:
+
+1. **DATA_SHA** was mistyped in the driver (one character: `…637741…` for `…637541…`); now
+copied byte-for-byte from the r1c manifest's `input.data_file_sha256` and pinned
+independently in `test_r3b_driver.py` (and cross-checked against the prereg's literal).
+2. **`import os`** is now at module scope (stage_capture's `os.environ` use previously raised
+NameError after the model loaded); `test_os_is_bound_at_module_scope`.
+3. **`freeze_capture` now freezes the parent-decoded V**, not raw V: `stage_capture` calls the
+parent's own `comp.decompress(obj)` and `r3b_arms.extract_parent_v` takes each head's
+compacted `V[:, nsink:nsink+Rh]` in the mask's head-major order, at the parent's bf16 output
+precision, rejecting any validity-mask/count mismatch at the boundary.
+`test_extract_parent_v_is_decompress_v_not_raw_and_checks_boundaries` proves it against the
+genuine `v10.decompress` output (the same 2-kind-archive path as the bit-exact equivalence
+test) and shows the extracted rows differ from raw V. Raw post-RoPE K and the inverse-RoPE
+semantics are unchanged.
+4. **`fit_arm` returns an explicit match status**; a no-match bracket is `matched=False`, and
+`stage_fit` writes a marked-failed artifact, records `status="payload_violation"`, and exits
+nonzero — `stage_kill` refuses a failed/unmarked fit artifact. Manifest completeness,
+per-capture file sha256, and the ids digest are validated at every load boundary
+(`load_capture_verified`), not just the path.
+5. **The kill stage stops at the first payload violation** (recorded, classified
+`payload_violation`, `decide` returns passed=False with the segment index) — no further KILL
+budget once all-eight-valid is impossible.
+6. **One reference pass per kill segment**, reused by all three arms: `reference_logps` is
+assigned once outside the arm loop and `compressed_kl` takes the precomputed `lp_ref` as an
+input (structural test + `kl_per_position` identity/determinism test). The KL numbers'
+definition is unchanged; the pass rule, FIT/KILL selection and interval method
+(Random(0), 10,000, 2.5/97.5 percentiles) are untouched. The SU estimate's "4 scoring
+passes" is now what the code actually does (1 reference + 3 compressed), ~7.3 SU.
+7. **`--stage plan`** counts the actual tests dynamically (20 now) and lists the real hash /
+output-dtype / boundary guards. The KL metric is labelled unambiguously: the per-segment
+**mean over the 128 continuation positions** is what the CI uses, with `kl_sum = mean×128`
+reported alongside — the prereg's earlier "summed" wording is superseded by this explicit
+convention (the prereg itself is frozen and unchanged).
+8. **`--assets` is bound to `KVH_ASSETS` before any v10 compressor exists**
+(`bind_assets_env`, try/finally environment restore): missing file, empty argument, and
+hash mismatch are all refused before the model loads; the exact identity (absolute path,
+sha256, bytes) is recorded into `parent-assets.pt` and `captures.json`.
+`test_compressor_actually_receives_the_bound_assets` constructs a real `v10.KVCompressor`
+against a synthetic assets file through the bound environment and asserts the loaded
+tensors are that file's. No default/fallback assets file is ever used.
+
+---
+
 Prereg: [r3b_gate_prereg.md](r3b_gate_prereg.md) (`c95ccbf`, frozen before implementation).
 `gpu_su = 0`, `dev_eval_used = false`, no model forward, no benchmark data, nothing pushed.
 Branch `search/controller-r3`, on top of r3's `36ed48f`.
@@ -108,9 +154,15 @@ python kvhack/solutions/r3b_gate_driver.py --stage run \
 ## Unverified edges (CPU-unprovable, for the controller's review before spending GPU)
 
 1. The capture stage's wiring of the parent compressor (`observe_prefill` chaining, the
-   `queries` argument, `comp.seen` consumption) mirrors harness.py's own invocation but has
-   never run; the first capture should be diffed against a plain `KVH_DUMP` run of the
-   parent on the same tokens (mask, mu/s, symbols) before trusting the remaining eleven.
+   `queries` argument, `comp.seen` consumption, and now the `comp.decompress(obj)` V path on
+   the real parent assets) mirrors harness.py's own invocation and is unit-pinned on synthetic
+   data through genuine v10 logic, but has never executed end-to-end. The parent-V extraction
+   itself IS verified CPU-side (item 3 above), so no stub is required for it; the remaining
+   recommended check is a **single-prefix H200 fidelity smoke**: run `--stage capture` with
+   `N_FIT + N_KILL` trimmed to 1 (one GPU job, well under 1 SU) and diff that capture against
+   a plain `KVH_DUMP` parent run on the same tokens — mask, mu/s, and arm-A symbols must be
+   identical, and `dec`'s V must equal the raw-V-free parent-decoded rows — before the full
+   12-capture gate.
 2. `continuation_kl`'s one-token-at-a-time loop through `kvh` decode attention is the
    harness's mechanism read from source, not executed; a cheap on-job sanity check is that
    arm A's KL is finite and materially below the empty-cache KL.
@@ -120,5 +172,8 @@ python kvhack/solutions/r3b_gate_driver.py --stage run \
    extrapolation stays withdrawn. No operating-point gain is claimed until this gate's KL
    decision passes.
 
-No P95, no task score, no official ratio, no submission. A genuine kill pass here is the
-only thing that would justify a separately reviewed parent/context-interaction proposal.
+**Stage readiness, honestly:** `plan` verified here; `fit` logic CPU-verified including its
+failure states; `capture`/`kill` are source-reviewed and unit-pinned but unexecuted (they
+need the model). The gate is NOT complete and no GPU has been spent; a genuine kill pass
+here is the only thing that would justify a separately reviewed parent/context-interaction
+proposal.
