@@ -282,10 +282,39 @@ def check_attention(ours, theirs, atol=ATTN_ATOL):
     return diff
 
 
+def _set_attention(model, name):
+    """Switch the attention implementation; returns the previous one (transformers >= 4.48 has the setter)."""
+    prev = getattr(model.config, "_attn_implementation", None)
+    if hasattr(model, "set_attn_implementation"):
+        model.set_attn_implementation(name)
+    else:
+        model.config._attn_implementation = name
+    return prev
+
+
+def _restore_attention(model, prev):
+    if prev is None:
+        return
+    if hasattr(model, "set_attn_implementation"):
+        model.set_attn_implementation(prev)
+    else:
+        model.config._attn_implementation = prev
+
+
+def load_model(name, revision, device):
+    """bf16 on `device`, with the kwarg name of the installed transformers."""
+    from transformers import AutoModelForCausalLM
+
+    kw = dict(revision=revision, device_map=device, attn_implementation="sdpa")
+    try:
+        return AutoModelForCausalLM.from_pretrained(name, dtype=torch.bfloat16, **kw).eval()
+    except TypeError:  # transformers before 4.56 names the kwarg torch_dtype
+        return AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.bfloat16, **kw).eval()
+
+
 def verify_attention(model, ids, heads_per_group, atol=ATTN_ATOL):
     """One short eager forward: prove the captured q/k are the ones the layers used.  Raises on mismatch."""
-    prev = getattr(model.config, "_attn_implementation", None)
-    model.set_attn_implementation("eager")
+    prev = _set_attention(model, "eager")
     got = {}
 
     def grab(which):
@@ -308,7 +337,7 @@ def verify_attention(model, ids, heads_per_group, atol=ATTN_ATOL):
     finally:
         for hook in hooks:
             hook.remove()
-        model.set_attn_implementation(prev)
+        _restore_attention(model, prev)
     worst = 0.0
     for layer, attn in enumerate(out.attentions):
         ours = attention_probs(got[(layer, "q")][0], got[(layer, "k")][0], heads_per_group)
@@ -496,13 +525,12 @@ def main(argv=None):
 
     import transformers
     from huggingface_hub import hf_hub_download
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     path = hf_hub_download(a.dataset, a.data_file, repo_type="dataset", revision=a.dataset_revision)
     tok = AutoTokenizer.from_pretrained(a.model, revision=a.revision)
     segments, seg_hashes = wikitext_segments(path, tok, a.segments, a.tokens, a.seed, column=a.column)
-    model = AutoModelForCausalLM.from_pretrained(a.model, revision=a.revision, dtype=torch.bfloat16,
-                                                 device_map=a.device, attn_implementation="sdpa").eval()
+    model = load_model(a.model, a.revision, a.device)
     geo = geometry(model)
     dev = next(model.parameters()).device
 

@@ -432,6 +432,21 @@ def test_metric_store_shapes_hashes_and_coordinates():
     assert torch.allclose(store["trace_mv_sigma"], want.float(), atol=1e-6)
 
 
+def test_inference_mode_tensors_survive_the_artifact_path(tmp_path):
+    """collect() runs under inference_mode(); the store, the hashes and torch.save must still accept them."""
+    model = tiny()
+    with torch.inference_mode():
+        sigmas, _ = probe.collect(model, tiny_forward(model, *positions(3, 4)),
+                                  [torch.zeros(1, 3, dtype=torch.long)], kv_heads=2, head_dim=4)
+        mvs = [torch.stack([probe.out_gram(layer.self_attn.o_proj.weight, h, 4)
+                            for h in range(2)]) for layer in model.model.layers]
+        assert sigmas[0].is_inference()
+    store = probe.metric_store(sigmas, mvs, provenance=fake_store()["provenance"], kv_heads=2, head_dim=4,
+                               q_heads=4, accumulate=dict(dtype="float64", chunk_tokens=2048))
+    probe.write_artifacts(store, tmp_path, resources=dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0))
+    assert (tmp_path / "metric.pt").is_file()
+
+
 def test_metric_store_refuses_non_finite():
     sig = [torch.zeros(2, 3, 3), torch.zeros(2, 3, 3)]
     sig[0][1, 0, 0] = float("nan")
