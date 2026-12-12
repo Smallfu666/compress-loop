@@ -430,6 +430,8 @@
   "su_failed_submits": 0.5,
   "su_total": 10.75,
   "cap_su": 12.0,
-  "note": "one submit lost to a selftest bug (22 s), one to a 1e-6 tolerance on a 2-dp value (8 s); both failed inside the selftest, before any model load or item"
+  "note": "one submit lost to a selftest bug (22 s), one to a 1e-6 tolerance on a 2-dp value (8 s); both failed inside the selftest, before any model load or item; the run key is the committed tree the job shipped (747275b), which is the driver and solutions/n7b.py in this commit's parent",
+  "run_key": "747275b",
+  "job_name_sha": "747275b"
  }
 }
