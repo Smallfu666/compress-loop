@@ -29,3 +29,10 @@ Stop if the artifact is not byte-identical in decoding, if any task hash mismatc
 explainable item noise; never report "no MSE degradation" as if it proves retrieval preservation. If these two main
 shards do not finish inside 8 SU, return a partial result rather than increasing the cap silently.
 Only a real group advantage in both true bytes and reconstruction can justify a subsequent full dev/validation gate.
+
+## Staging contract
+
+This job's public development inputs already live under `kvhack/data`. Do **not** pass `SB_DATA2=$PWD/kvhack/data`:
+pointing the staging directory and the source data directory at themselves makes the wrapper attempt to copy a directory
+into itself. Missing parent directories for the explicit output symlinks are created before use; uncommitted large input
+artifacts stay in their named controller cache rather than in the git track.
