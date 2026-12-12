@@ -220,59 +220,78 @@ def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
     def cell_path(name):
         return os.path.join(CELLS_DIR, f"{name}.jsonl")
 
-    # Prefill every item once; the cache is reused by all 34 cells.
-    cache_items = []
-    t_pre = time.time()
-    for item in rows:
-        ctx, tail, gold = tail_and_gold(item)
-        kv = prefill(ctx)
-        cache_items.append((item, tail, gold, ctx.shape[1], kv))
-        del ctx
-        torch.cuda.empty_cache()
-    t_prefill = time.time() - t_pre
-    log(f"prefilled {len(rows)} items in {t_prefill:.0f}s ({t_prefill / max(1, len(rows)):.2f}s/item)")
+    def cell_row(name, h, item, tail, gold, n, kv):
+        if h == "ALL":
+            cur, mask = kv, None
+            for g in range(8):
+                cur, _ = n7b.intervene(cur, g, "bits2")
+        elif h is None:
+            cur, mask = kv, None
+        else:
+            cur, mask = n7b.intervene(kv, h, name)
+        logits_last, lp = score_cell(cur, mask, tail, gold, n)
+        first = int(logits_last.argmax(-1))
+        txt = tok.decode([first]).lower()
+        refs = [str(a).lower() for a in item["answer"]]
+        del cur
+        return dict(id=item["id"], set=item["set"], task=item["task"], n=n, lp=lp, first_tok=first,
+                    first_text=txt, gold_ok=int(any(txt.startswith(a) or a.startswith(txt) for a in refs if a)),
+                    item_hash=item["item_hash"], protocol=protocol)
 
-    # Every cell sees the same n items. Size n from the identity cell, then hold it fixed.
-    n_items = len(rows)
-    per_cell = {}
-    for idx, (name, h) in enumerate(CELLS):
-        left = budget_s - (time.time() - t_start)
-        cells_left = len(CELLS) - idx
-        if name != "identity" and per_cell.get("identity"):
-            cost = per_cell["identity"] / n_items
-            afford = int(left / max(1e-6, cost * cells_left))
-            n_items = max(1, min(n_items, afford))
-        t0 = time.time()
-        out_rows = []
-        with open(cell_path(name), "w") as f:
-            for item, tail, gold, n, kv in cache_items[:n_items]:
-                if h == "ALL":
-                    cur, mask = kv, None
-                    for g in range(8):
-                        cur, _ = n7b.intervene(cur, g, "bits2")
-                elif h is None:
-                    cur, mask = kv, None
-                else:
-                    cur, mask = n7b.intervene(kv, h, name)
-                logits_last, lp = score_cell(cur, mask, tail, gold, n)
-                first = int(logits_last.argmax(-1))
-                refs = [str(a).lower() for a in item["answer"]]
-                r = dict(id=item["id"], set=item["set"], task=item["task"], n=n, lp=lp, first_tok=first,
-                         first_text=tok.decode([first]),
-                         gold_ok=int(any(tok.decode([first]).lower().startswith(a[:len(tok.decode([first]))])
-                                         or a.startswith(tok.decode([first]).lower()) for a in refs if a)),
-                         item_hash=item["item_hash"], protocol=protocol)
-                out_rows.append(r)
-                f.write(json.dumps(r) + "\n")
-                f.flush()
-                del cur
-        per_cell[name] = time.time() - t0
-        log(f"{name:14s} h={h} items={len(out_rows)} {per_cell[name]:.0f}s "
-            f"lp={sum(r['lp'] for r in out_rows) / max(1, len(out_rows)):.4f}")
+    # One prefill at a time: 65 caches at 16k would be ~150 GB. The probe item sizes the per-cell cost,
+    # then every cell runs on the SAME n items, in item-major order, appending as it goes.
+    item0 = rows[0]
+    ctx, tail, gold = tail_and_gold(item0)
+    t0 = time.time()
+    kv = prefill(ctx)
+    n0 = ctx.shape[1]
+    del ctx
+    probe_row = cell_row("identity", None, item0, tail, gold, n0, kv)
+    t_probe = time.time() - t0
+    del kv
+    torch.cuda.empty_cache()
+    log(f"probe: prefill+one cell on one item = {t_probe:.2f}s ({n0} tokens)")
+
+    n_cells = len(CELLS)
+    # Model load is already spent; price the remaining cells from the probe, holding n fixed for all cells.
+    load_s = 0.0
+    per_item_all_cells = t_probe * n_cells * 0.9  # tail passes are cheaper than the prefill+first cell
+    left = budget_s - (time.time() - t_start)
+    n_items = max(1, min(len(rows), int(left / max(1e-6, per_item_all_cells))))
+    log(f"n_items per cell = {n_items} (budget {left:.0f}s left of {budget_s:.0f}s)")
+
+    per_cell = {name: 0.0 for name, _ in CELLS}
+    handles = {name: open(cell_path(name), "w") for name, _ in CELLS}
+    acc = {name: [] for name, _ in CELLS}
+    try:
+        for item in rows[:n_items]:
+            ctx, tail, gold = tail_and_gold(item)
+            t_item = time.time()
+            kv = prefill(ctx)
+            n = ctx.shape[1]
+            del ctx
+            for name, h in CELLS:
+                tc = time.time()
+                r = probe_row if name == "identity" else cell_row(name, h, item, tail, gold, n, kv)
+                handles[name].write(json.dumps(r) + "\n")
+                handles[name].flush()
+                acc[name].append(r)
+                per_cell[name] += time.time() - tc
+            del kv
+            torch.cuda.empty_cache()
+            log(f"{item['id'][:44]:44s} {n:6d}tok {time.time() - t_item:.1f}s")
+    finally:
+        for f in handles.values():
+            f.close()
+    for name, _ in CELLS:
+        rows_c = acc[name]
+        log(f"{name:14s} items={len(rows_c)} {per_cell[name]:.0f}s "
+            f"lp={sum(r['lp'] for r in rows_c) / max(1, len(rows_c)):.4f}")
 
     with open(os.path.join(OUT, "n7b_timing.json"), "w") as f:
-        json.dump(dict(prefill_s=t_prefill, cells=per_cell, items=len(rows), n_items_used=n_items,
-                       gpu_s=time.time() - t_start), f, indent=1)
+        json.dump(dict(probe_s=round(t_probe, 2), cells={k: round(v, 1) for k, v in per_cell.items()},
+                       items=len(rows), n_items_used=n_items, gpu_s=round(time.time() - t_start, 1)),
+                  f, indent=1)
     return 0
 
 
