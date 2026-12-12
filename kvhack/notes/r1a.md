@@ -100,3 +100,55 @@ including model load — a few seconds per item at eval time.
 `out/attn_kvzap_4k.pt` sha256 `cce0ab9c56347b5fb57a62f9f5ec2e2aedd50588a667863fc569a48419bfec20`:
 `{"kvzap": Tensor[36,8,S] f32, "mass": Tensor[36,8,S] f32, "meta": {...}}`, axes `[layer, kv_head, token]`,
 `mass` = mean over the query subset of the causal softmax weight, summed over the 4 query heads of that kv head.
+
+## Round 2 — two-tier bit allocation inside the kept set (core/ring). Verdict: drop.
+
+Prior art first. This axis is **already implemented**: `KVH_TIERS=f:m_hi:m_lo` in `solutions/v10.py` (`_apply_tiers`)
+ranks each layer+head's *already kept* body positions by score and gives the top `f` a finer step. It was measured in
+round c11 at keep .20, f=.25, five arms (`notes/loop_c11.md`, `notes/log.md:82-98`): the two-tier arms gained **+0.7 P,
+inside noise** (one item ≈ 1.4 points at 78 items). c11 left one quantity explicitly unmeasured: "the contest-cache
+spread is unmeasured", i.e. `R = E[a²|high]/E[a²|low]`. That is the number this round measured.
+
+### R, from real KVzap scores and real attention (one prefill, 16k, 36×8×16384, sink 4 / tail 128 excluded)
+
+Splitting the keep-.12 kept set by KVzap score, core = top 1/3:
+
+| quantity | core (top 1/3 by KVzap) | ring | ratio |
+|---|---|---|---|
+| RMS of the signed KVzap score | 1.056 | 1.985 | **R_s = 0.283** |
+| RMS of the measured attention mass | 4.0e-4 | 5.3e-4 | **R_a = 0.553** |
+
+**The sign is inverted, and that is the whole result.** KVzap scores are signed (mean −5.09, sd 2.07), so "top by
+score" selects the least-negative rows, whose *magnitude* is the smallest; the ring carries ~1.8× the attention² of
+the core. c11's formula uses `E[s²]` as the attention proxy, which is only valid if the score is a non-negative
+attention weight — it is not.
+
+Rate-neutral distortion, keep .12, f=1/3 (`m_coarse = m_hi^(-f/(1-f))`, so the byte total is unchanged by
+construction), from `D_split/D_uniform = (f R m_hi² + (1-f) m_coarse²)/(f R + 1 - f)`:
+
+| fine tier | R | m_hi | m_coarse | distortion vs uniform |
+|---|---|---|---|---|
+| KVzap core (**as specified**) | 0.553 | 0.7 | 1.195 | **1.225 → 22.5 % worse** |
+| KVzap ring (inverted) | 1.808 | 0.7 | 2.041 | 1.286 → 28.6 % worse |
+| attention oracle | 91.8 | 0.7 | 1.195 | 0.510 → 49 % less |
+
+`R_a` at keep .10 is 0.632 and at keep .20 it is 0.253, so the inversion gets *worse* as keep falls — the target
+regime is the least favourable one.
+
+### The other half the controller asked for: is `c` (coefficient variance) comparable across tiers?
+
+From `captured/generic4k.pt` + `klt_v1.pt`, per-row KLT coefficient energy after the codec's own centring and
+per-head scaling (8 layers, K): p25 0.791, median 0.964, p75 1.163 → **p75/p25 = 1.47**, p95/p05 = 3.09. So `c` is
+flat enough across the bulk that it cannot rescue the sign above (a 1.47× `c` advantage in the core would still leave
+`R_a·c ≈ 0.81 < 1`), and c11's "comparable c" assumption is otherwise fine.
+
+### Why this is not just "the split is wrong, invert it"
+
+Inverting does not work either: with f=1/3 the rate-neutral constraint forces the coarse side to `m = 2.04`, and the
+1.81× attention² advantage cannot pay for a 4× step increase on the other two thirds. Two tiers only pay when the
+attention spread inside the kept set is large *and* correctly ranked — the oracle needs `R_a = 92`, which is three
+orders of magnitude away from what the KVzap ranking provides.
+
+**Drop-if fired: the specified allocation is predicted to make distortion 22 % worse at identical bytes, and the only
+version with headroom requires ranking the kept set by measured attention, which is issue #21's mechanism and is not
+mine.**
