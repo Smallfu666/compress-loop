@@ -41,3 +41,27 @@ SSE < drop.
 Also reported:
 - Z64 unquantized;
 - Z32q4 at 16 B/token.
+
+## Result (0bdb66e, local CPU, 2 threads, rc 0, 265 s; calibration was 5,818 tokens)
+
+Held SSE relative to drop (keep .10), output / logZ:
+
+| arm | records 104/105 | docstrings (other modules) | pooled |
+|---|---|---|---|
+| Z64, unquantized | 0.976 / 0.918 | 0.893 / 0.892 | 0.971 / 0.915 |
+| **Z64q4, 32 B/token** | 0.976 / 0.924 | 0.896 / 0.921 | **0.971 / 0.924** |
+| Z32q4 | 1.008 / 1.032 | 1.095 / 1.491 | 1.013 / 1.086 |
+| *attribution: S1's embedding fill F64, fitted on the same docstrings (not submittable)* | *1.044 / 0.733* | *0.730 / 0.488* | |
+
+**The gate fails** (0.971 against the 0.8 bar).
+- **Observed:**
+  - 4-bit quantization of the latent costs almost nothing.
+  - Across document kinds, even the embedding fill is *worse* than dropping on output (1.044).
+  - Within the calibration kind, the embedding fill reaches 0.73 and the counted latent only 0.90.
+- **Suspected cause:**
+  - S1's 0.44 came from fitting and testing on one synthetic generator: the map memorized that template's mid-layer
+    KV.
+  - A token-window map does not transfer across document kinds.
+  - The 64-dim layer-0 latent also carries less than token identity.
+
+Contest items differ from any calibration text, so this line is closed.

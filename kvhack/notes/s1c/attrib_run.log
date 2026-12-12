@@ -1,0 +1,7 @@
+records: P=2338 F64doc out 1.057 logZ 0.736
+records: P=2378 F64doc out 1.029 logZ 0.729
+docstrings: P=2341 F64doc out 0.769 logZ 0.547
+docstrings: P=2761 F64doc out 0.676 logZ 0.428
+records pooled: F64doc out 1.0439 logZ 0.7325
+docstrings pooled: F64doc out 0.7303 logZ 0.4877
+total 193 s
