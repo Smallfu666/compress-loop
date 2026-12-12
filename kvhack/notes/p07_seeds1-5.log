@@ -1,0 +1,84 @@
+seed 1: budget 24197 B, bit mismatch 0.0013%, rho(fit, held | mask) 0.918
+  checks {'same_teacher': '0.000e+00', 'full_uncompressed': '0.000e+00', 'step0.25': '8.294e-03', 'step1.0': '1.066e-01', 'step4.0': '4.854e-01', 'v0_zeroed': '6.724e-01'}
+  new decision (mask teacher) ('layer0', True, 'layer0'), held-perturbed ('layer0', True, 'layer0'); old decision (full teacher) ('uniform', False, 'uniform')
+  uniform  g=1.000 mask 1.0332e-01/1.1241e-01/1.1086e-01 full 5.1813e-01/5.2814e-01/5.1314e-01
+  layer0   g=1.187 mask 5.1846e-02/5.3556e-02/4.9379e-02 full 5.4328e-01/5.4025e-01/5.1678e-01
+  layer1   g=1.195 mask 1.6393e-01/1.7396e-01/1.7124e-01 full 5.3689e-01/5.1824e-01/5.3050e-01
+  layer2   g=1.197 mask 1.6194e-01/1.7301e-01/1.7031e-01 full 5.3507e-01/5.1710e-01/5.3134e-01
+  layer3   g=1.196 mask 1.6414e-01/1.7476e-01/1.7285e-01 full 5.3906e-01/5.2288e-01/5.3425e-01
+  group0   g=1.192 mask 1.4704e-01/1.6425e-01/1.5972e-01 full 5.3437e-01/5.2460e-01/5.0257e-01
+  group1   g=1.195 mask 1.3436e-01/1.3543e-01/1.3738e-01 full 5.2606e-01/5.0383e-01/5.2904e-01
+  group2   g=1.194 mask 1.4792e-01/1.5536e-01/1.5879e-01 full 5.2739e-01/5.0777e-01/5.2631e-01
+  group3   g=1.193 mask 1.3770e-01/1.4660e-01/1.3192e-01 full 5.4888e-01/5.4408e-01/5.3892e-01
+  Kfine    g=1.425 mask 1.6294e-01/1.6549e-01/1.5906e-01 full 5.4409e-01/5.4290e-01/5.2704e-01
+  Vfine    g=1.427 mask 1.3740e-01/1.3731e-01/1.3727e-01 full 5.7374e-01/5.6463e-01/5.5455e-01
+  held KL vs mask teacher: uniform 1.1086e-01, new 4.9379e-02, old 1.1086e-01
+  held KL vs full teacher: uniform 5.1314e-01, new 5.1678e-01, old 5.1314e-01
+seed 2: budget 24207 B, bit mismatch 0.0018%, rho(fit, held | mask) 0.882
+  checks {'same_teacher': '0.000e+00', 'full_uncompressed': '0.000e+00', 'step0.25': '8.383e-03', 'step1.0': '1.306e-01', 'step4.0': '4.812e-01', 'v0_zeroed': '6.759e-01'}
+  new decision (mask teacher) ('layer0', True, 'layer0'), held-perturbed ('layer0', True, 'layer0'); old decision (full teacher) ('uniform', False, 'uniform')
+  uniform  g=1.000 mask 1.2611e-01/1.3430e-01/1.4047e-01 full 5.7188e-01/5.6728e-01/5.5878e-01
+  layer0   g=1.186 mask 5.7004e-02/6.4889e-02/5.7969e-02 full 5.7565e-01/5.6819e-01/5.6328e-01
+  layer1   g=1.196 mask 1.6656e-01/1.5911e-01/1.6318e-01 full 5.9009e-01/6.0576e-01/5.6523e-01
+  layer2   g=1.198 mask 1.6477e-01/1.5695e-01/1.6352e-01 full 5.8531e-01/5.9891e-01/5.5429e-01
+  layer3   g=1.198 mask 1.6419e-01/1.5389e-01/1.6134e-01 full 5.8289e-01/5.9623e-01/5.5112e-01
+  group0   g=1.195 mask 1.4441e-01/1.2847e-01/1.3958e-01 full 5.8405e-01/5.8953e-01/5.6001e-01
+  group1   g=1.194 mask 1.3289e-01/1.3287e-01/1.2182e-01 full 5.7966e-01/5.7651e-01/5.4723e-01
+  group2   g=1.195 mask 1.4536e-01/1.4774e-01/1.4800e-01 full 5.7402e-01/5.6851e-01/5.5462e-01
+  group3   g=1.194 mask 1.4977e-01/1.4584e-01/1.4564e-01 full 6.1304e-01/6.2077e-01/5.8241e-01
+  Kfine    g=1.425 mask 1.6948e-01/1.5896e-01/1.6106e-01 full 6.0486e-01/6.2046e-01/5.7790e-01
+  Vfine    g=1.419 mask 1.4124e-01/1.5273e-01/1.4394e-01 full 5.9881e-01/5.8968e-01/5.9182e-01
+  held KL vs mask teacher: uniform 1.4047e-01, new 5.7969e-02, old 1.4047e-01
+  held KL vs full teacher: uniform 5.5878e-01, new 5.6328e-01, old 5.5878e-01
+seed 3: budget 24216 B, bit mismatch 0.0017%, rho(fit, held | mask) 0.936
+  checks {'same_teacher': '0.000e+00', 'full_uncompressed': '0.000e+00', 'step0.25': '1.158e-02', 'step1.0': '1.367e-01', 'step4.0': '6.678e-01', 'v0_zeroed': '7.622e-01'}
+  new decision (mask teacher) ('layer0', True, 'layer0'), held-perturbed ('layer0', True, 'layer0'); old decision (full teacher) ('group1', True, 'group1')
+  uniform  g=1.000 mask 1.3651e-01/1.3267e-01/1.4119e-01 full 5.7206e-01/5.5311e-01/5.5996e-01
+  layer0   g=1.187 mask 6.7308e-02/6.6848e-02/7.0519e-02 full 5.6639e-01/5.4116e-01/5.6206e-01
+  layer1   g=1.200 mask 1.9539e-01/1.8408e-01/2.0612e-01 full 5.5638e-01/5.2008e-01/5.8227e-01
+  layer2   g=1.199 mask 1.9835e-01/1.8268e-01/2.0677e-01 full 5.5683e-01/5.2304e-01/5.7997e-01
+  layer3   g=1.200 mask 1.9983e-01/1.8521e-01/2.0904e-01 full 5.5939e-01/5.2616e-01/5.8659e-01
+  group0   g=1.200 mask 1.7994e-01/1.7881e-01/1.8460e-01 full 5.6563e-01/5.3918e-01/5.9803e-01
+  group1   g=1.194 mask 1.5626e-01/1.5227e-01/1.6642e-01 full 5.2914e-01/5.1200e-01/5.4194e-01
+  group2   g=1.197 mask 1.7918e-01/1.6434e-01/1.8366e-01 full 5.5730e-01/5.3284e-01/5.5665e-01
+  group3   g=1.197 mask 1.6311e-01/1.6045e-01/1.7195e-01 full 5.7424e-01/5.2723e-01/6.0342e-01
+  Kfine    g=1.426 mask 1.7287e-01/1.6764e-01/1.6919e-01 full 5.4782e-01/5.5592e-01/5.6722e-01
+  Vfine    g=1.427 mask 1.7760e-01/1.7004e-01/1.6523e-01 full 5.8780e-01/5.7355e-01/5.5432e-01
+  held KL vs mask teacher: uniform 1.4119e-01, new 7.0519e-02, old 1.6642e-01
+  held KL vs full teacher: uniform 5.5996e-01, new 5.6206e-01, old 5.4194e-01
+seed 4: budget 24204 B, bit mismatch 0.0018%, rho(fit, held | mask) 0.909
+  checks {'same_teacher': '0.000e+00', 'full_uncompressed': '0.000e+00', 'step0.25': '1.125e-02', 'step1.0': '1.638e-01', 'step4.0': '6.928e-01', 'v0_zeroed': '8.294e-01'}
+  new decision (mask teacher) ('layer0', True, 'layer0'), held-perturbed ('layer0', True, 'layer0'); old decision (full teacher) ('layer0', True, 'layer0')
+  uniform  g=1.000 mask 1.5882e-01/1.7475e-01/1.6781e-01 full 6.5854e-01/6.7773e-01/6.7348e-01
+  layer0   g=1.192 mask 8.5584e-02/9.1916e-02/7.9288e-02 full 6.5084e-01/6.3470e-01/6.3128e-01
+  layer1   g=1.198 mask 2.2633e-01/2.3137e-01/2.2569e-01 full 6.8592e-01/7.0261e-01/6.9631e-01
+  layer2   g=1.201 mask 2.2811e-01/2.3535e-01/2.2686e-01 full 6.9376e-01/7.1517e-01/7.0347e-01
+  layer3   g=1.201 mask 2.2794e-01/2.3486e-01/2.2398e-01 full 6.8445e-01/7.0779e-01/6.9396e-01
+  group0   g=1.197 mask 1.8229e-01/1.9332e-01/1.8548e-01 full 6.7033e-01/6.9038e-01/6.9559e-01
+  group1   g=1.197 mask 2.2637e-01/2.2420e-01/2.3951e-01 full 7.0036e-01/7.0320e-01/7.0949e-01
+  group2   g=1.198 mask 1.9314e-01/2.0411e-01/1.9915e-01 full 6.9165e-01/6.9739e-01/6.8873e-01
+  group3   g=1.199 mask 2.0362e-01/2.0640e-01/2.1176e-01 full 6.6709e-01/6.9623e-01/6.7816e-01
+  Kfine    g=1.427 mask 2.0517e-01/2.1260e-01/2.2600e-01 full 6.9548e-01/6.9831e-01/7.0975e-01
+  Vfine    g=1.425 mask 1.7892e-01/1.9427e-01/1.8811e-01 full 6.8185e-01/7.0807e-01/6.8449e-01
+  held KL vs mask teacher: uniform 1.6781e-01, new 7.9288e-02, old 7.9288e-02
+  held KL vs full teacher: uniform 6.7348e-01, new 6.3128e-01, old 6.3128e-01
+seed 5: budget 24256 B, bit mismatch 0.0016%, rho(fit, held | mask) 0.891
+  checks {'same_teacher': '0.000e+00', 'full_uncompressed': '0.000e+00', 'step0.25': '1.244e-02', 'step1.0': '1.805e-01', 'step4.0': '6.166e-01', 'v0_zeroed': '8.251e-01'}
+  new decision (mask teacher) ('layer0', True, 'layer0'), held-perturbed ('layer0', True, 'layer0'); old decision (full teacher) ('layer0', True, 'layer0')
+  uniform  g=1.000 mask 1.8253e-01/1.8141e-01/1.7340e-01 full 6.2161e-01/6.2883e-01/6.3209e-01
+  layer0   g=1.189 mask 7.5779e-02/7.2387e-02/6.6660e-02 full 6.1630e-01/6.2707e-01/6.0520e-01
+  layer1   g=1.197 mask 2.1572e-01/2.1794e-01/2.0649e-01 full 6.3826e-01/6.3493e-01/6.1305e-01
+  layer2   g=1.197 mask 2.1816e-01/2.1629e-01/2.0818e-01 full 6.3704e-01/6.2765e-01/6.0670e-01
+  layer3   g=1.196 mask 2.1609e-01/2.1641e-01/2.0670e-01 full 6.4194e-01/6.3858e-01/6.1244e-01
+  group0   g=1.194 mask 1.9085e-01/1.8654e-01/1.8900e-01 full 6.3018e-01/6.2829e-01/5.9604e-01
+  group1   g=1.196 mask 1.7154e-01/1.7079e-01/1.6105e-01 full 6.2649e-01/6.2501e-01/6.0900e-01
+  group2   g=1.193 mask 1.9608e-01/1.8558e-01/1.9558e-01 full 6.4087e-01/6.2704e-01/6.3060e-01
+  group3   g=1.196 mask 1.9484e-01/1.9236e-01/1.7982e-01 full 6.3436e-01/6.3355e-01/6.0812e-01
+  Kfine    g=1.422 mask 1.9770e-01/1.9056e-01/1.8637e-01 full 6.4778e-01/6.3333e-01/6.4122e-01
+  Vfine    g=1.424 mask 1.8635e-01/1.7410e-01/1.8967e-01 full 6.4632e-01/6.4717e-01/6.1477e-01
+  held KL vs mask teacher: uniform 1.7340e-01, new 6.6660e-02, old 6.6660e-02
+  held KL vs full teacher: uniform 6.3209e-01, new 6.0520e-01, old 6.0520e-01
+pooled held KL vs mask teacher: uniform 7.3373e-01, new 3.2381e-01 (-55.87%), old 5.6370e-01 (-23.17%)
+pooled held KL vs full teacher: uniform 2.9374e+00, new 2.8786e+00 (-2.00%), old 2.8503e+00 (-2.97%)
+criteria a-d {'a': True, 'b': True, 'c': True, 'd': True}, e median rho 0.909 -> self-checks pass
+may expand
