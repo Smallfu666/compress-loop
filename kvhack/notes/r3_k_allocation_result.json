@@ -1,0 +1,415 @@
+{
+  "probe": "r3_k_allocation",
+  "status": "complete",
+  "inputs": {
+    "metric_sha256": "c6dacc4d6ecbec333485d144aface19c1b15cb2e27844f974bcd0fd9cfcf49e8",
+    "manifest_sha256": "eabcc8871dd395fec07c1d0443c4f11031669640af831eb2676cc3f2c05c55b7",
+    "capture_sha256": "777f947bdb7cdb3745c79714ca14ec8edb2521e042ebd582bb1787993e6d00d0",
+    "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "tokens": 4096,
+    "rows_body": 3964,
+    "rows_tail": 128,
+    "keep": "all captured rows (no KVzap mask in a CPU-only probe)"
+  },
+  "ceiling": {
+    "pooled_am_over_gm": 1.7353293660380584,
+    "between_layer_factor": 1.090210533760903,
+    "within_layer_factor": 1.5917378453973356,
+    "per_head_am_over_gm_median": 1.3521184911568076,
+    "per_head_am_over_gm_p10": 1.1808989542239496,
+    "per_head_am_over_gm_p90": 2.112487352911304,
+    "per_head_am_over_gm_max": 3.7811548213563597,
+    "gate_15pct": true,
+    "gate_within_15pct": true
+  },
+  "arms": {
+    "A_shipped": {
+      "step": 1.6,
+      "tail_step": 0.8,
+      "payload_bytes": 15850790.000109162,
+      "distortion": 3660.0335446383333,
+      "distortion_separable": 3659.76355882453
+    },
+    "A_default": {
+      "step": 0.5,
+      "tail_step": 0.25,
+      "payload_bytes": 40188625.771961994,
+      "distortion": 566.6240651778511
+    },
+    "B_matched_payload": {
+      "lambda_lagrangian": 2.511113793895877e-05,
+      "payload_bytes_incl_meta": 15827856.249537172,
+      "payload_ratio": 0.9985531477881019,
+      "distortion": 2521.4908568224246,
+      "distortion_ratio_pooled": 0.6889256139513296,
+      "distortion_separable": 2516.4892838799633,
+      "per_layer": [
+        {
+          "layer": 0,
+          "payload_ratio": 3.132892817402484,
+          "distortion_ratio": 0.33886888303592855
+        },
+        {
+          "layer": 1,
+          "payload_ratio": 0.6621434463279031,
+          "distortion_ratio": 1.150641390623791
+        },
+        {
+          "layer": 2,
+          "payload_ratio": 0.7299030392201802,
+          "distortion_ratio": 1.1181918858964854
+        },
+        {
+          "layer": 3,
+          "payload_ratio": 0.8667465487958418,
+          "distortion_ratio": 0.7438075314255649
+        },
+        {
+          "layer": 4,
+          "payload_ratio": 0.9612863723900307,
+          "distortion_ratio": 0.7980737020641064
+        },
+        {
+          "layer": 5,
+          "payload_ratio": 1.0707350513134009,
+          "distortion_ratio": 0.6469415184052437
+        },
+        {
+          "layer": 6,
+          "payload_ratio": 0.7035200317428925,
+          "distortion_ratio": 1.1914412483546688
+        },
+        {
+          "layer": 7,
+          "payload_ratio": 0.817831579348889,
+          "distortion_ratio": 0.774274707391464
+        },
+        {
+          "layer": 8,
+          "payload_ratio": 0.838630829017613,
+          "distortion_ratio": 0.9718592683371022
+        },
+        {
+          "layer": 9,
+          "payload_ratio": 1.073796347760974,
+          "distortion_ratio": 0.5795593161499993
+        },
+        {
+          "layer": 10,
+          "payload_ratio": 0.6684121104716066,
+          "distortion_ratio": 1.1468184509133659
+        },
+        {
+          "layer": 11,
+          "payload_ratio": 0.9996514712395613,
+          "distortion_ratio": 0.7905005973661995
+        },
+        {
+          "layer": 12,
+          "payload_ratio": 0.9922292849037301,
+          "distortion_ratio": 0.739170998779509
+        },
+        {
+          "layer": 13,
+          "payload_ratio": 1.2102257883033882,
+          "distortion_ratio": 0.4819858973631529
+        },
+        {
+          "layer": 14,
+          "payload_ratio": 0.8500361279441044,
+          "distortion_ratio": 0.9025364775956547
+        },
+        {
+          "layer": 15,
+          "payload_ratio": 1.0560228173091042,
+          "distortion_ratio": 0.6938298782544113
+        },
+        {
+          "layer": 16,
+          "payload_ratio": 1.0362446282177429,
+          "distortion_ratio": 0.7145005841078887
+        },
+        {
+          "layer": 17,
+          "payload_ratio": 1.3008558589381654,
+          "distortion_ratio": 0.4955421977752587
+        },
+        {
+          "layer": 18,
+          "payload_ratio": 1.308676885074221,
+          "distortion_ratio": 0.49720918165133027
+        },
+        {
+          "layer": 19,
+          "payload_ratio": 1.0652049324510202,
+          "distortion_ratio": 0.6242550483699155
+        },
+        {
+          "layer": 20,
+          "payload_ratio": 1.362187014507168,
+          "distortion_ratio": 0.4565753980150147
+        },
+        {
+          "layer": 21,
+          "payload_ratio": 1.145119136616321,
+          "distortion_ratio": 0.5544717741376786
+        },
+        {
+          "layer": 22,
+          "payload_ratio": 1.0417765465546027,
+          "distortion_ratio": 0.6985586820100734
+        },
+        {
+          "layer": 23,
+          "payload_ratio": 1.1473681659826973,
+          "distortion_ratio": 0.5936428204598352
+        },
+        {
+          "layer": 24,
+          "payload_ratio": 1.251147482414326,
+          "distortion_ratio": 0.531411453135497
+        },
+        {
+          "layer": 25,
+          "payload_ratio": 1.0146301580542398,
+          "distortion_ratio": 0.7468604027555965
+        },
+        {
+          "layer": 26,
+          "payload_ratio": 1.091962311052352,
+          "distortion_ratio": 0.6269803183474753
+        },
+        {
+          "layer": 27,
+          "payload_ratio": 0.8924842786506086,
+          "distortion_ratio": 0.8212094306178332
+        },
+        {
+          "layer": 28,
+          "payload_ratio": 0.9239133184394484,
+          "distortion_ratio": 0.7641311628424944
+        },
+        {
+          "layer": 29,
+          "payload_ratio": 1.1489820013566958,
+          "distortion_ratio": 0.5736936262417889
+        },
+        {
+          "layer": 30,
+          "payload_ratio": 0.8707556467898574,
+          "distortion_ratio": 0.7935265271666586
+        },
+        {
+          "layer": 31,
+          "payload_ratio": 0.9450816000703255,
+          "distortion_ratio": 0.732199434175977
+        },
+        {
+          "layer": 32,
+          "payload_ratio": 0.7530340059531172,
+          "distortion_ratio": 0.8287941438540084
+        },
+        {
+          "layer": 33,
+          "payload_ratio": 1.0680844230007878,
+          "distortion_ratio": 0.5977586389199677
+        },
+        {
+          "layer": 34,
+          "payload_ratio": 0.9127582165880742,
+          "distortion_ratio": 0.7728500966898739
+        },
+        {
+          "layer": 35,
+          "payload_ratio": 0.59430151816533,
+          "distortion_ratio": 1.2239656033559547
+        }
+      ],
+      "per_layer_distortion_ratio_median": 0.739170998779509,
+      "per_layer_distortion_ratio_min": 0.33886888303592855,
+      "per_layer_distortion_ratio_max": 1.2239656033559547,
+      "layers_with_ratio_le_085": 29,
+      "layers_with_ratio_le_1_0": 31
+    },
+    "B_matched_distortion": {
+      "lambda_lagrangian": 4.1993256672867574e-05,
+      "payload_ratio": 0.7157301681687268,
+      "distortion_ratio_pooled": 1.003402809517627
+    },
+    "C_perlayer_proxy_optimal": {
+      "lambda_lagrangian": 3.661376430103216e-05,
+      "payload_bytes_incl_meta": 15812386.442313151,
+      "payload_ratio": 0.9975771833583218,
+      "distortion_ratio_pooled": 0.9596752732948228,
+      "per_layer": [
+        {
+          "layer": 0,
+          "distortion_ratio": 0.484696943438867
+        },
+        {
+          "layer": 1,
+          "distortion_ratio": 1.4835479133509877
+        },
+        {
+          "layer": 2,
+          "distortion_ratio": 1.562213033789483
+        },
+        {
+          "layer": 3,
+          "distortion_ratio": 1.2114350264348537
+        },
+        {
+          "layer": 4,
+          "distortion_ratio": 1.1795887486354115
+        },
+        {
+          "layer": 5,
+          "distortion_ratio": 1.1379414788718936
+        },
+        {
+          "layer": 6,
+          "distortion_ratio": 1.4871105663830368
+        },
+        {
+          "layer": 7,
+          "distortion_ratio": 0.9084482052418958
+        },
+        {
+          "layer": 8,
+          "distortion_ratio": 1.1803262751900767
+        },
+        {
+          "layer": 9,
+          "distortion_ratio": 0.6865784873446619
+        },
+        {
+          "layer": 10,
+          "distortion_ratio": 1.478815758947795
+        },
+        {
+          "layer": 11,
+          "distortion_ratio": 0.9198759034419681
+        },
+        {
+          "layer": 12,
+          "distortion_ratio": 1.168538294958819
+        },
+        {
+          "layer": 13,
+          "distortion_ratio": 0.6753916511671983
+        },
+        {
+          "layer": 14,
+          "distortion_ratio": 1.1883894642589787
+        },
+        {
+          "layer": 15,
+          "distortion_ratio": 0.911754466747425
+        },
+        {
+          "layer": 16,
+          "distortion_ratio": 0.9137946651484106
+        },
+        {
+          "layer": 17,
+          "distortion_ratio": 0.6834975914584216
+        },
+        {
+          "layer": 18,
+          "distortion_ratio": 0.6966591916660478
+        },
+        {
+          "layer": 19,
+          "distortion_ratio": 0.9172354905583615
+        },
+        {
+          "layer": 20,
+          "distortion_ratio": 0.6899279540812767
+        },
+        {
+          "layer": 21,
+          "distortion_ratio": 0.7087802086432863
+        },
+        {
+          "layer": 22,
+          "distortion_ratio": 0.9163440504764387
+        },
+        {
+          "layer": 23,
+          "distortion_ratio": 0.9205196956742719
+        },
+        {
+          "layer": 24,
+          "distortion_ratio": 0.6977054275124313
+        },
+        {
+          "layer": 25,
+          "distortion_ratio": 1.183597870749566
+        },
+        {
+          "layer": 26,
+          "distortion_ratio": 0.9165689030047343
+        },
+        {
+          "layer": 27,
+          "distortion_ratio": 1.179062011788369
+        },
+        {
+          "layer": 28,
+          "distortion_ratio": 1.1705790914046519
+        },
+        {
+          "layer": 29,
+          "distortion_ratio": 0.6960052447717199
+        },
+        {
+          "layer": 30,
+          "distortion_ratio": 1.17376798173145
+        },
+        {
+          "layer": 31,
+          "distortion_ratio": 0.9132929027427052
+        },
+        {
+          "layer": 32,
+          "distortion_ratio": 1.2001149761126335
+        },
+        {
+          "layer": 33,
+          "distortion_ratio": 0.9049702945722414
+        },
+        {
+          "layer": 34,
+          "distortion_ratio": 1.189578198288537
+        },
+        {
+          "layer": 35,
+          "distortion_ratio": 1.713734413267703
+        }
+      ]
+    }
+  },
+  "thresholds": {
+    "fifteen_pct_proxy_reduction": true,
+    "ten_pct_payload_reduction": true
+  },
+  "meta_bytes": {
+    "B_fp16_step_table": 73728,
+    "C_per_layer": 144
+  },
+  "separable_vs_exact": {
+    "A_sep_over_exact": 0.9999262340602865,
+    "B_sep_over_exact": 0.998016422336441
+  },
+  "timings": {
+    "units_s": 4.8,
+    "search_s": 94.7,
+    "armA_s": 11.3,
+    "armB_s": 9.7,
+    "armBd_s": 2.4,
+    "armC_s": 37.1,
+    "total_s": 160.0
+  },
+  "gpu_su": 0.0,
+  "dev_eval_used": false
+}
