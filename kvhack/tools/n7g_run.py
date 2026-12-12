@@ -129,7 +129,7 @@ def selftest():
     ws = n7b.fit_groups(kv, list(A_GROUPS))
     out2 = n7b.apply_groups(kv, list(A_GROUPS), ws)
     for (a, b), (c, d) in zip(out, out2):
-        assert torch.equal(a[0], c[0]) and torch.equal(a[1], c[1]), "fit/apply and intervene_groups differ"
+        assert torch.equal(a, c) and torch.equal(b, d), "fit/apply and intervene_groups differ"
     # a rank-64 truncation must recover a rank-3 predictor exactly, and change a full-rank one
     low = [(torch.linalg.qr(torch.randn(7 * 128, 3, device="cpu")).Q @ torch.randn(3, 3 * 128, device="cpu"),
             torch.linalg.qr(torch.randn(7 * 128, 3, device="cpu")).Q @ torch.randn(3, 3 * 128, device="cpu"))
