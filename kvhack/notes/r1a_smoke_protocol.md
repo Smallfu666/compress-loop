@@ -15,7 +15,8 @@ without changing a score, config or accepted performance claim.
 
 ## Fixed inputs and controls
 
-- Candidate: `out/r1a/compress.py`, sha256 `3cd496379b8b5fbb868c96a61b660c74d3dc5e4073d56d9b0d0127e68d131e6d`;
+- Candidate for this **development-only smoke**: tracked `solutions/v13.py` at controller commit `df4e0fe`. `tcoder.py` is present beside it and is loaded by the codec's local import. An untracked controller-built `out/r1a/compress.py` is not part of the upload and is not treated as an automatically transcoder-scoped artifact.
+- Previously generated `out/r1a/compress.py` hash `3cd496379b8b5fbb868c96a61b660c74d3dc5e4073d56d9b0d0127e68d131e6d` is only the separate frozen-packaging checkpoint, not the source used in this small experiment.
   raw source `fbb893b`, whose changes are the mask coder and stream count.
 - Both arms share `kvhack/out/ref663/assets.pt` sha256 `3164217bd61745a264b4fbf2ec7f3154cc777c75942e2a3eb6fe7751845dca24`.
 - Control `out/ref663/compress.py`: k16v15, same current corpus/fitting assets, current pretrained evaluator revision.
