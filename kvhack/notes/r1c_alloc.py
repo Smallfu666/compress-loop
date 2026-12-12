@@ -70,7 +70,10 @@ def main():
             keep[l] = a.pmin + max(0.0, min(a.pmax - a.pmin, room))
             spent = budget
             break
-    f = [frac_curve(r_, sorted(float(k) for k in r_["dropped_frac"])) for r_ in rows]
+    # One drop curve per layer: K and V rows leave together, so average their measured curves.
+    f = [(lambda a, b: (lambda p: 0.5 * (a(p) + b(p))))(
+             frac_curve(r_["K"], sorted(float(k) for k in r_["K"]["dropped_frac"])),
+             frac_curve(r_["V"], sorted(float(k) for k in r_["V"]["dropped_frac"]))) for r_ in rows]
     loss = sum(float(sens[l]) * f[l](float(keep[l])) for l in range(L))
     flat = a.target_keep
     loss_flat = sum(float(sens[l]) * f[l](flat) for l in range(L))
