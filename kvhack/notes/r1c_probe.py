@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--captured", default=str(CAP / "generic4k.pt"))
     ap.add_argument("--klt", default=str(CAP / "klt_v1.pt"))
     ap.add_argument("--step", default="1.6,1.5", help="KVH_STEP_K,KVH_STEP_V of the reference config")
-    ap.add_argument("--keep", default="0.2,0.1,0.05", help="keep fractions whose dropped energy to report")
+    ap.add_argument("--keep", default="0.2,0.15,0.12,0.09,0.05", help="keep fractions whose dropped energy to report")
     ap.add_argument("--out", default="notes/r1c_layers.json")
     a = ap.parse_args()
     steps = [float(x) for x in a.step.split(",")]
@@ -78,15 +78,15 @@ def main():
             )
         rows.append(rec)
         print(f"layer {l:2d} K ncol={rec['K']['ncol_fit']:.0f}/{rec['K']['ncol_meas']:.0f} "
-              f"rms={rec['K']['rms']:.2f} drop@.1={rec['K']['dropped_frac']['0.1']:.3f} | "
+              f"rms={rec['K']['rms']:.2f} drop@.1={rec['K']['dropped_frac']['0.12']:.3f} | "
               f"V ncol={rec['V']['ncol_fit']:.0f}/{rec['V']['ncol_meas']:.0f} "
-              f"rms={rec['V']['rms']:.2f} drop@.1={rec['V']['dropped_frac']['0.1']:.3f}", flush=True)
+              f"rms={rec['V']['rms']:.2f} drop@.1={rec['V']['dropped_frac']['0.12']:.3f}", flush=True)
         pass
 
     for name in "KV":
         col = [r[name]["ncol_fit"] for r in rows]
         rms = [r[name]["rms"] for r in rows]
-        drop = [r[name]["dropped_frac"]["0.1"] for r in rows]
+        drop = [r[name]["dropped_frac"]["0.12"] for r in rows]
         for label, vals in (("ncol_fit", col), ("rms", rms), ("dropped_energy@.1", drop)):
             lo, hi = min(vals), max(vals)
             print(f"{name} {label}: min {lo:.3g} (L{vals.index(lo)}) max {hi:.3g} (L{vals.index(hi)}) "
