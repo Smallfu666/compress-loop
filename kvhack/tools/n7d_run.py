@@ -288,23 +288,31 @@ def analyse(cells_dir, n_expected):
             raise SystemExit(f"{p}: duplicate ids")
         return rows
 
-    base = read("identity")
-    if not base or len(base) != n_expected:
+    # A hard wall-clock kill leaves cells with different row counts, so the matrix is read on the item set every
+    # cell actually has. n_expected is the target; the realised n is whatever survived.
+    all_keys = ["identity", "all8_bits2"] + [f"{m}_h{h}" for m in MODES for h in range(8)]
+    got = {k: read(k) for k in all_keys}
+    if any(v is None or not v for v in got.values()):
         return None
-    ids = [r["id"] for r in base]
+    base = got["identity"]
+    order = [r["id"] for r in base]
+    common = set.intersection(*[{r["id"] for r in v} for v in got.values()])
+    ids = [i for i in order if i in common]
+    n = len(ids)
+    if n < 3:
+        return None
+    log(f"analyse on {n} items (target {n_expected}); dropped {len(order) - n} not present in every cell")
     bmap = {r["id"]: r for r in base}
     id_sum = {k: sum(bmap[i][k] for i in ids) for k in ("score", "token_f1", "difflib")}
 
     def cell(key):
-        rows = read(key)
-        if rows is None or len(rows) != n_expected:
-            return None
+        rows = got[key]
         m = {r["id"]: r for r in rows}
         d = {}
         for k in ("score", "token_f1", "difflib"):
             s = sum(m[i][k] for i in ids)
             d[k] = round(100.0 * (1.0 - s / id_sum[k]), 2) if id_sum[k] > 0 else None
-        d["mean_f1"] = round(sum(m[i]["token_f1"] for i in ids) / n_expected, 4)
+        d["mean_f1"] = round(sum(m[i]["token_f1"] for i in ids) / n, 4)
         d["pred_changed"] = sum(1 for i in ids if m[i]["pred"] != bmap[i]["pred"])
         return d
 
@@ -485,13 +493,17 @@ def main():
 def summary():
     """One run, gated on itself. Writes out/n7e.json."""
     t = {}
-    for phase in ("main",):
-        p = os.path.join(OUT, f"n7d_{phase}_timing.json")
-        if os.path.exists(p):
-            t[phase] = json.load(open(p))
+    p = os.path.join(OUT, "n7d_main_timing.json")
+    if os.path.exists(p):
+        t["main"] = json.load(open(p))
+    else:
+        # A wall-clock kill happens before run() writes its timing file; the cells are still on disk.
+        cells = os.path.join(OUT, "n7d_main_cells")
+        if os.path.isdir(cells):
+            t["main"] = dict(items=None, cells_dir=cells, gpu_s=None, su=None, note="timing file missing (timeout)")
     a = None
     if "main" in t:
-        a = analyse(t["main"]["cells_dir"], t["main"]["items"])
+        a = analyse(t["main"]["cells_dir"], t["main"]["items"] or 12)
     report = dict(
         question="do different KV head groups need different compressors?",
         round="N7e: 12 items x 34 cells, one submit, endpoint gate folded into the same run",
@@ -517,7 +529,7 @@ def summary():
                       verdict=decide(a))
     else:
         report["verdict"] = dict(primary="INVALID", reason="the run produced no analysable matrix")
-    report["spend"]["total_su"] = round(sum(v.get("su", 0) for v in t.values()), 2)
+    report["spend"]["total_su"] = round(sum(v.get("su") or 0 for v in t.values()), 2)
     with open(os.path.join(OUT, "n7e.json"), "w") as f:
         json.dump(report, f, indent=1)
     print(json.dumps(dict(verdict=report["verdict"],

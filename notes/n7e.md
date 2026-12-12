@@ -72,6 +72,59 @@ LongBench dev items identity scores 1.0, plus 1 RULER s16 item identity solves).
 the floor of a binary score, where no degradation is measurable — that is what killed N7d's first job. So the
 result reads: *among items identity solves, what does degrading group h cost.*
 
-## Result
+## Result — GATE FAILED on the metric I registered it on. No verdict.
 
-Filled in after the run; nothing above was edited. See `reports/n7e.json`.
+`reports/n7e.json`. Gate and decision line not edited.
+
+Job 1023567, TIMEOUT at the 14-minute limit after 9 of 12 items. **14.05 SU of the 14.4 allowance**, so the
+reserve is gone and there is no rerun.
+
+### The gate failed, and the failure is mine
+
+Pre-registered on `mean_f1`: identity ranked **12th of 34**, with 11 single-group cells above it (`window25_h6`
+0.9136 vs identity 0.7738). Gate failed → no matrix read, per instruction.
+
+But **`mean_f1` is not the instructed metric.** The instructed metric for LongBench is the harness's binary
+`substring`; `token_f1` was my addition for resolution. Registering the gate on the proxy instead of the
+metric is my error. Post hoc, on `substring`, all three conditions hold: identity ties for best with **9 other
+cells at exactly 0 loss**, `all8_bits2` is worst at 100 %, and `recon` (8.33 %) beats `window25` (16.66 %).
+
+Why `token_f1` fails: items were selected because identity passes the *substring* check, which on LongBench
+only means the reference appears somewhere in the output — identity's `token_f1` on them ranges 0.154 to
+1.000. On such items `token_f1` tracks output length, so degrading a head can raise it.
+
+**Post hoc is not a verdict.** On the instructed metric the group-mean spread is **6.95×** (h2 38.9, h5/h6
+5.6), above the 3× bar — the strongest signal in this series. It is reported as post hoc and nothing more.
+
+### `recon`, the number that was actually wanted
+
+| group | substring dP | token_f1 dP | other degradations, min | reading |
+|---|---|---|---|---|
+| **3** | **0.0** | **−12.2** | 9.8 | **redundant on both metrics — the next-try target** |
+| 2 | 22.2 | −2.6 | 18.6 | metrics disagree; not established |
+| 1, 5, 6 | 0.0 | ≈0 | cheap | cheap under *every* degradation → **unimportant, not redundant** |
+| 0, 4, 7 | 11.1–22.2 | 2.2–30.2 | — | not reconstructible |
+
+**Aggregate `recon` is 8.33 % on the instructed metric, not ≤2 %.** So "a head group can be rebuilt from the
+other 7 for free" is **not** established in general. The claim survives only for **h3**, where both metrics
+agree, and that is the group worth a try.
+
+The `cheap-everywhere` row is the N7 mistake in miniature and the reason the tag exists: a low `recon` number
+for a group that nothing damages is not redundancy.
+
+Both bounds still apply: the predictor is a per-item oracle fit on the data it reconstructs (so these are
+*lower* bounds on a real codec's loss), and each group is dropped against a full set of the other 7 (so the
+saveable fraction is an *upper* bound on one pass).
+
+### `tau`, the other number
+
+Observed min Kendall tau **−0.667**, 4 distinct orderings — but **not reportable**. It is computed from the
+`token_f1` matrix, the metric that failed validation; and on `substring` 10 of 34 cells tie at exactly 0, so
+their ordering is tie-breaking, not signal. Neither reading can carry the "orderings disagree, therefore
+heterogeneous codec" claim from this run.
+
+### Budget lesson
+
+Per-item cost varies **6×** by task: most items took 30–50 s for all 34 cells, but the two
+`lb_passage_retrieval_en` items took **188.6 s and 193.4 s** because they generate a full paragraph per cell.
+The 14-minute limit came from the 36 s/item mean. A per-item budget must be the worst task's cost.

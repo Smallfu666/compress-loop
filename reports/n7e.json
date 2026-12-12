@@ -1,0 +1,156 @@
+{
+ "question": "do different KV head groups need different compressors?",
+ "round": "N7e: 12 items x 34 cells, one submit, gate folded in",
+ "verdict": {
+  "primary": "GATE FAILED (pre-registered) -- NO VERDICT",
+  "reason": "the gate was pre-registered on mean_f1 and identity ranked 12th of 34, with 11 single-group cells scoring above the untouched cache (best: window25_h6 at 0.9136 vs identity 0.7738). Per instruction the endpoint is not validated and no matrix is read.",
+  "design_error_owned": "the gate was pre-registered on mean_f1, which is NOT the instructed metric. The instructed metric for LongBench is the harness's binary substring score; token_f1 was added by me for resolution. Registering the gate on the proxy rather than the metric is my error, and it is why a gate failure here does not by itself mean the endpoint is broken.",
+  "post_hoc_is_not_a_verdict": "everything in post_hoc_diagnosis was computed after seeing the failure and is labelled as such. It does not overturn the pre-registered gate."
+ },
+ "post_hoc_diagnosis": {
+  "on_the_instructed_metric_the_gate_holds": {
+   "identity_ties_for_best": true,
+   "cells_tied_with_identity_at_zero_loss": [
+    "bits2_h1",
+    "bits2_h5",
+    "identity",
+    "lowrank8_h5",
+    "lowrank8_h6",
+    "recon_h1",
+    "recon_h3",
+    "recon_h5",
+    "recon_h6",
+    "window25_h6"
+   ],
+   "all8_is_worst": true,
+   "recon_better_than_window25": {
+    "recon_mean": 8.33,
+    "window25_mean": 16.66,
+    "held": true
+   }
+  },
+  "why_token_f1_fails": "items were selected because identity passes the substring check, which on LongBench only means the reference appears somewhere in the output; identity's token_f1 on those items ranges 0.154 to 1.000. token_f1 on such items is driven by output length and verbosity, so degrading a head group can raise it. It is not a magnitude measure here.",
+  "magnitude_on_the_instructed_metric": {
+   "group_mean_dP": {
+    "0": 19.4,
+    "1": 8.3,
+    "2": 38.9,
+    "3": 16.7,
+    "4": 13.9,
+    "5": 5.6,
+    "6": 5.6,
+    "7": 11.1
+   },
+   "max": 38.9,
+   "min": 5.6,
+   "ratio": 6.95,
+   "note": "POST HOC. On the instructed metric the group-mean spread is 6.95x, above the 3x PROMISING bar. Reported because it is the strongest signal in this series; NOT a verdict, because the pre-registered gate failed and this metric was not the one gated."
+  }
+ },
+ "recon_the_primary_ask": {
+  "aggregate": {
+   "substring_mean_dP": 8.33,
+   "token_f1_mean_dP": 2.48,
+   "threshold": "the question was whether recon stays <=2%. On the instructed metric it is 8.33%, so in aggregate the 'a group can be rebuilt from the other 7 for free' claim is NOT established. On token_f1 it is 2.48%, borderline, on a metric shown above to be unreliable.",
+   "cost_caveat": "the predictor is a per-item oracle fit on the very data it reconstructs, so these are LOWER bounds on a real codec's loss; a global predictor in assets would do worse."
+  },
+  "per_group": {
+   "0": {
+    "substring_dP": 22.22,
+    "token_f1_dP": 30.23,
+    "other_degradations_min": 23.27,
+    "tag": "not-reconstructible"
+   },
+   "1": {
+    "substring_dP": 0.0,
+    "token_f1_dP": 0.61,
+    "other_degradations_min": -8.96,
+    "tag": "cheap-everywhere"
+   },
+   "2": {
+    "substring_dP": 22.22,
+    "token_f1_dP": -2.58,
+    "other_degradations_min": 18.63,
+    "tag": "redundant"
+   },
+   "3": {
+    "substring_dP": 0.0,
+    "token_f1_dP": -12.15,
+    "other_degradations_min": 9.83,
+    "tag": "redundant"
+   },
+   "4": {
+    "substring_dP": 11.11,
+    "token_f1_dP": 14.36,
+    "other_degradations_min": -3.38,
+    "tag": "not-reconstructible"
+   },
+   "5": {
+    "substring_dP": 0.0,
+    "token_f1_dP": -0.66,
+    "other_degradations_min": -7.36,
+    "tag": "cheap-everywhere"
+   },
+   "6": {
+    "substring_dP": 0.0,
+    "token_f1_dP": -12.15,
+    "other_degradations_min": -18.06,
+    "tag": "cheap-everywhere"
+   },
+   "7": {
+    "substring_dP": 11.11,
+    "token_f1_dP": 2.21,
+    "other_degradations_min": 13.36,
+    "tag": "not-reconstructible"
+   }
+  },
+  "strongest_candidate": {
+   "group": 3,
+   "why": "0.0% loss on the instructed metric AND -12.15% (an improvement) on token_f1, while its other degradations cost 9.83%. It is the only group where both metrics agree that rebuilding from the other 7 is free. This is the next-try target."
+  },
+  "conflicting": {
+   "group": 2,
+   "why": "22.2% loss on substring but -2.58% on token_f1. The two metrics disagree; substring is the instructed one, so h2 is NOT established as reconstructible."
+  },
+  "not_redundant_but_unimportant": {
+   "groups": [
+    1,
+    5,
+    6
+   ],
+   "why": "0.0% loss on substring, but cheap under EVERY degradation (tag cheap-everywhere). A low recon number for a group that nothing damages is not evidence of redundancy -- that is the N7 mistake in miniature."
+  },
+  "not_reconstructible": {
+   "groups": [
+    0,
+    4,
+    7
+   ],
+   "why": "11.1-22.2% loss on substring; rebuilding them costs real accuracy"
+  }
+ },
+ "tau_the_second_ask": {
+  "observed_min_kendall_tau": -0.667,
+  "observed_distinct_orderings": 7,
+  "reportable": false,
+  "why": "the tau is computed from the token_f1 matrix, which is the metric that failed validation. On the instructed metric 10 of 34 cells tie at exactly 0 loss, so their relative ordering is arbitrary and a tau built on it would be an artefact of tie-breaking. Neither reading can carry the 'ordering disagrees, therefore heterogeneous codec' claim from this run.",
+  "what_would_make_it_reportable": "enough items that the binary score stops tying, or a per-item margin that is monotone in correctness rather than verbosity"
+ },
+ "spend": {
+  "gpu_s": 843,
+  "su": 14.05,
+  "allowance_su": 14.4,
+  "remaining_su": 0.35,
+  "items_completed": 9,
+  "items_target": 12,
+  "why_timeout": "per-item cost varies 6x by task: most items took 30-50 s for all 34 cells, but the two lb_passage_retrieval_en items took 188.6 s and 193.4 s because they generate a full paragraph per cell. The 14-minute limit was set from the 36 s/item mean.",
+  "lesson": "a per-item budget must be the worst task's cost, not the mean. Either exclude long-generation tasks or size the limit from the slowest task."
+ },
+ "artefacts": {
+  "prereg": "notes/n7e.md (gate and decision line written before the run, unchanged)",
+  "driver": "kvhack/tools/n7d_run.py",
+  "interventions": "kvhack/solutions/n7b.py",
+  "cells": "out/n7d_main_cells/ (34 files, 9-10 items each, read on the 9-item intersection)",
+  "raw": "out/n7e.json"
+ }
+}
