@@ -12,6 +12,7 @@ else:
 
 
 # The packer appends this section to the standalone v10 codec.
+GATED_FIELDS = 7
 def _replay_prefix(query, key, value, positions):
     """Summarize the uncompressed causal part of each replay query's attention."""
     logits = torch.bmm(query.float(), key.float().transpose(1, 2)) * query.shape[-1] ** -0.5
@@ -166,6 +167,8 @@ class KVCompressor(v10.KVCompressor):
         return mu, scale, codes, live, target, raw[:, 0].bfloat16().float()
 
     def _match_layer(self, pair, rec, basis, refs, count, grids, sinks, probe):
+        if probe is not None and probe.numel() == GATED_FIELDS:
+            return self._gate_layer(pair, rec, basis, refs, count, grids, sinks, probe)
         q, mass, prefix = refs
         mu, scale, codes, live, target, decoded = grids[1]
         nsink = sinks[0].shape[1]
@@ -197,6 +200,57 @@ class KVCompressor(v10.KVCompressor):
                 actual = base - attn[held] @ (changed - decoded[a:m])
                 probe.add_(torch.stack([x.square().sum() for x in (base, continuous, actual)]))
             codes[a:m] = new
+
+    def _gate_layer(self, pair, rec, basis, refs, count, grids, sinks, probe):
+        """P02 diagnostic: fit each KV head on positions 0-2 mod 5, accept its rounded update only if it lowers the
+        squared error on positions 3 mod 5, and measure on positions 4 mod 5, which never choose anything."""
+        q, mass, prefix = refs
+        mu, scale, codes, live, target, decoded = grids[1]
+        group = (torch.arange(count, device=q.device) % 5).repeat_interleave(q.shape[1] // count)
+        fit, gate, held = group < 3, group == 3, group == 4
+        nsink = sinks[0].shape[1]
+        for h, (a, m, b) in enumerate(rec["spans"]):
+            query = q[h].float()
+            teacher = _read(query, pair[0][0, h], pair[1][0, h], mass[h], prefix[h])[1]
+            keys = torch.cat((sinks[0][h], grids[0][-1][a:b]))
+            values = torch.cat((sinks[1][h], decoded[a:b]))
+            p, student = _read(query, keys, values, mass[h], prefix[h])
+            diff = teacher - student
+            base = diff[held].square().sum()
+            if a == m:
+                probe[:5] += base
+                continue
+            attn = p[:, nsink:nsink + m - a]
+            s = scale[h].float()
+            residual = (diff @ basis[h]) / s
+            step = rec["stepr"][a:m, None]
+            new, correction = _fit_grid(attn[fit], residual[fit], target[a:m], codes[a:m], step, live[a:m])
+            changed = ((new * step @ basis[h].T) * s + mu[h].float()).bfloat16().float() - decoded[a:m]
+            after = diff - attn @ changed
+            accept = bool(after[gate].square().sum() < diff[gate].square().sum())
+            rounded = after[held].square().sum()
+            continuous = (diff[held] - (attn[held] @ correction @ basis[h].T) * s).square().sum()
+            probe[0] += base
+            probe[1] += continuous
+            probe[2] += rounded
+            probe[3] += rounded if accept else base
+            probe[4] += torch.minimum(rounded, base)  # hindsight bound, computed after the decision
+            probe[5] += accept
+            probe[6] += 1
+            if accept:
+                codes[a:m] = new
+
+    @torch.no_grad()
+    def diagnose_gated(self, kv, info):
+        """Held-out SSE for no-op, continuous, ungated, gated, hindsight; then accepted and eligible head counts."""
+        if not self.match or self.samples < 5:
+            raise ValueError("diagnosis needs refitting and at least five samples")
+        probe = torch.zeros(GATED_FIELDS, device=kv[0][0].device, dtype=torch.float64)
+        try:
+            self._encode(kv, info, probe)
+            return probe.tolist()
+        finally:
+            self.seen.clear()
 
     @torch.no_grad()
     def diagnose(self, kv, info):

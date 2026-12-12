@@ -12,12 +12,12 @@ py_dir=$("${KVH_PYTHON:-python}" -c 'import os, sys; print(os.path.dirname(sys.e
 export PATH="$py_dir:$PATH"
 stage=${V20_STAGE:-full}
 case "$stage" in
-    probe) sets="lb mrcr r16" ;;
+    probe|gate) sets="lb mrcr r16" ;;
     dev) sets="lb mrcr r16" ;;
     full) sets="lb lbv lbt mrcr r16 s16 t16 r8" ;;
-    *) echo "V20_STAGE must be probe, dev or full" >&2; exit 2 ;;
+    *) echo "V20_STAGE must be probe, gate, dev or full" >&2; exit 2 ;;
 esac
-if [[ $stage != probe ]]; then
+if [[ $stage != probe && $stage != gate ]]; then
     : "${KVH_C28_WEIGHTS:?set KVH_C28_WEIGHTS to the previous-layer VK predictor}"
     : "${KVH_C29_TEMPORAL:?set KVH_C29_TEMPORAL to its three-pass bundle}"
 fi
@@ -48,6 +48,14 @@ if [[ ! -s $qk ]]; then
     tail -1 "$run/qk.log"
 fi
 common=(--klt "$KVH_STORE/klt_v1.pt" --kvzap "$KVH_STORE/assets_kvzap.pt" --unit head --fit all)
+if [[ $stage == gate ]]; then
+    # P02: the probe's pack, contexts and calibration, with per-(layer, KV head) acceptance on disjoint positions.
+    python kvhack/tools/pack_v20.py "${common[@]}" --qk "$qk" --out-dir "$run/probe" \
+        KVH_KEEP=0.09 KVH_STEP_K=1.85 KVH_STEP_V=1.8 KVH_TAIL=128 KVH_TAILSTEP=0.44 KVH_QK=0.5 \
+        > "$run/pack_probe.log"
+    python -u kvhack/tools/gate_v20.py "$run" | tee "$run/gate.log"
+    exit "${PIPESTATUS[0]}"
+fi
 if [[ $stage == probe ]]; then
     # No entropy coder, serialized cache or generation needed for a fixed-query comparison.
     python kvhack/tools/pack_v20.py "${common[@]}" --qk "$qk" --out-dir "$run/probe" \

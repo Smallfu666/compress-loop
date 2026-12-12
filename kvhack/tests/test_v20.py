@@ -91,6 +91,15 @@ def test_harness_roundtrip_and_protected_rows(packed, small, monkeypatch):
     assert len(probe) == 3 and all(0 < p < float("inf") for p in probe)
     assert not enc.seen
     observe(enc, kv, hidden)
+    noop, continuous, ungated, gated, hindsight, accepted, eligible = enc.diagnose_gated(kv, info)
+    assert not enc.seen and 0 < noop < float("inf") and 0 <= accepted <= eligible
+    # The bound is a per-head minimum taken after the decisions, so nothing measured can beat it.
+    assert hindsight <= min(noop, ungated, gated) + 1e-9
+    if accepted == 0:
+        assert gated == noop
+    if accepted == eligible:
+        assert gated == ungated
+    observe(enc, kv, hidden)
     queries = [torch.empty(1, 4 * H, 1, D) for _ in kv]
     wire = serialize(enc.compress(kv, queries, info))
     assert not enc.seen
@@ -253,6 +262,10 @@ def test_duplicate_keys_through_wire_at_judge_width(tmp_path, monkeypatch):
     observe(enc, kv, [hidden])
     before, _, grid = enc.diagnose(kv, {})
     assert before > 0 and grid < .1 * before
+    observe(enc, kv, [hidden])
+    noop, _, ungated, gated, hindsight, accepted, eligible = enc.diagnose_gated(kv, {})
+    # Every head sees the same duplicated addresses, so the gate keeps each useful update.
+    assert eligible == heads and accepted == eligible and gated == ungated < .1 * noop
     observe(enc, kv, [hidden])
     blob = serialize(enc.compress(kv, None, {}))
     dec = mod.KVCompressor(Forbidden(), None)
