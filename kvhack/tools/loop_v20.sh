@@ -12,10 +12,10 @@ py_dir=$("${KVH_PYTHON:-python}" -c 'import os, sys; print(os.path.dirname(sys.e
 export PATH="$py_dir:$PATH"
 stage=${V20_STAGE:-full}
 case "$stage" in
-    probe|gate) sets="lb mrcr r16" ;;
+    probe|gate|swap) sets="lb mrcr r16" ;;
     dev) sets="lb mrcr r16" ;;
     full) sets="lb lbv lbt mrcr r16 s16 t16 r8" ;;
-    *) echo "V20_STAGE must be probe, gate, dev or full" >&2; exit 2 ;;
+    *) echo "V20_STAGE must be probe, gate, swap, dev or full" >&2; exit 2 ;;
 esac
 if [[ $stage != probe && $stage != gate ]]; then
     : "${KVH_C28_WEIGHTS:?set KVH_C28_WEIGHTS to the previous-layer VK predictor}"
@@ -125,6 +125,14 @@ fi
 pred=(--pred "$KVH_C28_WEIGHTS" --pred-previous-layer --ctx-temporal-from "$KVH_C29_TEMPORAL")
 coding=(KVH_SCORE=kvzap KVH_TAIL=128 KVH_PRED=ctx KVH_CTX_TABLES=archive KVH_CTX_MODEL=archive
         KVH_CTX_BUCKETS=16 KVH_CTX_SCALE_BUCKETS=1 KVH_CTX_PASSES=3 KVH_PACK2=1 KVH_SIDE=0)
+if [[ $stage == swap ]]; then
+    # P03: keep .08 on the full lossless stack, trading up to 16 rows per (layer, KV head) at the boundary.
+    python kvhack/tools/pack_v20.py "${common[@]}" "${pred[@]}" --qk "$qk" --out-dir "$run/probe" "${coding[@]}" \
+        KVH_MATCH=0 KVH_SWAP=16 KVH_KEEP=0.08 KVH_STEP_K=1.85 KVH_STEP_V=1.8 KVH_TAILSTEP=0.44 KVH_QK=0.5 \
+        > "$run/pack_probe.log"
+    python -u kvhack/tools/swap_v20.py "$run" | tee "$run/swap.log"
+    exit "${PIPESTATUS[0]}"
+fi
 cands=""
 pack_arm() {
     local name=$1 version=$2 keep=$3 k=$4 v=$5 tail=$6 gain=$7

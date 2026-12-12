@@ -13,6 +13,21 @@ else:
 
 # The packer appends this section to the standalone v10 codec.
 GATED_FIELDS = 7
+SWAP_FIELDS = 9
+
+
+def _delta_sse(logit, lse, out, err, value, insert):
+    """Exact change of each query row's squared error, summed over rows, when one row (one column of `logit`) is
+    inserted or removed alone. With w = sigmoid(l - lse) on insert, -p / (1 - p) on removal (p = exp(l - lse)),
+    the output moves by w (v - O), so the error e becomes e + w (v - O)."""
+    if insert:
+        w = torch.sigmoid(logit - lse)
+    else:
+        p = (logit - lse).exp()
+        w = -p / (1 - p).clamp_min(1e-6)
+    cross = err @ value.T - (out * err).sum(1, keepdim=True)
+    dist = value.square().sum(1)[None] - 2 * out @ value.T + out.square().sum(1, keepdim=True)
+    return (2 * w * cross + w.square() * dist).sum(0)
 def _replay_prefix(query, key, value, positions):
     """Summarize the uncompressed causal part of each replay query's attention."""
     logits = torch.bmm(query.float(), key.float().transpose(1, 2)) * query.shape[-1] ** -0.5
@@ -79,9 +94,14 @@ class KVCompressor(v10.KVCompressor):
         self.keep = float(os.environ.get("KVH_KEEP", "0.09"))
         self.step = float(os.environ.get("KVH_STEP_K", "1.85")), float(os.environ.get("KVH_STEP_V", "1.8"))
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.44"))
+        # P03: up to this many kept body rows per KV head may be traded for evicted ones (0 is off, needs KVH_MATCH=0).
+        self.swap = int(os.environ.get("KVH_SWAP", "0"))
+        self._swap_args = None
+        if self.swap < 0 or (self.swap and self.match):
+            raise ValueError("KVH_SWAP needs a non-negative count and KVH_MATCH=0")
         if self.match not in (0, 1) or self.samples < 1:
             raise ValueError("expected KVH_MATCH=0 or 1 and positive KVH_MATCH_Q")
-        if self.match and (self.unit != "head" or self.score != "kvzap" or self.tiers or self.rownorm
+        if (self.match or self.swap) and (self.unit != "head" or self.score != "kvzap" or self.tiers or self.rownorm
                            or self.norm != ("0", "0") or self.mult is not None or self.rnd != .5
                            or self.auto_shrink or self.shrink or self.vshrink
                            or (self.pred and (not self.ctx_pred or self.pred["order"] != "VK"))
@@ -264,9 +284,133 @@ class KVCompressor(v10.KVCompressor):
         finally:
             self.seen.clear()
 
+    def _select(self, S, nsink, nbody, ntail):
+        mask = super()._select(S, nsink, nbody, ntail)
+        if self._swap_args is not None:
+            mask = self._swap(S, mask, *self._swap_args)
+        return mask
+
+    def _swap(self, S, mask, kv, info, probe=None):
+        """P03: per KV head, trade up to self.swap kept body rows for evicted ones at the selection boundary when the
+        decoded rows lower the squared attention-output error against the full cache on replay positions 0-2 mod 5.
+        A head keeps its trades only if they also lower the error on positions 3 mod 5. Positions 4 mod 5 only feed
+        the probe. Row counts per head are unchanged; sinks and the tail never move."""
+        L, H, nbody = mask.shape
+        n, d, dev = kv[0][0].shape[2], kv[0][0].shape[3], mask.device
+        nsink, ntail = n - nbody, min(v10.TAIL, nbody)
+        basis, var = self._dev(dev)
+        header = torch.tensor([round(x * 1e4) for x in (*self.step, self.tailstep)], dtype=torch.int64)
+        steps, tail = self._read_steps(header)
+        score = S[:, :, nsink:]
+        width = 4 * self.swap
+        # Candidates: the best-scored evicted rows outside the tail.
+        evicted = ~mask
+        evicted[:, :, nbody - ntail:] = False
+        cand = torch.zeros_like(mask)
+        top = score.masked_fill(~evicted, -float("inf")).topk(min(width, nbody), -1)
+        cand.scatter_(-1, top.indices, top.values > -float("inf"))
+        ref = None
+        if probe is not None:
+            keep, self.keep = self.keep, 0.2
+            try:
+                ref = v10.KVCompressor._select(self, S, nsink, nbody, ntail)
+            finally:
+                self.keep = keep
+        layout = self._layout(mask | cand if ref is None else mask | cand | ref, ntail, steps, tail, H, var)
+        refs, count = self._references(kv, info)
+        hm = v10.hadamard(d).to(dev)
+        cos, sin = v10.rope_cos_sin(n, d, dev)
+        out = mask.clone()
+        sink_on = torch.ones(nsink, dtype=torch.bool, device=dev)
+        for l, pair in enumerate(kv):
+            pinned, decoded = [], []
+            for j in (0, 1):
+                x = pair[j][0].float().transpose(0, 1)
+                sink = v10.sink_quant(x[:nsink].reshape(-1, d) @ hm, raw=v10.SIDE)
+                block = dict(sink, raw=sink["q"]) if v10.SIDE else sink
+                pin = v10.sink_dequant(block, d, dev) @ hm.T
+                pinned.append(pin.view(nsink, H, d).transpose(0, 1).bfloat16().float())
+                decoded.append(self._grid(x, layout[l][j], basis[l, j], l, j, cos, sin)[-1])
+            q, mass, prefix = refs[l]
+            # All query heads of a replay position share its group.
+            group = (torch.arange(count, device=dev) % 5).repeat_interleave(q.shape[1] // count)
+            fit, gate, held = group < 3, group == 3, group == 4
+            for h, (a, m, b) in enumerate(layout[l][1]["spans"]):
+                pos = layout[l][1]["rows"][a:b]
+                query = q[h].float()
+                teacher = _read(query, pair[0][0, h], pair[1][0, h], mass[h], prefix[h])[1]
+                logit = (query @ torch.cat((pinned[0][h], decoded[0][a:b])).T) * d ** -0.5
+                vals = torch.cat((pinned[1][h], decoded[1][a:b]))
+
+                def output(member):
+                    full = torch.cat((logit.masked_fill(~member, -float("inf")), mass[h][:, None]), 1)
+                    lse = full.logsumexp(1, keepdim=True)
+                    p = (full - lse).exp()
+                    return p[:, :-1] @ vals + p[:, -1:] * prefix[h].float(), lse
+
+                def sse(o, rows):
+                    return (o[rows] - teacher[rows]).square().sum()
+
+                base = torch.cat((sink_on, mask[l, h, pos]))
+                o0, lse0 = output(base)
+                body = torch.zeros_like(base)
+                body[nsink:nsink + m - a] = True
+                adds = (cand[l, h, pos] & ~mask[l, h, pos]).nonzero().flatten() + nsink
+                kept = (base & body).nonzero().flatten()
+                drops = kept[score[l, h, pos[kept - nsink]].argsort()[:width]]
+                k = min(self.swap, adds.numel(), drops.numel())
+                if k:
+                    o, z = o0[fit], lse0[fit]
+                    e = o - teacher[fit]
+                    da, ia = _delta_sse(logit[fit][:, adds], z, o, e, vals[adds], True).sort()
+                    dr, ir = _delta_sse(logit[fit][:, drops], z, o, e, vals[drops], False).sort()
+                    # Both lists ascend, so the pairs with a negative first-order sum form a prefix.
+                    k = int((da[:k] + dr[:k] < 0).sum())
+                o1, accept = o0, False
+                if k:
+                    adds, drops = adds[ia[:k]], drops[ir[:k]]
+                    swapped = base.clone()
+                    swapped[adds] = True
+                    swapped[drops] = False
+                    o1 = output(swapped)[0]
+                    accept = bool(sse(o1, gate) < sse(o0, gate))
+                    if accept:
+                        out[l, h, pos[adds - nsink]] = True
+                        out[l, h, pos[drops - nsink]] = False
+                if probe is not None:
+                    o20 = output(torch.cat((sink_on, ref[l, h, pos])))[0]
+                    probe[:4] += torch.stack([sse(o0, held), sse(o1, held), sse(o1 if accept else o0, held),
+                                              sse(o20, held)]).double()
+                    probe[4:] += probe.new_tensor([k if accept else 0, accept, k > 0, 1, mask[l, h].sum().item()])
+        return out
+
+    @torch.no_grad()
+    def diagnose_swap(self, kv, info):
+        """Held-out SSE for keep as is, all trades, gated trades and a keep .20 reference, then trades made, heads
+        accepted, heads with a proposal, heads and kept body rows. No wire."""
+        if not self.swap or self.samples < 5:
+            raise ValueError("diagnosis needs KVH_SWAP and at least five samples")
+        probe = torch.zeros(SWAP_FIELDS, device=kv[0][0].device, dtype=torch.float64)
+        n = kv[0][0].shape[2]
+        try:
+            S = self._scores(kv)
+            nbody = n - v10.SINK
+            mask = v10.KVCompressor._select(self, S, v10.SINK, nbody, min(v10.TAIL, nbody))
+            self._swap(S, mask, kv, info, probe)
+            return probe.tolist()
+        finally:
+            self.seen.clear()
+
     @torch.no_grad()
     def compress(self, kv, queries, info):
         n = kv[0][0].shape[2]
+        if self.swap and n > v10.SINK + v10.TAIL:
+            self._swap_args = kv, info
+            try:
+                return v10.KVCompressor.compress(self, kv, queries, info)
+            finally:
+                self._swap_args = None
+                self.seen.clear()
         if not self.match or n <= v10.SINK + v10.TAIL:
             return super().compress(kv, queries, info)
         try:

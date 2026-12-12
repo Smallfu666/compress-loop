@@ -23,7 +23,7 @@ def main(argv=None):
             overrides[name] = value
         if name == "KVH_ASSETS":
             raise SystemExit("packed assets must be adjacent to compress.py")
-        if name not in ("KVH_MATCH", "KVH_MATCH_Q"):
+        if name not in ("KVH_MATCH", "KVH_MATCH_Q", "KVH_SWAP"):
             base_args.append(arg)
     if args.pred and not any(v.startswith("KVH_PRED=") for v in args.overrides):
         base_args.append("KVH_PRED=ctx")
