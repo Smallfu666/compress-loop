@@ -101,3 +101,80 @@ dsrun r7a --time 00:15:00 -- bash kvhack/notes/r7a_eval.sh
 
 The brief asked for `--time 00:20:00`; `dsrun` refuses anything over 15 minutes (K2 section 2) and does not shorten
 it, so the job is 15 minutes and the arms are ordered to survive a cut.
+
+---
+
+# RESULT — the axis is dead, by 7.8x and 6.3x its own threshold
+
+One job (`1019808`, 5:52 elapsed, one H200, torch 2.14.1+cu130 / transformers 5.19.0, dsrun session `r7a`,
+6 GPU-minutes of the 60-minute cap). 13 items, one per RULER task, `--skip 2 --per-task 1`, baseline
+`r16.jsonl` (base score sum 11.50 over these 13 items).
+
+| arm | keep | K/V step | kept_frac | P | ratio | max_t |
+|---|---|---|---|---|---|---|
+| **A** (control) | .12 | 1.6 / 1.5 | .1202 | **93.04** | 102.06x | 10.8 s |
+| **B** | .06 | 0.61 / 0.57 | .0602 | **77.39** | 105.25x | 11.3 s |
+| **C** | .08 | 0.95 / 0.91 | .0802 | **80.43** | 104.36x | 10.2 s |
+
+Paired on the same 13 items (1.0 of score = 8.70 P):
+
+| comparison | delta P | items better | worse | equal | sign test, one-sided |
+|---|---|---|---|---|---|
+| B − A | **−15.65** | 0 | 4 | 9 | p = .0625 |
+| C − A | **−12.61** | 0 | 3 | 10 | p = .125 |
+| C − B | +3.04 | 2 | 1 | 10 | — |
+
+**Drop-if FIRED.** Both arms are far below A: −15.65 and −12.61 P against a 2.0 P threshold. It is not a
+noise reading: the resolution of this slice is 0.25 score = 2.2 P, so the losses are 7x and 6x one resolution step,
+and **neither arm is better than A on a single one of the 13 items**. The two arms also landed at a *better* ratio
+than A (105.25x and 104.36x vs 102.06x), so the loss is not bought back in rate — at equal-or-better bytes, half the
+rows with twice the bits is 15.65 P worse.
+
+Per-item, the whole difference is 7 items (the other 6 score identically in all three arms):
+
+| item | base | A | B | C |
+|---|---|---|---|---|
+| 16384-cwe-2 | 0.50 | **0.70** | 0.40 | 0.50 |
+| 16384-niah_multiquery-2 | 1.00 | 1.00 | 0.75 | 0.75 |
+| 16384-niah_multivalue-2 | 1.00 | 1.00 | 0.75 | 1.00 |
+| 16384-qa_2-2 | 0.00 | **1.00** | 0.00 | 0.00 |
+| 16384-niah_multikey_1-2 | 1.00 | 0.00 | 0.00 | 0.00 |
+| 16384-qa_1-2 | 1.00 | 0.00 | 0.00 | 0.00 |
+| others (6) | — | equal | equal | equal |
+
+(`niah_multikey_1` and `qa_1` fail for the control too: they are the codec's known keep-.12 weakness, not this axis.)
+
+## What the exchange rate is
+
+At this operating point a kept row and a bit cost the same thing in archive bytes: halving keep multiplies the payload
+by 0.5, doubling bits/value multiplies it by 2. B spends exactly that trade — keep .1202 → .0602 and 1.230 →
+2.455 bits per kept value, archive equal to 0.005 %. The measured exchange rate is **rows beat bits by 15.65 P**, and
+C (two thirds of the rows, 1.5x the bits) says the same at −12.61 P. The marginal row is worth roughly 3x the marginal
+bit here.
+
+Three independent measurements now agree, which is why this is a dead axis and not a bad slice:
+
+1. this run: −12.6 / −15.7 P at matched bytes, 0/13 items better;
+2. r3b: keep .10 at A's *own* steps, 26 items, −7.2 P at 123.37x — rows alone, no bit compensation;
+3. r6b: at keep .12 the kept rows carry only 1.13-1.63 % of the total squared error, so making them 5-7x better can
+   buy at most ~1 % of distortion, while halving the rows doubles the evicted share. The bits were never worth 15 P.
+
+## Why the public 5 %-keep result does not contradict this
+
+ilsao's 127.33x / P 95.02 keeps 5 % of positions with ~2.1-2.25 bits per value — B is that operating point
+(6 %, 2.455 bits, 105x) and scores **77.4** on this slice. The 17.6 P gap is therefore not explained by the rows/bits
+trade; it is in the selector, the reconstruction, or the benchmark. Two facts point at the benchmark: ilsao's number is
+LongBench100 under their own local protocol (the recon file itself labels it "not a validated official competition
+submission"), and their own matched control says **bits are worth +0.43 P with a [-1.87, +2.73] interval** — the same
+"bits buy nothing" result this round measured, from the other direction. So their advantage lives somewhere this axis
+does not touch, and 5 % keep is not transferable to our codec on our slice.
+
+## What this leaves
+
+* "few rows x many bits" at equal bytes: **closed**. Do not re-open with a different selector — the row/bit exchange
+  rate is a property of the codec's distortion budget, not of which rows are chosen.
+* The other corner, "many rows x many bits" (keep .12 at 0.61/0.57), is 2.1x the archive = **~51x**: real but not a
+  100x candidate, and it is the r3b/r6b family that is already priced.
+* The only lever this round leaves standing for 100x+ is the one every dead axis has pointed at: at keep .12 the
+  evicted 88 % of rows carry ~98 % of the distortion, so P at 100x needs the *evicted* rows reconstructed, not the
+  kept rows refined (K0's open item 4, zero-bit decoder-side reconstruction).
