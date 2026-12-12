@@ -330,6 +330,33 @@ def rebuild_v(capture, assets=None):
     return out
 
 
+def extract_parent_v(decompressed, counts, nsink):
+    """The parent-decoded V rows from v10.decompress's output, in the capture's row order.
+
+    `decompressed` is `v10.KVCompressor.decompress`'s per-layer (K, V, valid) output.  The
+    parent's V lives compacted at V[:, nsink:nsink+Rh] per head (head-major, ascending), the
+    same order as mask[l].nonzero(); the per-head validity mask must equal nsink + counts at
+    exactly those boundaries.  Returns per-layer [R, d] bf16 row blocks - the quantized V the
+    parent actually decodes, never raw cache rows.
+    """
+    out = []
+    for l, (V, valid) in enumerate(((d[1], d[2]) for d in decompressed)):
+        per_head = valid[0].sum(-1).long().cpu()  # [H]: nsink + kept rows, prefix-shaped
+        if not torch.equal(per_head, nsink + counts[l]):
+            raise ValueError(f"layer {l}: the decompressed validity mask {per_head.tolist()} "
+                             f"does not match nsink + counts {(nsink + counts[l]).tolist()}")
+        rows = torch.cat([V[0, h, nsink:nsink + int(counts[l][h])]
+                          for h in range(V.shape[1])], 0)
+        out.append(rows.bfloat16() if rows.dtype != torch.bfloat16 else rows)
+    return out
+
+
+def kl_per_position(lp_ref, lp_comp):
+    """KL(reference || compressed) at each continuation position (pure, reusable, tested)."""
+    p = lp_ref.softmax(-1)
+    return (p * (lp_ref - lp_comp)).sum(-1)
+
+
 def compare_arms(archives, capture):
     """Payload ratios of H and B against A.  H is not optional: the gate refuses without it."""
     missing = {"A", "H", "B"} - set(archives)
@@ -428,7 +455,10 @@ def fit_arm(fits, assets, kind, grid=(0.25, 0.5, 1.0, 2.0, 4.0), tol=0.005, iter
 
     Grid-Lagrangian per column (B) or per (layer, head) (H) with the separable proxy as the
     internal heuristic; the global lambda is bisected on the actual torch.save bytes of the arm
-    archives over all FIT captures against arm A's.  Returns a frozen arm_steps dict.
+    archives over all FIT captures against arm A's.  Returns dict(steps=..., matched=...,
+    payload_bytes=..., target_bytes=..., lam=...): `matched` is False when no lambda in the
+    bracket met the tolerance, and the caller must treat that as an explicit failure, never
+    as a silent pass.  No KILL data is touched here.
     """
     if kind not in ("H", "B"):
         raise ValueError("fit_arm fits H or B")
@@ -463,12 +493,14 @@ def fit_arm(fits, assets, kind, grid=(0.25, 0.5, 1.0, 2.0, 4.0), tol=0.005, iter
         if best is None or abs(got - target) < abs(best[1] - target):
             best = (lam, got, steps_for(lam))
         if abs(got - target) <= tol * target:
-            return best[2]
+            return dict(steps=steps_for(lam), matched=True, payload_bytes=got,
+                        target_bytes=target, lam=lam)
         if got > target:
             lo = lam
         else:
             hi = lam
-    return best[2]
+    return dict(steps=best[2], matched=False, payload_bytes=best[1],
+                target_bytes=target, lam=best[0])
 
 
 # ------------------------------------------------------------------ v10 equivalence

@@ -215,15 +215,53 @@ class TestArms(unittest.TestCase):
         assets = synth_assets(7)
         fitted = g.fit_arm(fits, assets, "B",
                            grid=(0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0))
+        self.assertTrue(fitted["matched"], f"fit landed {fitted['payload_bytes']}/"
+                                           f"{fitted['target_bytes']}")
         a_arch = g.encode_arm(kills[0], g.arm_steps("A", kills[0], None), kinds=("k",), assets=assets)
         h_arch = g.encode_arm(kills[0], g.arm_steps("H", kills[0], torch.full((L, H), 1.2)),
                               kinds=("k",), assets=assets)
-        b_arch = g.encode_arm(kills[0], fitted, kinds=("k",), assets=assets)
+        b_arch = g.encode_arm(kills[0], fitted["steps"], kinds=("k",), assets=assets)
         # tiny data makes bytes lumpy; the real gate's +-0.5% applies at 4k captures
         self.assertLessEqual(abs(b_arch["bytes"] / a_arch["bytes"] - 1.0), 0.05,
                              f"fit landed {b_arch['bytes'] / a_arch['bytes']:.4f}")
         rep = g.compare_arms({"A": a_arch, "H": h_arch, "B": b_arch}, kills[0])
         self.assertEqual(set(rep["payload_ratios"]), {"A", "H", "B"})
+
+    def test_extract_parent_v_is_decompress_v_not_raw_and_checks_boundaries(self):
+        if v10 is None:
+            self.skipTest("v10 not importable")
+        cap = synth_capture(seed=11)
+        assets = cap.pop("_assets")
+        raw_v = [v.clone() for v in cap["V_dec"]]  # the raw rows fed to the 2-kind encoder
+        arch = g.encode_arm(cap, g.arm_steps("A", cap, None), kinds=("k", "v"), assets=assets)
+        theirs = g.v10_decompress_equivalence(arch, cap, assets)
+        counts = [c.clone() for c in cap["counts"]]
+        got = g.extract_parent_v(theirs, counts, cap["nsink"])
+        for l in range(L):
+            # exactly the decompressed compacted rows, in the capture's head-major order
+            want = torch.cat([theirs[l][1][0, h, cap["nsink"]:cap["nsink"] + int(counts[l][h])]
+                              for h in range(H)], 0)
+            self.assertTrue(torch.equal(got[l], want))
+            # genuinely parent-decoded (quantized), i.e. NOT the raw cache rows
+            self.assertFalse(torch.equal(got[l].float(), raw_v[l].float()))
+        # boundary guard: a counts vector that disagrees with the validity mask is rejected
+        bad = [c.clone() for c in counts]
+        bad[0][0] = bad[0][0] + 1
+        with self.assertRaises(ValueError):
+            g.extract_parent_v(theirs, bad, cap["nsink"])
+
+    def test_kl_per_position_identity_and_math(self):
+        gen = torch.Generator().manual_seed(12)
+        logits = torch.randn(128, 50, generator=gen)
+        lp = torch.log_softmax(logits, -1)
+        self.assertTrue(bool((g.kl_per_position(lp, lp) == 0).all()))  # identity: KL(p||p)=0
+        lp2 = torch.log_softmax(torch.randn(128, 50, generator=gen), -1)
+        a = g.kl_per_position(lp, lp2)
+        b = g.kl_per_position(lp, lp2)
+        self.assertTrue(torch.equal(a, b))  # deterministic, reusable across arms
+        p = lp.softmax(-1)
+        want = (p * (lp - lp2)).sum(-1)
+        self.assertTrue(torch.allclose(a, want))
 
 
 class TestV10Equivalence(unittest.TestCase):
