@@ -38,4 +38,24 @@ one basis fitted on 1024 body tokens, holdout the rest): measured relative resid
 measured/predicted 1.002 and 1.001. Sinks bit-exact, all finite, pack/unpack exact at rank 1400 and 2250.
 So the error of the shipped codec is exactly "rank truncation with the stored basis + 2-bit latent noise".
 
-**Verdict.** filled in after the job (see `reports/latent_e1.json` in the search tree and `out/e1_summary.json`).
+**Verdict: DEAD, both arms, and not near the line.** The job finished in 265 s on 2 H200 = **8.83 SU**
+(not 20) before the stop order arrived.
+
+| arm | assets | rank/bits | ratio (RULER) | RULER P | LB P | board | residual |
+|---|---|---|---|---|---|---|---|
+| A | 98.44 MiB | 1400 / int8 | 374x | 32.37 | 36.36 | **37.53** | 0.1948 |
+| B | 79.11 MiB | 2250 / 4-bit | 243x | 1.38 | 27.27 | **15.25** | 0.2456 |
+
+The residual chain on the captured KV (real pack -> unpack -> reconstruct, basis never re-orthonormalised):
+own basis per item r1400 **0.0566** (E0/#40) -> fixed basis r1400 exact **0.1948** -> fixed r1400 4-bit
+**0.2456** -> + 2-bit Z **0.2889**. So the fixed basis costs x3.4 against the optimum, basis quantisation
+costs +0.051 at 4 bits and +0.28 at 2 bits (per-direction scale + Lloyd-Max table, not a uniform grid), and
+the 100 MiB cap allows rank 733 in the int8 form. The fit's own held-out numbers say why: rank 1400 keeps
+K 0.8584 but V only 0.7043 — one 73728-wide basis spends ~19 directions on each of the 72 (layer, kind)
+blocks and V needs far more than that.
+
+MSE does not order P smoothly: arm B is 0.025 worse in residual and 30x worse on RULER (1.38), with fluent
+but needle-free predictions. Any future latent arm has to be priced by P.
+
+Details: `reports/latent_e1.json` in the search tree; per-item rows and energy logs in
+`.runs/gpu-1022862/`.
