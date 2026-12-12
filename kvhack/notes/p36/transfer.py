@@ -34,6 +34,8 @@ def sources(panel):
         path = Path(os.environ["SB_DATA2"]) / name / f"{name}-validation.jsonl"
         rows = bench2.load_items(path, "validation")
         if panel == "mrcr":
+            if len(rows) < 23:
+                raise ValueError(f"Need at least 23 MRCR validation entries, found {len(rows)}")
             for index in (1, 6, 10, 15, 17, 22):
                 yield panel, rows[index]
         else:
@@ -127,7 +129,11 @@ def main(panel, arms):
             r["gain_vs_full"] = sum(g[a]["score"] > g["full"]["score"] for g in data)
             if shard in ("mrcr", "lb"):
                 r["aux_sum"] = sum(g[a]["custom"] for g in data)
-                r["aux_loss_vs_control"] = sum(g[a]["custom"] < g["control"]["custom"] for g in data)
+                full_aux = sum(g["full"]["custom"] for g in data)
+                r["aux_relative"] = 100*r["aux_sum"]/full_aux if full_aux else None
+                for reference in ("full", "control"):
+                    r[f"aux_loss_vs_{reference}"] = sum(g[a]["custom"] < g[reference]["custom"] for g in data)
+                    r[f"aux_gain_vs_{reference}"] = sum(g[a]["custom"] > g[reference]["custom"] for g in data)
             print(shard, a, "score P ratio worst peak losses gains changed aux",
                   *(r.get(k) for k in ("score", "P", "ratio", "slowest", "peak",
                                       "loss_vs_control", "gain_vs_control", "text_changes", "aux_sum")))
