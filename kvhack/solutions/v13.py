@@ -1,6 +1,15 @@
-"""v13: the same codec as v10, but the slots can be picked by measured attention mass instead of KVzap.
+"""v13: v10 with the slot score measured instead of predicted, and optionally mixed with the row's value energy.
 
-Selection is v8's (a KVzap-Linear score per (head, token) slot, sink and tail forced, a global top fraction).
+Selection is v10's machinery (sink and tail forced, a global top fraction, one mask per (layer, head)), but the
+score it ranks with is chosen by KVH_SEL:
+
+  kvzap  the shipped KVzap-Linear prediction (v10's behaviour, the default);
+  attn   the attention the slot actually receives in this very prefill: mean over a uniform query subset of the
+         causal softmax weight, summed over the query heads sharing the kv head;
+  mix    attn^a * value^b with KVH_SEL_AB="a,b"; value is the row's centred value energy ||v_t - mean_v||^2.
+
+Both measured terms come from tensors the prefill already produces, so the score costs no bytes in the archive: at
+the same KVH_KEEP the ratio is unchanged and only which rows survive differs.
 A kept row loses RoPE, is centered and scaled per head, projected onto the fitted basis, rounded at a uniform step
 (a smaller one for the tail) and entropy-coded by an interleaved rANS coder; a coordinate whose fixed spread sits far
 below the step is not coded at all, since rounding it to zero is already its cheapest code.
@@ -179,17 +188,14 @@ class KVCompressor:
 
     def __init__(self, model, tokenizer):
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
-        # Selection source: "kvzap" is v10's linear prediction of future attention; "attn" is the attention mass the
-        # document's own prefill queries put on each slot (see _mass). KVH_NQ bounds the query subset.
-        self.sel = os.environ.get("KVH_SEL", "kvzap")
-        if self.sel not in ("kvzap", "attn"):
-            raise ValueError("KVH_SEL must be kvzap or attn")
-        self.nq = int(os.environ.get("KVH_NQ", "1024"))
-        # Per-head recalibration of the score before the global budget. "head" is a z-score, "headrank" a rank
-        # normalisation, both monotone inside a head, so they change only how heads compete for the budget.
-        self.selnorm = os.environ.get("KVH_SELNORM", "none")
-        if self.selnorm not in ("none", "head", "headrank"):
-            raise ValueError("KVH_SELNORM must be none, head or headrank")
+        # Per-layer keep (ds-r1c): one fraction per layer, in layer order, instead of one global fraction.
+        keepv = os.environ.get("KVH_KEEPV", "")
+        self.keepv = None
+        if keepv not in ("", "off", "0"):
+            vals = [float(x) for x in keepv.split(",")]
+            if not all(math.isfinite(v) and 0 < v <= 1 for v in vals):
+                raise ValueError("KVH_KEEPV needs comma-separated fractions in (0, 1]")
+            self.keepv = torch.tensor(vals, dtype=torch.float64)
         self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
         tiers = os.environ.get("KVH_TIERS", "")
@@ -211,6 +217,16 @@ class KVCompressor:
         self.norm = (os.environ.get("KVH_NORM_K", "0"), os.environ.get("KVH_NORM_V", "0"))
         if any(mode not in ("0", "head", "row") for mode in self.norm):
             raise ValueError("KVH_NORM_K and KVH_NORM_V accept 0, head or row")
+        self.sel = os.environ.get("KVH_SEL", "kvzap")
+        if self.sel not in ("kvzap", "attn", "mix"):
+            raise ValueError("KVH_SEL accepts kvzap, attn or mix")
+        ab = os.environ.get("KVH_SEL_AB", "1,1")
+        self.ab = tuple(float(x) for x in ab.split(","))
+        if len(self.ab) != 2 or not all(math.isfinite(x) and x >= 0 for x in self.ab):
+            raise ValueError("KVH_SEL_AB needs two finite nonnegative exponents, e.g. 1,1")
+        self.attnq = int(os.environ.get("KVH_ATTNQ", "256"))
+        if self.attnq < 8:
+            raise ValueError("KVH_ATTNQ needs at least 8 queries")
         self.log = os.environ.get("KVH_LOG", "")
         if model is not None:
             cfg = model.config
@@ -229,7 +245,8 @@ class KVCompressor:
         if model is not None:
             # The judge does not time __init__, and the first item should not pay for 72 QR factorizations.
             self._dev(next(model.parameters()).device)
-        self.seen = {}  # layer -> scores [kv_heads, n] of the last prefill, dropped by compress()
+        self.seen = {}  # layer -> KVzap scores [kv_heads, n] of the last prefill, dropped by compress()
+        self.measured = {}  # layer -> (mass [kv_heads, n], value energy [kv_heads, n]) when KVH_SEL measures
 
     def _dev(self, dev):
         # Only the group this instance uses is ever built, once per device.
@@ -250,9 +267,6 @@ class KVCompressor:
     def observe_prefill(self, layer_idx, hidden_states, queries, keys, values):
         # KVzap's linear head reads one token's hidden state alone, so the score can be taken here instead of
         # keeping 36 layers of hidden states (4.8 GB at 16k) alive until compress().
-        if self.sel == "attn":
-            self.seen[int(layer_idx)] = self._mass(queries, keys)
-            return
         h = hidden_states
         if not 0 <= layer_idx < self.w.shape[0]:
             raise ValueError(f"assets.pt holds {self.w.shape[0]} layers, so it cannot score layer {layer_idx}")
@@ -266,31 +280,38 @@ class KVCompressor:
         for a in range(0, h.shape[1], 4096):
             out[a:a + 4096] = F.linear(h[0, a:a + 4096], w, b).float()
         self.seen[int(layer_idx)] = out.T.contiguous()
+        if self.sel != "kvzap":
+            self.measured[int(layer_idx)] = self._measure(queries, keys, values)
 
     @torch.no_grad()
-    def _mass(self, q, k):
-        """Mean causal attention weight each slot receives, per kv head, over a strided query subset.
+    def _measure(self, q, k, v):
+        """Attention a slot actually receives in this prefill, and its centred value energy.
 
-        q and k arrive as [1, heads, tokens, dim] after RoPE, so q.k is the model's own logit. Every query q >= t
-        contributes to token t and the causal mask makes q < t contribute 0, so a strided subset is an unbiased
-        estimate of the mean over all queries. No question, no answer and no side information is involved.
+        q [1, hq, n, d], k and v [1, hk, n, d].  mass[h, t] is the mean over a uniform subset of the prefill's own
+        queries of the causal softmax weight on t, summed over the hq/hk query heads of that kv head (so it sums to
+        hq/hk per head).  Every query at or before t contributes 0 by the causal mask, so a strided subset is an
+        unbiased estimate of the full mean.  energy[h, t] is ||v_t - mean_v||^2 with the mean over the body rows,
+        which is the quantity v10 centres and scales away per head.
         """
-        hk, hq, d, n = k.shape[1], q.shape[1], q.shape[3], q.shape[2]
-        g, dev = hq // hk, q.device
-        stride = max(1, -(-n // max(self.nq, 1)))
-        qidx = torch.arange(0, n, stride, device=dev)
+        hq, hk, n, d = q.shape[1], k.shape[1], k.shape[2], k.shape[3]
+        g = hq // hk
+        stride = max(1, n // self.attnq)
+        qidx = torch.arange(0, n, stride, device=q.device)
+        qs = q[0].permute(1, 0, 2)[::stride].float()  # [nq, hq, d]
         kt = k[0].permute(0, 2, 1).float()  # [hk, d, n]
-        qs = q[0].permute(1, 0, 2)[::stride]  # [nq, hq, d]
-        out = torch.zeros(hk, n, dtype=torch.float32, device=dev)
-        chunk = max(16, int((96 << 20) / (hk * g * n * 4)))
-        for s in range(0, qidx.numel(), chunk):
-            qc = qs[s:s + chunk].reshape(-1, hk, g, d).permute(1, 2, 0, 3).float()
+        mass = torch.zeros(hk, n, dtype=torch.float32, device=q.device)
+        chunk = max(16, int((64 << 20) / (hk * g * n * 4)))  # keep each logits block near 64 MiB
+        for a in range(0, qidx.numel(), chunk):
+            qc = qs[a:a + chunk].reshape(-1, hk, g, d).permute(1, 2, 0, 3)
             lg = torch.matmul(qc, kt[:, None]) * (d ** -0.5)
-            qi = qidx[s:s + chunk][:, None]
-            lg.masked_fill_(torch.arange(n, device=dev)[None, :] > qi, float("-inf"))
-            out += lg.softmax(-1).sum(dim=(1, 2))
-            del lg
-        return out / qidx.numel()
+            lg.masked_fill_(torch.arange(n, device=q.device)[None, :] > qidx[a:a + chunk][:, None], float("-inf"))
+            mass += lg.softmax(-1).sum(dim=(1, 2))
+        mass /= qidx.numel()
+        vv = v[0].float().transpose(0, 1)  # [n, hk, d]
+        mu = vv[SINK:].mean(0)
+        energy = torch.zeros(hk, n, dtype=torch.float32, device=q.device)
+        energy[:, SINK:] = (vv[SINK:] - mu).pow(2).sum(-1).T
+        return mass, energy
 
     def _scores(self, kv):
         n, Hn = kv[0][0].shape[2], kv[0][0].shape[1]
@@ -299,6 +320,17 @@ class KVCompressor:
                                "compress() clears it, so compress() without a fresh prefill has nothing to score")
         S = torch.empty(len(kv), Hn, n, device=kv[0][0].device)
         for li in range(len(kv)):
+            if self.sel != "kvzap":
+                got = self.measured.get(li)
+                if got is None:
+                    raise RuntimeError(f"observe_prefill never measured layer {li}, which compress() has to rank")
+                mass, energy = got
+                if tuple(mass.shape) != (Hn, n) or tuple(energy.shape) != (Hn, n):
+                    raise RuntimeError(f"layer {li}: measured {tuple(mass.shape)} slots but the cache has {(Hn, n)}")
+                a, b = self.ab
+                # log domain: both factors span decades, and only their ratio matters to a top-k.
+                S[li] = (a * torch.log(mass + 1e-9) if a else 0) + (b * torch.log(energy + 1e-12) if b else 0)
+                continue
             s = self.seen.get(li)
             if s is None:
                 raise RuntimeError(f"observe_prefill never saw layer {li}, which compress() has to score")
@@ -314,12 +346,19 @@ class KVCompressor:
         if nbody == 0:
             return torch.zeros((L, H, 0) if self.unit == "head" else (L, 0), dtype=torch.bool, device=dev)
         body = S[:, :, nsink:].clone()
-        if self.selnorm == "head":
-            body = (body - body.mean(-1, keepdim=True)) / body.std(-1, keepdim=True).clamp_min(1e-6)
-        elif self.selnorm == "headrank":
-            body = torch.argsort(torch.argsort(body, dim=-1), dim=-1).double() / max(nbody - 1, 1)
         if ntail:
             body[:, :, nbody - ntail:] = float("inf")
+        if self.keepv is not None:
+            if self.keepv.numel() != L:
+                raise ValueError(f"KVH_KEEPV holds {self.keepv.numel()} fractions for {L} layers")
+            nvec = H if self.unit == "head" else 1
+            shape = (L, H, nbody) if self.unit == "head" else (L, nbody)
+            out = torch.zeros(shape, dtype=torch.bool, device=dev)
+            for l in range(L):
+                f = body[l].reshape(-1) if self.unit == "head" else body[l].amax(0)
+                ml = min(f.numel(), max(int(round(float(self.keepv[l]) * f.numel())), nvec * ntail))
+                out[l].reshape(-1)[f.argsort(descending=True)[:ml]] = True
+            return out
         # head: one budget for the whole model, so heads and layers compete and the forced tail keeps each alive.
         # layer: one budget for (layer, token), the score being the strongest head's, so a whole layer keeps a token.
         flat = body.reshape(-1) if self.unit == "head" else body.amax(1).reshape(-1)
@@ -721,6 +760,7 @@ class KVCompressor:
             return obj
         finally:
             self.seen.clear()
+            self.measured.clear()
 
     @torch.no_grad()
     def decompress(self, c):
