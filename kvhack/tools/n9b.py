@@ -358,12 +358,12 @@ def main():
     if args.dry_run:
         return dry_run(args)
 
-    import harness
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
     d = snapshot_download("simonjegou/ruler", repo_type="dataset", revision=RULER_REV,
                           allow_patterns=["16384/*"], local_files_only=True)
-    os.environ["KVH_DATA"] = d
+    os.environ["KVH_DATA"] = d                      # harness binds DATA at import time
+    import harness
     items = harness.load_items([16384], 1, "kvh", args.skip)
     want = set(args.tasks.split(","))
     items = [it for it in items if it["task"] in want][:args.items]
