@@ -26,3 +26,14 @@ On NCHC5 527509 (44491b2), the first half of the last 64 prefill queries determi
 For 15 confirmation items actually between 4096 and 16384 tokens, the .11 arm reached 123.54× P100 and .17 reached 83.70× P109.09. Those subsets are diagnostics only. The official environment uses a different GPU. The repaired .17 arm was chosen for the second authorized entry because neither public panel contained a loss against the control.
 
 Build in kvhack from the verified P08 no-reuse control with 'python notes/p30/build.py control repair17 .17'. The two independent NCHC5 builds produced identical SHA-256 digests, 75fa12cca055ec6b8fce66899d225d8134861e8fce116b19cc15cf76d2516d99 for the source and 190b6691ecfc2d148e86839a6c20dea3e2828d3f422a9ff3a0264593b448c0a8 for the shared fixed asset. Do not alter a submitted pack.
+
+## Official outcomes on 13 December, Taipei time
+
+| Submission | Kept | Compression | Performance | Mean compression time | Result |
+|---|---:|---:|---:|---:|---|
+| [1110](https://github.com/Smallfu666/compress-loop/issues/16#issuecomment-7658233480) | 17.05% | 83.130413× | 89.762089 | 2.116 s | Below 95 |
+| [1159](https://github.com/Smallfu666/compress-loop/issues/16#issuecomment-7661707203) | 11.06% | 121.918867× | 84.614475 | 1.438 s | Below 95 |
+
+The .11 source SHA-256 was 0665cd9c654df44e4952af0a7c8d20c2035121b07b2557913be2af3d4612f633 at the same revision and with the same fixed asset as .17. Both NCHC5 builds agreed. Both official entries failed. Stop these packs.
+
+The pilot overstated confidence. Both public panels had zero full-cache substring score on MRCR and LongBench, so their pooled relative scores could hide damage to those abilities. The source attention objective may also fail to transfer to future requests. Neither explanation has been established for any official example. [Issue 138](https://github.com/Smallfu666/compress-loop/issues/138) defines a separate public diagnostic with actual length and duplicate checks.
