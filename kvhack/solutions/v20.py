@@ -122,11 +122,16 @@ class KVCompressor(v10.KVCompressor):
         # P03: up to this many kept body rows per KV head may be traded for evicted ones (0 is off, needs KVH_MATCH=0).
         self.swap = int(os.environ.get("KVH_SWAP", "0"))
         self._swap_args = None
+        # P05: per item, choose each (layer, KV head)'s keep factor and K/V step factors (wire: one byte per head).
+        self.alloc = int(os.environ.get("KVH_ALLOC", "0"))
+        self._alloc_args = self._hfac = self._hcodes = None
+        if self.alloc not in (0, 1) or (self.alloc and (self.match or self.swap)):
+            raise ValueError("KVH_ALLOC=1 needs KVH_MATCH=0 and KVH_SWAP=0")
         if self.swap < 0 or (self.swap and self.match):
             raise ValueError("KVH_SWAP needs a non-negative count and KVH_MATCH=0")
         if self.match not in (0, 1) or self.samples < 1:
             raise ValueError("expected KVH_MATCH=0 or 1 and positive KVH_MATCH_Q")
-        if (self.match or self.swap) and not self._exact():
+        if (self.match or self.swap or self.alloc) and not self._exact():
             raise ValueError("v20 requires head KVzap, ordinary rounding, plain or VK ctx archive coding")
         if self.match and (not 0 < self.keep <= 1 or min(*self.step, self.tailstep) <= 0):
             raise ValueError("invalid v20 keep or step")
@@ -317,7 +322,40 @@ class KVCompressor(v10.KVCompressor):
         mask = super()._select(S, nsink, nbody, ntail)
         if self._swap_args is not None:
             mask = self._swap(S, mask, *self._swap_args)
+        if self._alloc_args is not None:
+            mask, self._hcodes = self._alloc(S, mask, *self._alloc_args)
+            self._hfac = None if self._hcodes is None else self._factors(self._hcodes)
         return mask
+
+    @staticmethod
+    def _factors(codes):
+        table = torch.tensor(ALLOC_STEP, device=codes.device)
+        codes = codes.long()
+        return torch.stack((table[codes // len(ALLOC_STEP)], table[codes % len(ALLOC_STEP)]), -1)
+
+    def _layout(self, mask, ntail, steps, tstep, H, var):
+        out = super()._layout(mask, ntail, steps, tstep, H, var)
+        if self._hfac is None:
+            return out
+        # Per-head step factors: the same arithmetic on both sides, so the decoder rebuilds every column and step.
+        for l, recs in enumerate(out):
+            for j, rec in enumerate(recs):
+                f = self._hfac[l, :, j].to(var.device)
+                cb, gb, ct, gt = self._groups(var[l, j].view(H, -1), steps[j] * f[:, None], tstep[j] * f[:, None],
+                                              25 if j else 0)
+                rec.update(cb=cb, gb=gb, ct=ct, gt=gt, stepr=rec["stepr"] * f[rec["head"]])
+        return out
+
+    @torch.no_grad()
+    def decompress(self, c):
+        if "hstep" not in c:
+            return super().decompress(c)
+        c = dict(c)
+        self._hfac = self._factors(c.pop("hstep"))
+        try:
+            return super().decompress(c)
+        finally:
+            self._hfac = None
 
     def _swap(self, S, mask, kv, info, probe=None):
         """P03: per KV head, trade up to self.swap kept body rows for evicted ones at the selection boundary when the
@@ -431,7 +469,7 @@ class KVCompressor(v10.KVCompressor):
         finally:
             self.seen.clear()
 
-    def _alloc(self, S, mask, kv, info, probe):
+    def _alloc(self, S, mask, kv, info, probe=None):
         """Per (layer, KV head), measure the replay output error of every menu option on the decoded rows, estimate
         its bits, then choose options under the plain bit total by one Lagrange multiplier fitted on replay positions
         0-2 mod 5. Positions 3 mod 5 accept or refuse the whole allocation; 4 mod 5 only score."""
@@ -453,8 +491,11 @@ class KVCompressor(v10.KVCompressor):
         limits = [(count.float() * f).round().long().clamp(max=movable) for f in ALLOC_KEEP]
         union = (rank < limits[-1][..., None]) | kept
         union[..., movable:] = True
-        layouts = [self._layout(union, ntail, (steps[0] * f, steps[1] * f), (tail[0] * f, tail[1] * f), H, var)
-                   for f in ALLOC_STEP]
+        layouts = []
+        for f in ALLOC_STEP:
+            self._hfac = torch.full((L, H, 2), f, device=dev)
+            layouts.append(self._layout(union, ntail, steps, tail, H, var))
+        self._hfac = None
         refs, samples = self._references(kv, info)
         hm = v10.hadamard(d).to(dev)
         cos, sin = v10.rope_cos_sin(n, d, dev)
@@ -525,10 +566,18 @@ class KVCompressor(v10.KVCompressor):
         plain_err = flat_err[:, index]
         accept = bool(chosen[:, 1].sum() < plain_err[:, 1].sum())
         keep_pick = pick // (ns * ns)
-        probe += probe.new_tensor([
-            plain_err[:, 2].sum(), chosen[:, 2].sum(), (chosen if accept else plain_err)[:, 2].sum(),
-            budget + table, used + table, accept, float((pick != index).sum()), L * H,
-            float(rows[..., plain[0]].sum()), float(rows.view(L * H, -1).gather(1, keep_pick[:, None]).sum())])
+        if probe is not None:
+            probe += probe.new_tensor([
+                plain_err[:, 2].sum(), chosen[:, 2].sum(), (chosen if accept else plain_err)[:, 2].sum(),
+                budget + table, used + table, accept, float((pick != index).sum()), L * H,
+                float(rows[..., plain[0]].sum()), float(rows.view(L * H, -1).gather(1, keep_pick[:, None]).sum())])
+        if not accept:
+            return mask, None
+        keep_pick = keep_pick.view(L, H)
+        limit = torch.stack(limits).gather(0, keep_pick[None])[0]
+        body = torch.where((keep_pick == plain[0])[..., None], kept, rank < limit[..., None])
+        body[..., movable:] = True
+        return body, (pick % (ns * ns)).view(L, H)
 
     @torch.no_grad()
     def diagnose_swap(self, kv, info):
@@ -550,6 +599,18 @@ class KVCompressor(v10.KVCompressor):
     @torch.no_grad()
     def compress(self, kv, queries, info):
         n = kv[0][0].shape[2]
+        if self.alloc and n > v10.SINK + v10.TAIL:
+            # All-ones multipliers make v10 quantize at the header's steps, the ones the decoder reads.
+            self._alloc_args, mult, self.mult = (kv, info), self.mult, [[1.0, 1.0]] * len(kv)
+            try:
+                obj = v10.KVCompressor.compress(self, kv, queries, info)
+                if self._hcodes is not None:
+                    obj = dict(obj, hstep=self._hcodes.to(torch.uint8).cpu())
+                return obj
+            finally:
+                self._alloc_args = self._hfac = self._hcodes = None
+                self.mult = mult
+                self.seen.clear()
         if self.swap and n > v10.SINK + v10.TAIL:
             self._swap_args = kv, info
             try:

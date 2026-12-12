@@ -12,10 +12,10 @@ py_dir=$("${KVH_PYTHON:-python}" -c 'import os, sys; print(os.path.dirname(sys.e
 export PATH="$py_dir:$PATH"
 stage=${V20_STAGE:-full}
 case "$stage" in
-    probe|gate|swap|alloc) sets="lb mrcr r16" ;;
+    probe|gate|swap|alloc|pair) sets="lb mrcr r16" ;;
     dev) sets="lb mrcr r16" ;;
     full) sets="lb lbv lbt mrcr r16 s16 t16 r8" ;;
-    *) echo "V20_STAGE must be probe, gate, swap, alloc, dev or full" >&2; exit 2 ;;
+    *) echo "V20_STAGE must be probe, gate, swap, alloc, pair, dev or full" >&2; exit 2 ;;
 esac
 if [[ $stage != probe && $stage != gate ]]; then
     : "${KVH_C28_WEIGHTS:?set KVH_C28_WEIGHTS to the previous-layer VK predictor}"
@@ -139,6 +139,66 @@ if [[ $stage == alloc ]]; then
         KVH_MATCH=0 KVH_KEEP=0.08 KVH_STEP_K=1.85 KVH_STEP_V=1.8 KVH_TAILSTEP=0.44 KVH_QK=0.5 > "$run/pack_probe.log"
     python -u kvhack/tools/alloc_v20.py "$run" | tee "$run/alloc.log"
     exit "${PIPESTATUS[0]}"
+fi
+if [[ $stage == pair ]]; then
+    # P05: real archives and a small paired generation on fresh public items: RULER 16k (offset 6, one item for each
+    # of four tasks), LongBench validation[:4], MRCR validation[:4]. Identity, keep .20, keep .08, allocated keep .08.
+    cp "$data/bench2/bench2-validation.jsonl" "$run/kvhack/data/bench2/"
+    cp "$data/mrcr/mrcr-validation.jsonl" "$run/kvhack/data/mrcr/"
+    same=(KVH_STEP_K=1.85 KVH_STEP_V=1.8 KVH_TAILSTEP=0.44 KVH_QK=0.5)
+    python kvhack/tools/pack_v10.py "${common[@]}" "${pred[@]}" --qk "$qk" --out-dir "$run/kvhack/out/a20" \
+        "${coding[@]}" KVH_KEEP=0.20 "${same[@]}" > "$run/pack_a20.log"
+    python kvhack/tools/pack_v10.py "${common[@]}" "${pred[@]}" --qk "$qk" --out-dir "$run/kvhack/out/p08" \
+        "${coding[@]}" KVH_KEEP=0.08 "${same[@]}" > "$run/pack_p08.log"
+    python kvhack/tools/pack_v20.py "${common[@]}" "${pred[@]}" --qk "$qk" --out-dir "$run/kvhack/out/alloc" \
+        "${coding[@]}" KVH_MATCH=0 KVH_ALLOC=1 KVH_KEEP=0.08 "${same[@]}" > "$run/pack_alloc.log"
+    export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=2 KVH_AGNOSTIC=1 KVH_O="$PWD/$run/kvhack/out"
+    export rev=b968826d9c46dd6066d109eabc6255188de91218
+    one() {
+        local arm=$1 family=$2 sol=solutions/identity.py
+        [[ $arm != identity ]] && sol=out/$arm/compress.py
+        case $family in
+            ruler) set -- harness.py "$sol" --skip 6 --per-task 1 --lengths 16384 \
+                       --tasks niah_multikey_3,vt,qa_1,qa_2 ;;
+            lb) set -- tools/bench2.py --solution "$sol" --split validation --limit 4 ;;
+            mrcr) set -- tools/bench2.py --solution "$sol" --data data/mrcr/mrcr-validation.jsonl --limit 4 ;;
+        esac
+        (cd "$KVH_O/.." && timeout 480 python "$@" --revision "$rev" --out "$KVH_O/${family}_$arm.jsonl" \
+            > "$KVH_O/${family}_$arm.log" 2>&1)
+        echo "$family $arm rc=$? rows=$(grep -c . "$KVH_O/${family}_$arm.jsonl" 2>/dev/null) $(date +%H:%M:%S)"
+    }
+    export -f one
+    for arm in alloc identity p08 a20; do for family in mrcr lb ruler; do echo "$arm $family"; done; done |
+        xargs -P "${SB_PAR:-6}" -L 1 bash -c 'one "$@"' _
+    python - "$KVH_O" <<'PY'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+metrics = {"ruler": ["score"], "lb": ["token_f1", "substring"], "mrcr": ["difflib", "substring"]}
+load = lambda f, a: {r["id"]: r for r in map(json.loads, open(out / f"{f}_{a}.jsonl"))} if (out / f"{f}_{a}.jsonl").exists() else {}
+totals = {}
+for family, names in metrics.items():
+    base = load(family, "identity")
+    for arm in ("identity", "a20", "p08", "alloc"):
+        run = load(family, arm)
+        if not run or not base or set(run) != set(base):
+            print(family, arm, "missing or incomplete", len(run), "of", len(base))
+            continue
+        assert all(run[i]["item_hash"] == base[i]["item_hash"] for i in run)
+        orig, nbytes = sum(r["orig"] for r in run.values()), sum(r["nbytes"] for r in run.values())
+        parts = []
+        for m in names:
+            s, b = sum(r[m] for r in run.values()), sum(base[i][m] for i in run)
+            parts.append(f"{m} {s:.3f}/{b:.3f} P={100 * s / b:.2f}" if b else f"{m} {s:.3f}/0")
+        t = totals.setdefault(arm, [0, 0, 0.0, 0.0, 0.0])
+        t[0] += orig; t[1] += nbytes; t[2] += sum(r[names[0]] for r in run.values())
+        t[3] += sum(base[i][names[0]] for i in run); t[4] = max(t[4], max(r["t_total"] for r in run.values()))
+        print(f"{family:5s} {arm:8s} n={len(run)} bytes={nbytes} ratio={orig / nbytes:.2f} "
+              f"max_t={max(r['t_total'] for r in run.values()):.1f}s", " | ".join(parts))
+for arm, (orig, nbytes, s, b, t) in totals.items():
+    print(f"pooled {arm:8s} bytes={nbytes} ratio={orig / nbytes:.2f} primary-metric P={100 * s / b:.2f} max_t={t:.1f}s")
+PY
+    exit 0
 fi
 cands=""
 pack_arm() {
