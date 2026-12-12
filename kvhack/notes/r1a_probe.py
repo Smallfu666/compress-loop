@@ -30,11 +30,24 @@ import time
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
+from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+from transformers.modeling_utils import AttentionInterface
 
-# The probe is run from kvhack/, but python puts the script's own directory (notes/) on sys.path, not the cwd.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+MODEL = "Qwen/Qwen3-8B"
+# Same interface harness.py registers, inlined: harness imports pyarrow for the RULER parquet files, which the
+# compute node's python does not have, and this probe reads no parquet at all.
+ST = {"observe": None, "hidden": {}}
 
-import harness  # registers the "kvh" attention interface, whose observe() gets the real per-layer q/k
+
+def _attention(module, query, key, value, attention_mask, **kw):
+    if ST["observe"] is not None:
+        ST["observe"](module.layer_idx, ST["hidden"].pop(module.layer_idx, None), query, key, value)
+    return sdpa_attention_forward(module, query, key, value, attention_mask, **kw)
+
+
+AttentionInterface.register("kvh", _attention)
+AttentionMaskInterface.register("kvh", sdpa_mask)
 
 REV = "b968826d9c46dd6066d109eabc6255188de91218"
 SINK, TAIL = 4, 128
@@ -118,21 +131,21 @@ def probe(model, tok, text, n, stride, w, b, out_path, label, keeps):
         if li % 6 == 0:
             log(f"{label}: layer {li} done")
 
-    harness.ST.update(mode="prefill", W=64, queries={}, masks={}, observe=observe, hidden={})
+    ST.update(observe=observe, hidden={})
     hooks = [layer.self_attn.register_forward_pre_hook(
-        lambda mod, args, kw, i=i: harness.ST["hidden"].__setitem__(i, kw["hidden_states"].clone()),
+        lambda mod, args, kw, i=i: ST["hidden"].__setitem__(i, kw["hidden_states"].clone()),
         with_kwargs=True) for i, layer in enumerate(model.model.layers)]
     cache = DynamicCache()
     model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=1)
     for hk_ in hooks:
         hk_.remove()
-    harness.ST["observe"] = None
+    ST["observe"] = None
     torch.cuda.synchronize()
     log(f"{label}: forward + scores done")
     L = len(A)
     Am = torch.stack([A[l] for l in range(L)])  # [L, hk, n]
     Sm = torch.stack([S[l] for l in range(L)])
-    meta = {"model": harness.MODEL, "revision": REV, "seq_len": n, "stride": stride, "queries": nq,
+    meta = {"model": MODEL, "revision": REV, "seq_len": n, "stride": stride, "queries": nq,
             "layers": L, "kv_heads": hk, "query_heads": hq, "head_dim": d, "dtype": "float32",
             "sink": SINK, "tail": TAIL, "text_source": "repo markdown (see text_files), public prose",
             "note": "shared proxy for proposer sessions; not held-out, not official evidence",
@@ -203,8 +216,8 @@ def main():
     log(f"kvzap: {how}")
     if w is None:
         raise SystemExit("KVzap weights unavailable; the overlap number needs them")
-    tok = AutoTokenizer.from_pretrained(harness.MODEL, revision=REV, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(harness.MODEL, revision=REV, dtype=torch.bfloat16,
+    tok = AutoTokenizer.from_pretrained(MODEL, revision=REV, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(MODEL, revision=REV, dtype=torch.bfloat16,
                                                 local_files_only=True, attn_implementation="kvh").cuda().eval()
     log("model loaded")
     res = probe(model, tok, text, a.seq, a.stride, w, b, a.out, f"seq{a.seq}_s{a.stride}", keeps)
