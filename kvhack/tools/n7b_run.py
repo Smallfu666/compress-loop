@@ -189,12 +189,14 @@ def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
         gold = tok(item["answer"][0], return_tensors="pt", add_special_tokens=False).input_ids.cuda()[:, :gold_tokens]
         return ctx, tail, gold
 
+    @torch.no_grad()
     def prefill(ctx):
         harness.ST.update(mode="prefill", W=0, queries={}, masks={})
         cache = DynamicCache()
         model(input_ids=ctx, past_key_values=cache, use_cache=True, logits_to_keep=1)
         return [(layer.keys, layer.values) for layer in cache.layers]
 
+    @torch.no_grad()
     def score_cell(kv, mask, tail, gold, n):
         harness.ST.update(mode="decode", masks={i: mask for i in range(len(kv))} if mask is not None else {})
         cache = DynamicCache()
@@ -240,6 +242,7 @@ def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
 
     # One prefill at a time: 65 caches at 16k would be ~150 GB. The probe item sizes the per-cell cost,
     # then every cell runs on the SAME n items, in item-major order, appending as it goes.
+    # no_grad is load-bearing: without it every cell retains its activation graph and the run OOMs.
     item0 = rows[0]
     ctx, tail, gold = tail_and_gold(item0)
     t0 = time.time()
