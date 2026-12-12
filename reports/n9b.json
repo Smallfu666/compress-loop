@@ -1,0 +1,176 @@
+{
+ "run": {
+  "id": "ds-N9b",
+  "job": "1023387",
+  "gpu": "H200 x1",
+  "elapsed_s": 46,
+  "su_used": 2.95,
+  "su_cap": 6,
+  "nano4_caps": "PER_JOB_SU 60, PER_DAY_SU 500, CAP_SU 850",
+  "commit": "e78004c",
+  "tool": "kvhack/tools/n9b.py",
+  "note": "kvhack/notes/n9b.md",
+  "date": "2026-12-13"
+ },
+ "design": {
+  "teacher": "same-mask: A is a full BF16 16k prefill; B/C/D/E compress the first n-1024 tokens and teacher-force the last 1024 through the cache, so only the past differs",
+  "mask": "one v10 _select mask, keep 0.2 of the body, sink 4, tail 128; shared by B, C, D and E",
+  "metric": "mean KL(A||X) and argmax agreement over 1023 next-token positions per item",
+  "steps_deployed": {
+   "K": 0.5,
+   "V": 0.7,
+   "tail": 0.5
+  },
+  "step_E_scale": 2.0,
+  "repair": "per kept row and coordinate, move to the neighbouring bin when it lowers e^T M e, M = B^T W^T W B (K: q_proj rows of the 4 query heads the kv head serves, V: their o_proj columns, one Gram each); two sweeps; no MSE term",
+  "M_structure": {
+   "layer0_K_diag_mean": 11.107,
+   "diag_spread": 0.248,
+   "offdiag_over_diag_energy": 0.483,
+   "reading": "M is far from diagonal, so the repair had the structure it needs to win"
+  },
+  "items": [
+   "16384-niah_single_1-2",
+   "16384-niah_multikey_2-2",
+   "16384-vt-2",
+   "16384-cwe-2"
+  ],
+  "positions_per_arm": 4092,
+  "kept_frac": 0.20000001043081284
+ },
+ "arms": {
+  "A": {
+   "retention": 1.0,
+   "coding": "BF16 full cache",
+   "kl": 0.0,
+   "agree": 1.0,
+   "nll": 0.7202122698070639
+  },
+  "B": {
+   "retention": 0.2,
+   "coding": "none, kept rows exact",
+   "kl": 0.0057437527741512895,
+   "agree": 0.9535679370164871,
+   "nll": 0.7235668801266684,
+   "symbols": 243797333.75
+  },
+  "C": {
+   "retention": 0.2,
+   "coding": "nearest bin",
+   "kl": 0.006174686545477925,
+   "agree": 0.9501466304063797,
+   "nll": 0.7235935396213335,
+   "symbols": 243797333.75
+  },
+  "D": {
+   "retention": 0.2,
+   "coding": "N9 +/-1",
+   "kl": 0.007150943972817458,
+   "agree": 0.9415933638811111,
+   "nll": 0.7239147736688096,
+   "symbols": 243797333.75,
+   "moved_frac": 0.1416053579301934,
+   "t_repair_s": 0.3997873067855835
+  },
+  "E": {
+   "retention": 0.2,
+   "coding": "N9 +/-1 at step x2",
+   "kl": 0.010182381839371146,
+   "agree": 0.9396383166313171,
+   "nll": 0.7264687653923829,
+   "symbols": 226054844.0,
+   "moved_frac": 0.10111824217861778,
+   "symbols_vs_C": 0.9272244307306745
+  }
+ },
+ "the_three_numbers": {
+  "eviction_cost_kl": 0.0057437527741512895,
+  "quant_cost_kl": 0.0004309337713266359,
+  "n9_recovery": -2.2654465541981317,
+  "eviction_cost_argmax": 0.04643206298351288,
+  "quant_cost_argmax": 0.003421306610107422,
+  "n9_recovery_argmax": -2.5,
+  "quant_share_of_eviction": 0.07502651807472889
+ },
+ "arm_E": {
+  "kl_over_C": 1.6490524279047467,
+  "kl_minus_C": 0.004007695293893221,
+  "symbols_over_C": 0.9272244307306745,
+  "reading": "at double the step the repair still lands 65% above C on KL with 7% fewer coded symbols and ~1 bit/symbol less, so it cannot buy quality back at coarser steps"
+ },
+ "per_item_kl": [
+  {
+   "id": "16384-niah_single_1-2",
+   "npos": 1023,
+   "B": 2.9211596483946778e-06,
+   "C": 1.03751744973124e-06,
+   "D": 1.7127010778494878e-06,
+   "E": 7.093143494785181e-07,
+   "agree": {
+    "B": 1.0,
+    "C": 1.0,
+    "D": 1.0,
+    "E": 1.0
+   }
+  },
+  {
+   "id": "16384-niah_multikey_2-2",
+   "npos": 1023,
+   "B": 0.00799854751676321,
+   "C": 0.008273633196949959,
+   "D": 0.010359221138060093,
+   "E": 0.01528123952448368,
+   "agree": {
+    "B": 0.8680351972579956,
+    "C": 0.8523949384689331,
+    "D": 0.8445748090744019,
+    "E": 0.8191593289375305
+   }
+  },
+  {
+   "id": "16384-vt-2",
+   "npos": 1023,
+   "B": 0.0030036845710128546,
+   "C": 0.0021017787512391806,
+   "D": 0.002642300445586443,
+   "E": 0.0015835607191547751,
+   "agree": {
+    "B": 1.0,
+    "C": 1.0,
+    "D": 1.0,
+    "E": 1.0
+   }
+  },
+  {
+   "id": "16384-cwe-2",
+   "npos": 1023,
+   "B": 0.011969857849180698,
+   "C": 0.014322296716272831,
+   "D": 0.015600541606545448,
+   "E": 0.02386401779949665,
+   "agree": {
+    "B": 0.9462365508079529,
+    "C": 0.9481915831565857,
+    "D": 0.9217986464500427,
+    "E": 0.939393937587738
+   }
+  }
+ ],
+ "verdict": {
+  "line": "n9_recovery >= 50% alive, < 20% dead, 20-50% edge",
+  "measured": -2.2654465541981317,
+  "call": "DEAD",
+  "why": "the repair is negative, not merely small: D is 2.3x further from the teacher than C, and it is worse on 3 of 4 items. It fires on 14% of coded symbols, so it is not inert - it is actively harmful.",
+  "mechanism": "the objective is e^T M e with M from the weights alone, i.e. averaged over every hidden direction a unit perturbation could take. The KL is set by the few directions the actual queries use. A +/-1 move lowers the weighted energy while raising the plain squared error (|e| can go from s/2 to 3s/2), so the trade only pays if the weights' M matches the context's queries - it does not. Interpretation, not proof.",
+  "contest": "quantisation is 7.5% of the damage and eviction is 92.5%, so the 150x route does not run through better rounding at all. Even a perfect N9 would have moved KL by 4.3e-4 out of 6.2e-3. Spending effort on coding precision cannot pay while 20% retention costs 13x more."
+ },
+ "not_done": [
+  "P was not measured, as instructed: this step only needs KL and argmax agreement",
+  "4 items, one per task; per-item numbers are in per_item_kl",
+  "the basis is klt_v1.pt's float one, not the int8 copy the judge rebuilds (~1e-3, common to every arm and far below the step)"
+ ],
+ "measured_limits": {
+  "t_repair_s_per_item": 0.3997873067855835,
+  "note": "compress() has no time limit; the gate's 16k budget is 15 s and the deployed codec is at 24.5 s, so the repair is affordable - it is simply not worth anything"
+ }
+}
