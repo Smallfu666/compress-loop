@@ -152,3 +152,55 @@ orders of magnitude away from what the KVzap ranking provides.
 **Drop-if fired: the specified allocation is predicted to make distortion 22 % worse at identical bytes, and the only
 version with headroom requires ranking the kept set by measured attention, which is issue #21's mechanism and is not
 mine.**
+
+## Round 3 (r2a) — monotone recalibration of the KVzap score. Verdict: dead, and the proxy was wrong.
+
+### What the correlation numbers said
+
+Kept set = v10's global top 12 % by raw score, body only (sink 4 / tail 128 excluded), from
+`out/attn_kvzap_16k.pt`. Within one head, Spearman(score, mass) is **+0.148** median (IQR 0.085–0.229, 6 % of the
+173 heads negative) — so a single head's ordering is *not* inverted. Pooled across heads it is **−0.063**: the
+inversion is a per-head scale/offset problem, exactly as the axis suspected.
+
+| transform | global rho on the original kept set | rho on its own kept set | mass kept @ .12 |
+|---|---|---|---|
+| raw score | −0.063 | −0.063 | 0.147 |
+| \|score\| | +0.063 | −0.353 | 0.034 |
+| per-layer z-score | +0.060 | +0.076 | 0.152 |
+| per-layer rank | +0.114 | +0.099 | — |
+| **per-head z-score** | **+0.366** | +0.173 | **0.275** |
+| **per-head rank** | **+0.343** | +0.155 | 0.271 |
+| attention oracle | — | — | 0.599 |
+
+Strictly monotone transforms cannot change a within-head Spearman by construction (the table shows +0.146…+0.166 for
+all of them), so the only lever is how heads compete for the budget. Per-head normalisation passes the stated
+drop-if (+0.366 > 0.3) and **doubles the retained attention mass** (0.147 → 0.275 at keep .12, 0.121 → 0.248 at .10).
+Implemented as `KVH_SELNORM=head` (z-score) / `headrank` in `solutions/v13.py _select`; mechanism check on synthetic
+scores with one planted head offset: raw selection gives that head 4092 of 4092 slots, per-head z-score equalises to
+455–520 per head.
+
+### What the eval said
+
+Paired dev eval, RULER `s16` (--skip 4 --per-task 2, 26 items), identity-relative P, same assets, same steps,
+keep .12, only the ranking changed:
+
+| arm | P | ratio | max_t |
+|---|---|---|---|
+| `kvzap12` raw score (baseline) | **92.14** | 101.96× | 10.7 s |
+| `hnorm12` per-head z-score | **47.67** | 88.56× | 11.4 s |
+
+**A 44-point collapse, and the ratio got worse at the same kept fraction (0.1202 both arms).** Both signals say the
+per-head ranking selects the wrong rows: it forces every head to keep 12 % of its own slots, and KVzap's global
+ranking was right to starve some heads.
+
+### The lesson, which matters beyond this axis
+
+Attention mass is **not** a valid objective for a *global* budget: each head's softmax sums to one, so mass is
+automatically equal across heads, and "retained mass" rewards exactly the equal-per-head allocation that destroys P.
+What matters is each head's contribution to the residual stream, i.e. mass × that head's output magnitude/projection.
+The proxy pointed up while the metric went down 44 points. **The same caveat applies to my r1a claim** and to any
+attention-mass ranking (#21): retained mass overstates the value of a globally ranked mass selection, so r1a's
+"P 94, range 91–97" should be treated as an upper bound that this experiment now makes doubtful.
+
+Drop-if fired, on stronger evidence than the correlation criterion: the transform that satisfied the correlation
+threshold made P collapse.
