@@ -210,10 +210,19 @@ class PredState:
                 p.index_copy_(1, cols, x @ self.pred["weights"][key].float())
         return p
 
+    def predict_symbols(self, key, x, like, step):
+        if x is None:
+            return 0
+        # Double operands keep TF32 and autocast out of the rounding decision.
+        p = x.double() @ self.pred["weights"][key]
+        r = torch.zeros_like(like, dtype=torch.int64)
+        r.index_copy_(1, self.pred["cols"][key], (p / step[:, None]).round().long())
+        return r
+
 
 def _pred_precision(method):
     def run(self, *args, **kwargs):
-        if self.pred is None:
+        if self.pred is None or self.int_pred:
             return method(self, *args, **kwargs)
         saved = torch.get_float32_matmul_precision()
         try:
@@ -346,12 +355,17 @@ class KVCompressor:
         self.w, self.b, self.unit, self.mult = a["w"], a["b"], a["unit"], a["mult"]
         self.pred = None
         pred_mode = os.environ.get("KVH_PRED", "0")
-        if pred_mode == "1":
+        self.int_pred = pred_mode == "int"
+        if pred_mode in ("1", "int"):
             self.pred = a["pred"]
             if self.pred is None or self.unit != "head":
-                raise ValueError("KVH_PRED=1 requires a head basis and fitted predictor weights")
+                raise ValueError("KVH_PRED requires a head basis and fitted predictor weights")
+            variant = (self.pred["order"], self.pred["previous"])
+            if self.int_pred and variant != ("VK", False):
+                raise ValueError("KVH_PRED=int requires VK independent predictor weights")
+            self.pred_tag = "int" if self.int_pred else variant
         elif pred_mode != "0":
-            raise ValueError("KVH_PRED must be 0 or 1")
+            raise ValueError("KVH_PRED must be 0, 1 or int")
         if self.tiers and self.unit != "head":
             raise ValueError("per-head KVH_TIERS requires a head basis")
         self.q, self.scale, self.var = a["q"], a["scale"], a["var"]  # int8 [layers, 2, (heads), dim, dim]
@@ -369,7 +383,8 @@ class KVCompressor:
             if self.pred is not None:
                 self._pred = dict(self.pred)
                 self._pred["cols"] = {k: t.to(dev) for k, t in self.pred["cols"].items()}
-                self._pred["weights"] = {k: w.to(dev, torch.float32) for k, w in self.pred["weights"].items()}
+                dtype = torch.float64 if self.int_pred else torch.float32
+                self._pred["weights"] = {k: w.to(dev, dtype) for k, w in self.pred["weights"].items()}
             self._on = dev
         return self._B, self._V
 
@@ -614,18 +629,30 @@ class KVCompressor:
         return q * rec["stepr"][:, None]
 
     def _pred_rows(self, state, l, j, data, rec, cmask, shrink, encode):
-        q = torch.empty_like(data) if encode else data
-        decoded = torch.empty_like(data)
+        dtype = torch.int64 if self.int_pred else data.dtype
+        q = torch.empty_like(data, dtype=dtype) if encode else data
+        decoded = torch.empty_like(data, dtype=torch.float32)
         for h, (a, _, b) in enumerate(rec["spans"]):
             if a == b:
                 continue
             key, pos = (l, j, h), rec["rows"][a:b]
-            body, step = rec["body"][a:b], rec["stepr"][a:b]
-            p = state.predict(key, state.features(key, pos), data[a:b])
-            if encode:
-                q[a:b] = self._quantize((data[a:b] - p) / step[:, None], body)
-            residual = self._reconstruct(q[a:b], dict(body=body, stepr=step), shrink)
-            decoded[a:b] = (p + residual).masked_fill_(~cmask[a:b], 0)
+            body, step = rec["body"][a:b], rec.get("decode_step", rec["stepr"])[a:b]
+            features = state.features(key, pos)
+            if self.int_pred:
+                r = state.predict_symbols(key, features, data[a:b], step)
+                if encode:
+                    s = data[a:b].long()
+                    q[a:b] = s - r
+                else:
+                    s = data[a:b] + r
+                s = s.masked_fill(~cmask[a:b], 0).float()
+                decoded[a:b] = self._reconstruct(s, dict(body=body, stepr=step), shrink)
+            else:
+                p = state.predict(key, features, data[a:b])
+                if encode:
+                    q[a:b] = self._quantize((data[a:b] - p) / step[:, None], body)
+                residual = self._reconstruct(q[a:b], dict(body=body, stepr=step), shrink)
+                decoded[a:b] = (p + residual).masked_fill_(~cmask[a:b], 0)
             state.remember(key, pos, decoded[a:b])
         return q, decoded
 
@@ -708,7 +735,8 @@ class KVCompressor:
         steps, tstep = self.step, (self.step[0] * self.tailstep, self.step[1] * self.tailstep)
         try:
             header = torch.tensor([round(x * 1e4) for x in (*steps, self.tailstep)], dtype=torch.int64)
-            if self.pred or self.tiers or self.mult is not None or self.rnd != 0.5 or self.auto_shrink or self.shrink or self.norm != ("0", "0"):
+            if ((self.pred and not self.int_pred) or self.tiers or self.mult is not None or self.rnd != 0.5
+                    or self.auto_shrink or self.shrink or self.norm != ("0", "0")):
                 # Use exactly the base steps the decoder reads.
                 steps, tstep = self._read_steps(header)
                 if min(*steps, *tstep) <= 0:
@@ -720,6 +748,13 @@ class KVCompressor:
                 scores = self._scores(kv) if self.score == "kvzap" else self._recon_scores(kv, info)
             mask = self._select(scores, nsink, nbody, ntail)
             layout = self._layout(mask, ntail, steps, tstep, H, var)
+            if self.int_pred:
+                dec_steps, dec_tail = self._read_steps(header)
+                if (steps, tstep) != (dec_steps, dec_tail):
+                    # Plain v10 can quantize at finer precision than its stored step header.
+                    for recs in layout:
+                        for j, rec in enumerate(recs):
+                            rec["decode_step"] = torch.where(rec["body"], dec_steps[j], dec_tail[j])
             if self.tiers:
                 f, hi, lo = self.tiers
                 tier_bits = self._apply_tiers(layout, var, steps, hi, lo, scores=scores[:, :, nsink:], fraction=f)
@@ -729,6 +764,7 @@ class KVCompressor:
             hm = hadamard(d).to(dev)
             cos, sin = rope_cos_sin(n, d, dev)
             mus, ss, sk, sv, rn, syms, grps = [], [], [], [], [], [], []
+            wide_parts = []
             state = PredState(nbody, self._pred) if self.pred else None
             order = tuple("KV".index(k) for k in self.pred["order"]) if state else (0, 1)
             norm_parts = [[], []]
@@ -789,7 +825,7 @@ class KVCompressor:
                     for h, (a, m, b) in enumerate(rec["spans"]):
                         if b > a:
                             y[a:b] = xr[a:b] @ (B[l, j, h] if self.unit == "head" else B[l, j])
-                    if not state or columns is not None or fitted is not None:
+                    if not state or self.int_pred or columns is not None or fitted is not None:
                         scaled = y / rec["stepr"][:, None]
                         q = self._quantize(scaled, rec["body"])
                     if columns is not None:
@@ -811,8 +847,15 @@ class KVCompressor:
                         fitted[l, j] = d_fit.clamp(0, 0.499755859375)
                         shrink = fitted[l, j].float()
                     if state:
-                        q, coeff = self._pred_rows(state, l, j, y, rec, cmask, shrink, True)
-                    syms.append(q[cmask].to(torch.int16))
+                        data = q if self.int_pred else y
+                        q, coeff = self._pred_rows(state, l, j, data, rec, cmask, shrink, True)
+                    codes = q[cmask]
+                    if self.int_pred:
+                        # The rANS escape payload is int16. Reserve its minimum for wider differences.
+                        wide = (codes < -32767) | (codes > 32767)
+                        wide_parts.append(codes[wide])
+                        codes.masked_fill_(wide, -32768)
+                    syms.append(codes.to(torch.int16))
                     grps.append(self._grps(rec, cmask))
                     if mode == "head" or (mode == "row" and self.log):
                         if not state:
@@ -844,7 +887,7 @@ class KVCompressor:
                         norm_parts[j].append(norm_data.flatten())
                 # Archive streams keep v10's K,V order even when prediction starts with V.
                 if order[0] == 1 and layout[l][0]["rows"].numel():
-                    for parts in (syms, grps, rn):
+                    for parts in (syms, grps, rn, wide_parts):
                         parts[-2:] = reversed(parts[-2:])
             sym = torch.cat(syms) if syms else torch.zeros(0, dtype=torch.int16, device=dev)
             grp = torch.cat(grps) if grps else torch.zeros(0, dtype=torch.uint8, device=dev)
@@ -856,7 +899,9 @@ class KVCompressor:
                        rn=torch.cat(rn) if rn else None,
                        steps=header)
             if state:
-                obj["pred"] = (self.pred["order"], self.pred["previous"])
+                obj["pred"] = self.pred_tag
+                if any(part.numel() for part in wide_parts):
+                    obj["pred_wide"] = torch.cat(wide_parts)
             if self.tiers:
                 obj["tiers"] = (hi, lo, tier_bits)
             if columns is not None:
@@ -929,7 +974,7 @@ class KVCompressor:
         state = None
         order = (0, 1)
         if "pred" in c:
-            if not self.pred or c["pred"] != (self.pred["order"], self.pred["previous"]):
+            if not self.pred or c["pred"] != self.pred_tag:
                 raise ValueError("archive requires matching predictor assets")
             state = PredState(nbody, self._pred)
             order = tuple("KV".index(k) for k in self.pred["order"])
@@ -959,6 +1004,9 @@ class KVCompressor:
                 at += rec["nsym"]
         sym = tcoder.decode(c["rans"], torch.cat(grps)).to(dev) if at else \
             torch.zeros(0, dtype=torch.int16, device=dev)
+        if "pred_wide" in c:
+            sym = sym.long()
+            sym[sym == -32768] = c["pred_wide"].to(dev)
         cos, sin = rope_cos_sin(n, d, dev)
         hm = hadamard(d).to(dev)
         rn_at = 0
@@ -988,9 +1036,10 @@ class KVCompressor:
                 nrow = rec["rows"].numel()
                 if nrow == 0:
                     continue
-                y = torch.zeros(nrow, dv, device=dev)
+                int_symbols = state is not None and self.int_pred
+                y = torch.zeros(nrow, dv, device=dev, dtype=sym.dtype if int_symbols else torch.float32)
                 if rec["nsym"]:
-                    y[rec["cmask"]] = sym[rec["at"]:rec["at"] + rec["nsym"]].float()
+                    y[rec["cmask"]] = sym[rec["at"]:rec["at"] + rec["nsym"]].to(y.dtype)
                 d_fit = shrink[l, j].float() if isinstance(shrink, torch.Tensor) else shrink
                 if state:
                     _, y = self._pred_rows(state, l, j, y, rec, rec["cmask"], d_fit, False)

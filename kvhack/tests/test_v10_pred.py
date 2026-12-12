@@ -22,7 +22,7 @@ def serialize(obj):
 
 
 @pytest.fixture
-def case(tmp_path, monkeypatch):
+def case(tmp_path, monkeypatch, request):
     monkeypatch.setattr(v10, "TAIL", TAIL)
     monkeypatch.setattr(ref, "TAIL", TAIL)
     shape = (L, 2, H, D)
@@ -38,6 +38,10 @@ def case(tmp_path, monkeypatch):
     def sample(seed):
         g = torch.Generator().manual_seed(seed)
         kv = make_kv(N, seed=seed, l=L, h=H, d=D)
+        if getattr(request, "param", None) == "correlated":
+            trig = v10.rope_cos_sin(N, D, "cpu")
+            kv = [(v10.rope(v[0].transpose(0, 1).float(), *trig).transpose(0, 1)[None].bfloat16(), v)
+                  for _, v in kv]
         scores = {l: torch.randn(H, N, generator=g) for l in range(L)}
         selector.seen = scores.copy()
         return kv, scores, probe.selected_coefficients(kv, selector, deployed)
@@ -78,7 +82,7 @@ def test_pred_zero_archive_bytes(case, tmp_path, monkeypatch):
     assert serialize(after) == serialize(before)
 
 
-def oracle(seg, var, pred):
+def oracle(seg, var, pred, int_symbols=False):
     history, blocks, symbols, groups = {}, {}, {}, {}
     mse = torch.zeros(2, dtype=torch.double)
     scalars = torch.zeros(2, dtype=torch.long)
@@ -91,7 +95,7 @@ def oracle(seg, var, pred):
                 sources.extend((l, j, i) for i in range(h))
                 if l and pred["previous"]:
                     sources.append((l - 1, j, h))
-                p = torch.zeros_like(row.y[j])
+                p = torch.zeros_like(row.y[j], dtype=torch.float64 if int_symbols else torch.float32)
                 if sources:
                     blocks_in = []
                     for src in sources:
@@ -100,12 +104,17 @@ def oracle(seg, var, pred):
                         present = (pos[ix] == row.pos)[:, None]
                         blocks_in.extend([values[ix][:, pred["cols"][src]] * present, present.float()])
                     x = torch.cat([*blocks_in, torch.ones(len(p), 1)], dim=1)
-                    p[:, pred["cols"][key]] = x @ pred["weights"][key].float()
+                    p[:, pred["cols"][key]] = x.to(p.dtype) @ pred["weights"][key].to(p.dtype)
                 width = torch.where(row.pos < seg.length - TAIL, probe.STEPS[j], probe.STEPS[j] / 2)[:, None]
                 spread_bin = (2 * (var[key].double().sqrt() / width).log2()).round().long()
                 live = spread_bin >= -4
-                q = ((row.y[j] - p) / width).round().clamp(-32767, 32767)
-                decoded = torch.where(live, p + q * width, 0.)
+                if int_symbols:
+                    s = (row.y[j] / width).round().clamp(-32767, 32767)
+                    decoded = torch.where(live, s * width, 0.)
+                    q = s.long() - (p / width).round().long()
+                else:
+                    q = ((row.y[j] - p) / width).round().clamp(-32767, 32767)
+                    decoded = torch.where(live, p + q * width, 0.)
                 history[key] = row.pos, decoded
                 symbols[key] = q[live].short()
                 groups[key] = (spread_bin.clamp(-4, 20) + 4 + 25 * j)[live].byte()
@@ -167,19 +176,7 @@ def test_joint_codec_and_probe_match_oracle(case, tmp_path, monkeypatch, order, 
         assert metric["bits"] == pytest.approx(probe.vq.entropy_bits(hist).sum().item())
 
 
-def test_standalone_and_grid_aligned_prediction_mse(case, tmp_path):
-    paths, packed, (kv, scores, seg), var = case
-    weights = tmp_path / "weights.pt"
-    fit_pred.main([*paths, "--layers", "independent", "--out", str(weights)])
-    bundle = torch.load(weights, weights_only=True)
-    pred = bundle["variants"]["independent"]
-    # A nonzero bias of five K steps or two V steps leaves the scalar grid in place.
-    for (_, j, _), w in pred["weights"].items():
-        w.zero_()
-        w[-1] = (8., 3.)[j]
-    torch.save(bundle, weights)
-    mod = packed("isolated", ["--pred", str(weights)])
-    dst = tmp_path / "isolated"
+def standalone_roundtrip(dst, kv, scores):
     torch.save((kv, scores), dst / "input.pt")
     env = dict(os.environ, KVH_PRED="0", KVH_ASSETS="missing", PYTHONDONTWRITEBYTECODE="1")
     bootstrap = """
@@ -196,17 +193,84 @@ torch.save(codec.compress(kv, None, {}), 'archive.pt')
     subprocess.run([sys.executable, "-I", "-B", "-c", bootstrap + """
 torch.save(codec.decompress(torch.load('archive.pt', weights_only=True)), 'restored.pt')
 """], check=True, cwd=dst, env=env)
-    archive = torch.load(dst / "archive.pt", weights_only=True)
+    return torch.load(dst / "archive.pt", weights_only=True), torch.load(dst / "restored.pt", weights_only=True)
+
+
+def test_standalone_and_grid_aligned_prediction_mse(case, tmp_path):
+    paths, packed, (kv, scores, seg), var = case
+    weights = tmp_path / "weights.pt"
+    fit_pred.main([*paths, "--layers", "independent", "--out", str(weights)])
+    bundle = torch.load(weights, weights_only=True)
+    pred = bundle["variants"]["independent"]
+    # A nonzero bias of five K steps or two V steps leaves the scalar grid in place.
+    for (_, j, _), w in pred["weights"].items():
+        w.zero_()
+        w[-1] = (8., 3.)[j]
+    torch.save(bundle, weights)
+    mod = packed("isolated", ["--pred", str(weights)])
+    archive, restored = standalone_roundtrip(tmp_path / "isolated", kv, scores)
     assert archive["pred"] == ("VK", False)
     _, symbols, groups, mse = oracle(seg, var, pred)
     assert torch.equal(mod.rans_decode(archive["rans"], groups), symbols)
     control = packed("baseline", []).KVCompressor(None, None)
     plain = compress(control, kv, scores)
-    same(control.decompress(plain), torch.load(dst / "restored.pt", weights_only=True))
+    same(control.decompress(plain), restored)
     assert not torch.equal(mod.rans_decode(plain["rans"], groups), symbols)
     report = probe.measure_joint(seg, var, {})
     for j, kind in enumerate("KV"):
         assert mse[j].item() == pytest.approx(report["methods"]["baseline"][kind]["mse"], abs=1e-7)
+
+
+@pytest.mark.parametrize("case", ["correlated"], indirect=True)
+def test_int_symbols_standalone_matches_plain(case, tmp_path):
+    paths, packed, (kv, scores, seg), var = case
+    weights = tmp_path / "weights.pt"
+    fit_pred.main([*paths, "--order", "VK", "--layers", "independent", "--out", str(weights)])
+    mod = packed("integer", ["--pred", str(weights)], ["KVH_PRED=int"])
+    archive, restored = standalone_roundtrip(tmp_path / "integer", kv, scores)
+    plain = packed("plain", []).KVCompressor(None, None)
+    control = compress(plain, kv, scores)
+    expected = plain.decompress(control)
+    same(expected, restored)
+    for layer, other in zip(expected, restored):
+        for a, b in zip(layer[:2], other[:2]):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+    assert archive["pred"] == "int"
+    pred = torch.load(weights, weights_only=True)["variants"]["independent"]
+    _, residuals, groups, _ = oracle(seg, var, pred, int_symbols=True)
+    assert torch.equal(mod.rans_decode(archive["rans"], groups), residuals)
+    assert not torch.equal(mod.rans_decode(control["rans"], groups), residuals)
+    assert len(serialize(archive)) <= len(serialize(control))
+
+
+def test_int_prediction_rounds_near_half_steps():
+    key = (0, 0, 0)
+    weights = torch.tensor([[2**-12, 0, -(2**-12)], [2.5, 2.5, -2.5]], dtype=torch.float16)
+    state = v10.PredState(1, dict(cols={key: torch.arange(3)}, weights={key: weights.double()}))
+    features = torch.tensor([[2**-12, 1.]])
+    r = state.predict_symbols(key, features, torch.empty(1, 3), torch.ones(1))
+    assert r.tolist() == [[3, 2, -3]]
+
+
+def test_int_wide_escapes_and_plain_settings(case, tmp_path):
+    paths, packed, (kv, scores, _), _ = case
+    weights = tmp_path / "weights.pt"
+    fit_pred.main([*paths, "--layers", "independent", "--out", str(weights)])
+    bundle = torch.load(weights, weights_only=True)
+    for (_, j, _), w in bundle["variants"]["independent"]["weights"].items():
+        w[-1] = (60000., -60000.)[j]
+    torch.save(bundle, weights)
+    for settings in (["KVH_STEP_K=0.010049", "KVH_TAILSTEP=.49996"],
+                     ["KVH_ROWNORM=1", "KVH_NORM_K=row", "KVH_NORM_V=head", "KVH_TIERS=.3:.8:1.4",
+                      "KVH_RND=.3", "KVH_SHRINK=auto"]):
+        plain = packed("plain", [], settings).KVCompressor(None, None)
+        pred = packed("integer", ["--pred", str(weights)], [*settings, "KVH_PRED=int"]).KVCompressor(None, None)
+        control, archive = (compress(codec, kv, scores) for codec in (plain, pred))
+        assert (archive["pred_wide"] > 32767).any() and (archive["pred_wide"] < -32768).any()
+        assert (archive["rans"]["esc"] == -32768).any()
+        same({k: v for k, v in control.items() if k != "rans"},
+             {k: v for k, v in archive.items() if k not in ("rans", "pred", "pred_wide")})
+        same(plain.decompress(control), pred.decompress(archive))
 
 
 def test_joint_gate_scores_whole_orders():

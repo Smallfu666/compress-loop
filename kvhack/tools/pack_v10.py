@@ -178,7 +178,8 @@ def main(argv=None):
     if vals.pop("KVH_LOG", "") != "":
         print("KVH_LOG is fixed to the empty string in the packed file", file=sys.stderr)
     vals.pop("KVH_DUMP", None)
-    if vals.get("KVH_PRED", str(int(bool(a.pred)))) != str(int(bool(a.pred))):
+    pred_mode = vals.get("KVH_PRED", "1" if a.pred else "0")
+    if pred_mode not in (("1", "int") if a.pred else ("0",)):
         raise SystemExit("KVH_PRED must agree with --pred")
     if a.pred_previous_layer and not a.pred:
         raise SystemExit("--pred-previous-layer requires --pred")
@@ -198,7 +199,9 @@ def main(argv=None):
     assets = dict(w=kv["w"], b=kv["b"], q=q, scale=scale, var=var.float(), unit=a.unit)
     if a.pred:
         assets["pred"] = load_pred(a, var)
-        vals["KVH_PRED"] = "1"
+        if pred_mode == "int" and (assets["pred"]["order"] != "VK" or assets["pred"]["previous"]):
+            raise SystemExit("KVH_PRED=int requires VK independent predictor weights")
+        vals["KVH_PRED"] = pred_mode
     if a.sens:
         mult = torch.load(a.sens, map_location="cpu", weights_only=True).get("mult")
         if not isinstance(mult, torch.Tensor) or mult.shape != (q.shape[0], 2) or mult.is_complex():
