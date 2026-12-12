@@ -1,0 +1,36 @@
+{
+ "n": 1600,
+ "arms": {
+  "kvzap": {
+   "kept_frac": 0.1222,
+   "archive_tensor_bytes": 4028105,
+   "body_rows_per_cell_min": 128,
+   "body_rows_per_cell_max": 1596,
+   "compress_py": "out/r5a_kvzap/compress.py",
+   "predicted_16k_rows": 566093,
+   "predicted_16k_kept_frac": 0.11997
+  },
+  "uni": {
+   "kept_frac": 0.18625,
+   "archive_tensor_bytes": 5419593,
+   "body_rows_per_cell_min": 294,
+   "body_rows_per_cell_max": 294,
+   "compress_py": "out/r5a_uni/compress.py",
+   "predicted_16k_rows": 566208,
+   "predicted_16k_kept_frac": 0.12,
+   "jaccard_vs_control": 0.3848
+  },
+  "mm": {
+   "kept_frac": 0.18623,
+   "archive_tensor_bytes": 5372553,
+   "body_rows_per_cell_min": 135,
+   "body_rows_per_cell_max": 778,
+   "compress_py": "out/r5a_mm/compress.py",
+   "predicted_16k_rows": 566067,
+   "predicted_16k_kept_frac": 0.11997,
+   "jaccard_vs_control": 0.3973
+  }
+ },
+ "jaccard_uni_vs_mm": 0.7418,
+ "verdict": "all arms round-trip, are byte-neutral to 0.2%, carry the baked table exactly, keep different rows"
+}
