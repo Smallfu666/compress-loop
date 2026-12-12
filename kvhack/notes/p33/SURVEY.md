@@ -51,3 +51,31 @@
 - P30 比較修復前後的同一組保留位，P31 直接近似被捨棄的注意力總量。兩者分開做完整量化和生成。
 - P32 先移除精確重複的片語，再建立較短的完整前綴。來源不重複時自動略過。僅在有重複的資料上省空間。
 - P33 把新研究帶到 eviction 決策。先測 7% 和 11% 保留率，在 64 個來源位置計算每一列能挽回的輸出誤差，於最後 32 個未參與擬合的位置檢查。重要性、整體復原誤差和實際回答分數必須分開。
+
+## 補查 eviction、語意保留與系統會議
+
+12 月 13 日加查。下列判斷依據會議論文集或官方議程摘要。部分完整方法要求持續更新、訓練模型或存放額外資料，因此表中列出的可測變體與原論文分開。沒有核實完整論文的實驗細節時，不採用其倍率來估算競賽分數。
+
+| 研究 | 論文的機制 | 本賽制下的用途或限制 |
+|---|---|---|
+| [EpiCache，ICML 2026](https://icml.cc/virtual/2026/poster/65405) · [ShotKV，同屆](https://icml.cc/virtual/2026/poster/66656) | 按話題分段，或成組保留範例的語意結構 | [P37](https://github.com/Smallfu666/compress-loop/issues/139) 比較固定分段與按語意切分，先保障每段最低列數。沒有假設原文自帶範例標記或已知未來問題。 |
+| [ProtoKV，ICLR 2026](https://iclr.cc/virtual/2026/poster/10007780) | 區分受位置影響的鍵與局部偏離的語意錨點，建立原型後分群 | P37 改看相鄰區塊的表徵變化，只決定邊界，避免讓替代向量抹去數字和名字的差異。 |
+| [BeaconKV，ICML 2026](https://icml.cc/virtual/2026/poster/62942) · [InfiniPot，EMNLP 2024](https://aclanthology.org/2024.emnlp-main.897/) | 用代表性查詢估計重新讀取，或在持續壓縮下辨識有用的新資訊 | 只從原文建立短提示，與完整重播、只看末尾及純 KVzap 同題比較。要另留沒有用來構造提示的段落測試。 |
+| [NACL，ACL 2024](https://aclanthology.org/2024.acl-long.428/) | 代理 token 與隨機保留，降低單一注意力統計的偏差 | 可當分段保障的等量隨機對照。要固定種子，並報不同種子的結果。 |
+| [HeadKV，ICLR 2025](https://proceedings.iclr.cc/paper_files/paper/2025/hash/f649556471416b35e60ae0de7c1e3619-Abstract-Conference.html) · [RLKV，ICML 2026](https://icml.cc/virtual/2026/poster/62599) | 由檢索、推理或生成結果測每個頭的重要性 | 可用獨立的公開校準文字訓練輕量配額表。生成控制頭和檢索頭可能不同，不能只校準單鍵查找。 |
+| [LAVa，Findings EMNLP 2025](https://aclanthology.org/2025.findings-emnlp.737/) · [OBCache，ICML 2026](https://icml.cc/virtual/2026/poster/62607) | 以注意力輸出的影響來配置預算，或估計單獨剪 K、V 與成對剪枝的擾動 | 先區分 #71 已用的投影 V、#135 從稀疏核心補回一列和從完整模型去掉一列。多列一起移除時各自的收益不一定可相加。 |
+| [Tactic，ICLR 2026](https://iclr.cc/virtual/2026/poster/10006989) · [HARD-KV，ICML 2026](https://icml.cc/virtual/2026/poster/64774) | 以總注意力覆蓋率決定數量，校準不同頭的分數尺度 | 可在壓縮時一次性估計，若跨頭重分配需加入固定總量對照。還原後不能針對新查詢升降級。 |
+| [鍵的 L2 範數，EMNLP 2024](https://aclanthology.org/2024.emnlp-main.1027/) | 在所測模型上，小範數鍵有較高注意力的傾向 | Qwen3 使用 QK normalization。應先檢查其分辨能力，直接按範數選列的外推風險高。 |
+| [TRIM-KV，ICLR 2026](https://iclr.cc/virtual/2026/poster/10007269) · [ForesightKV，ICML 2026](https://icml.cc/virtual/2026/poster/60486) | 學習每個頭的記憶衰減，或蒸餾未來注意力並以生成損失改善決策 | 只能在獨立資料訓練，線上不能見到未來。#136 是單份文件的遮罩梯度，五份資料只改善三份，峰值 30.78 GiB，不能當成這兩篇論文的驗證。 |
+| [CaM，ICML 2024](https://proceedings.mlr.press/v235/zhang24n.html) · [D₂O，ICLR 2025](https://proceedings.iclr.cc/paper_files/paper/2025/hash/d862f7f5445255090de13b825b880d59-Abstract-Conference.html) · [KeepKV，AAAI 2026](https://ojs.aaai.org/index.php/AAAI/article/view/40611) | 將被丟棄的資訊合併進存活列，或記錄合併次數以補償注意力 | #134 已有相似列合併。無法新增 attention bias 介面。#132 把重數寫入封裝並展開等價副本，第二組 P94.44，未達標。 |
+| [IndexMem，ICML 2026](https://icml.cc/virtual/2026/poster/63943) · [RESA，ICLR 2026](https://iclr.cc/virtual/2026/poster/10007738) | 將捨棄列的資訊保存在可更新的記憶，或把低秩先驗融入稀疏輸出 | 這裡必須將補償寫成一般 K、V。不能在解碼步驟額外呼叫記憶模組。 |
+| [FreqKV，ICLR 2026](https://iclr.cc/virtual/2026/poster/10006748) · [Layer-Condensed KV，ACL 2024](https://aclanthology.org/2024.acl-long.602/) | 頻域壓縮或只產生部分層的快取 | 頻域近似可能丟掉短暫的關鍵字，需看多鍵檢索。直接改各層的讀取架構不符合還原介面。 |
+| [PatternKV，ICML 2026](https://icml.cc/virtual/2026/poster/61551) · [DecoQuant，ACL 2024](https://aclanthology.org/2024.acl-long.133/) · [Kitty，MLSys 2026](https://proceedings.mlsys.org/paper_files/paper/2026/hash/e4d8d1b5120be349d3fff8878650cf45-Abstract-Conference.html) | 對齊原型再量化殘差、分離小張量離群值或動態增加敏感通道精度 | 若只編少量保留列，每個頭的動態表或高精度通道索引可能太貴。應連表格一起比較實際 bytes，另計離群通道的誤差。 |
+| [FlexiCache，MLSys 2026](https://proceedings.mlsys.org/paper_files/paper/2026/hash/94bcb01789fccf15afe2764d8fe0f40e-Abstract-Conference.html) · [RaBitQCache，ICML 2026](https://icml.cc/virtual/2026/poster/60504) | 按時間穩定性辨別各頭，或用旋轉二元量化做快速檢索 | 可移植穩定性量測或低成本估分。後續依查詢載入完整 KV 的部分不能使用。 |
+| [IceCache，ICLR 2026](https://iclr.cc/virtual/2026/poster/10006569) · [OPKV，MLSys 2026](https://proceedings.mlsys.org/paper_files/paper/2026/hash/71381211d0abef73ed1887b83c4547b1-Abstract-Conference.html) · [ECHO，OSDI 2026](https://www.usenix.org/conference/osdi26/presentation/liu-guangda) · [DirectKV，同屆](https://www.usenix.org/conference/osdi26/presentation/luo) | 主機記憶體卸載、分頁、重新讀入和預取 | 比賽將壓縮程序關閉後再還原。外部完整資料不能留存，節省的 GPU 記憶體不能當作序列化倍率。 |
+| [CacheSlide，FAST 2026](https://www.usenix.org/conference/fast26/presentation/liu-yang) · [DroidSpeak，NSDI 2026](https://www.usenix.org/conference/nsdi26/presentation/liu-yuhan) | 跨位置或跨微調模型的快取重用 | 本賽制不能跨題共用文件資訊。#133 的單文件完全重複刪除也只有少數題目受益。 |
+| [長文壓縮比較，Findings EMNLP 2024](https://aclanthology.org/2024.findings-emnlp.266/) · [系統效率比較，MLSys 2025](https://proceedings.mlsys.org/paper_files/paper/2025/hash/26289c647c6828e862e271ca3c490486-Abstract-Conference.html) | 跨任務評量及實際服務成本 | #138 單獨揭露完整模型分母、失分題數和輔助分數。正式 P 與本地代理測試分列，單件最慢時間和記憶體也要回報。 |
+
+### 目前證據的限制
+
+兩輪公開測試裡，完整模型在多輪和長文分組的標準子字串得分均為零。第一輪高 P 不足以支持新候選，例子是 [#131](https://github.com/Smallfu666/compress-loop/issues/131) 保留 17% 的修復版，兩組 P109.09、P100，正式 #1110 為 83.13×、P89.76。下一輪優先補上這些分組，另看所有候選是否保住原本已答對的題目。上列會議清單沒有涵蓋所有年份及 workshop，系統會議按相關題名與摘要篩選。
