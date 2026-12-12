@@ -116,13 +116,13 @@ def probe(model, tok, text, n, stride, w, b, out_path, label, keeps):
     def observe(li, hidden, q, k, v):
         h = hidden[0]
         S[li] = F.linear(h, w[li].to(h.dtype), b[li].to(h.dtype)).float().T.contiguous().cpu()  # [hk, n]
-        kt = k[0].permute(1, 2, 0).float()  # [hk, d, n]
-        qs = q[0, ::stride]                 # [nq, hq, d]
+        kt = k[0].permute(0, 2, 1).float()  # [hk, d, n]  (q, k arrive as [B, H, S, D])
+        qs = q[0].permute(1, 0, 2)[::stride]  # [nq, hq, d]
         mass = torch.zeros(hk, n, dtype=torch.float32, device="cuda")
         for s in range(0, nq, chunk):
             qc = qs[s:s + chunk].reshape(-1, hk, g, d).permute(1, 2, 0, 3).float()  # [hk, g, c, d]
             c = qc.shape[2]
-            lg = torch.matmul(qc, kt) * (d ** -0.5)                                 # [hk, g, c, n]
+            lg = torch.matmul(qc, kt[:, None]) * (d ** -0.5)                                 # [hk, g, c, n]
             qi = qidx[s:s + chunk][:, None]
             lg.masked_fill_(torch.arange(n, device="cuda")[None, :] > qi, float("-inf"))
             mass += lg.softmax(-1).sum(dim=(1, 2))
