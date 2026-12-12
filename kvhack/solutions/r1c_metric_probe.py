@@ -380,6 +380,43 @@ def to_cpu_float32(x):
     return torch.as_tensor(x).detach().to(device="cpu", dtype=torch.float32)
 
 
+def plain(value):
+    """Metadata leaves as plain Python, so `torch.load(weights_only=True)` never needs a custom global.
+
+    `torch.__version__` is a `TorchVersion`, a str subclass, and a str subclass pickles as a GLOBAL reference that
+    the weights-only unpickler refuses (`GLOBAL torch.torch_version.TorchVersion` is not in its allowlist).  The
+    same holds for any other custom object that reached a provenance field.  Every leaf here becomes a plain
+    str/int/float/bool/None (or a list/dict of them), which is what the validated loader accepts and what
+    `json.dumps` writes without help.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return str(value)  # a str subclass, including TorchVersion, becomes exactly str
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    if torch.is_tensor(value):
+        return value if value.numel() != 1 else plain(value.item())
+    if isinstance(value, dict):
+        return {plain(k): plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(v) for v in value]
+    item = getattr(value, "item", None)  # numpy scalars and similar
+    if callable(item):
+        try:
+            return plain(item())
+        except (TypeError, ValueError):
+            pass
+    return str(value)  # an unknown object becomes a string, never a pickled class reference
+
+
+def plain_store(store):
+    """The saved dict: tensors kept by identity, every metadata leaf made plain."""
+    return {key: (value if torch.is_tensor(value) else plain(value)) for key, value in store.items()}
+
+
 def metric_store(sigmas, mvs, provenance, kv_heads, head_dim, q_heads, accumulate):
     """The tensors plus the coordinates they live on.  Everything else belongs in output.json."""
     if q_heads % kv_heads:
@@ -406,7 +443,7 @@ def metric_store(sigmas, mvs, provenance, kv_heads, head_dim, q_heads, accumulat
                  m_v_semantics=M_V_SEMANTICS, dtypes=dtypes, shapes=shapes, accumulate=dict(accumulate),
                  official_asset=False, provenance=dict(provenance))
     store["sha256"] = {key: tensor_sha256(store[key]) for key in ("sigma_q", "m_v", "trace_mv_sigma")}
-    return store
+    return plain_store(store)
 
 
 def _check_out_path(outdir):
@@ -481,6 +518,7 @@ def write_artifacts(store, outdir, resources):
     metric, manifest_path = outdir / "metric.pt", outdir / "output.json"
     tmp = outdir / ".metric.pt.tmp"
     try:
+        store = plain_store(store)  # belt: a caller-built store is sanitised too
         torch.save(store, tmp)
         os.replace(tmp, metric)
         reloaded = torch.load(metric, map_location="cpu", weights_only=True)
@@ -682,7 +720,7 @@ def main(argv=None):
                       weights_hashed=False,
                       verification=verified, geometry=geo,
                       accumulate=dict(dtype="float64", chunk_tokens=CHUNK),
-                      libraries=dict(torch=torch.__version__, transformers=transformers.__version__))
+                      libraries=dict(torch=str(torch.__version__), transformers=str(transformers.__version__)))
     store = metric_store(sigmas, mvs, provenance=provenance, kv_heads=geo["kv_heads"], head_dim=geo["head_dim"],
                          q_heads=geo["q_heads"], accumulate=dict(dtype="float64", chunk_tokens=CHUNK))
     gpus = torch.cuda.device_count() if dev.type == "cuda" else 0

@@ -75,6 +75,15 @@ contains none of `question`, `answer`, `prediction`, `per-item`, `per_example`, 
 `metric_store()` puts every emitted tensor through `to_cpu_float32()` (`.detach().to(device="cpu",
 dtype=torch.float32)`), so the artifact is CPU float32 whatever the collector produced.
 
+**Serialization:** every non-tensor leaf goes through `plain()` into a plain `str`/`int`/`float`/`bool`/`None`
+(list/dict of them), so the saved dict needs no custom global. The first H200 pull failed on exactly this:
+`provenance["libraries"]["torch"]` held `torch.__version__`, a `TorchVersion` str subclass, and
+`torch.load(weights_only=True)` refuses `GLOBAL torch.torch_version.TorchVersion`. The write-side reload did not
+catch it because the weights-only allowlist is torch-version dependent - which is the reason the artifact must be
+loader-independent rather than trusted because one node's loader accepted it. `libraries` now stores `str(...)` at
+the source, `plain_store()` sanitises at the store boundary, and a regression test reloads the written pair with
+`weights_only=True` explicitly, from the literal path, and checks the manifest hash and per-tensor linkage.
+
 `--out` is used exactly as typed and recorded verbatim as `output_dir`. A path holding an unexpanded `$VAR` or `~`
 is refused at plan time with a clear message, and `assets` is refused in **any** component of the path, not just the
 basename. The controller can verify a pulled directory without a model:
@@ -142,7 +151,7 @@ the run is a `measurement_failure`, not a metric.
 ## Test evidence (CPU, no model, no dataset, no GPU)
 
 ```
-uv run --frozen python -m pytest kvhack/tests/test_r1c_metric_probe.py -q   # 60 passed, ~1 s
+uv run --frozen python -m pytest kvhack/tests/test_r1c_metric_probe.py -q   # 63 passed, ~1 s
 ```
 
 References are independent (float64 loops, an index-by-index `rotate_half`, an explicit column slice, a
@@ -161,6 +170,7 @@ Each new guard was shown to fail before it passed, by reverting the implementati
 | no unexpanded-`$VAR` guard | `test_write_artifacts_refuses_an_unexpanded_variable_path` (and it recreates the incident directory) |
 | no cleanup when the manifest write fails | `test_manifest_failure_removes_the_fresh_metric` |
 | `verify_artifacts` without the per-tensor hash check | `test_verify_artifacts_fails_closed_on_a_stale_or_absent_pair` |
+| no plain-leaf sanitising (`TorchVersion` kept) | `test_weights_only_reload_with_runtime_version_objects` |
 | interleaved instead of contiguous GQA grouping | `test_sigma_q_uses_contiguous_gqa_groups`, `test_sigma_q_heads_do_not_crosstalk` |
 | RoPE skipped in `post_rope` | three `post_rope` tests |
 

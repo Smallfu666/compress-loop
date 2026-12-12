@@ -718,6 +718,80 @@ def test_verify_artifacts_fails_closed_on_a_stale_or_absent_pair(tmp_path, tmp_p
         probe.verify_artifacts(tampered)
 
 
+def test_the_runtime_version_object_is_what_broke_the_pull(tmp_path):
+    """Documents the H200 failure: a raw torch.__version__ is refused by the validated loader."""
+    raw = tmp_path / "raw.pt"
+    torch.save({"libraries": {"torch": torch.__version__}}, raw)
+    with pytest.raises(Exception, match="Weights only load failed"):
+        torch.load(raw, map_location="cpu", weights_only=True)
+    fixed = tmp_path / "fixed.pt"
+    torch.save({"libraries": {"torch": probe.plain(torch.__version__)}}, fixed)
+    loaded = torch.load(fixed, map_location="cpu", weights_only=True)
+    assert type(loaded["libraries"]["torch"]) is str
+    assert loaded["libraries"]["torch"] == str(torch.__version__)
+
+
+def test_weights_only_reload_with_runtime_version_objects(tmp_path):
+    """The artifact must not depend on the pull-side loader's allowlist: reload it with weights_only=True."""
+    class Marker(str):
+        pass
+
+    class Opaque:
+        def __repr__(self):
+            return "Opaque()"
+
+    prov = dict(model=probe.MODEL, model_revision=probe.MODEL_REVISION, dataset=probe.DATASET,
+                dataset_revision=probe.DATASET_REVISION, config=probe.DATA_CONFIG, split=probe.DATA_SPLIT,
+                data_file=probe.DATA_FILE, output_dir=str(tmp_path), m_v_semantics=probe.M_V_SEMANTICS,
+                data_file_sha256="0" * 64, text_column=probe.TEXT_COLUMN, seed=0, segments=1, tokens=8,
+                segment_sha256=["a" * 64], config_sha256="1" * 64,
+                weight_files=[{"name": "model-00001-of-00004.safetensors", "bytes": 4_999_000_000}],
+                weights_hashed=False,
+                verification=dict(layers=36, tokens=64, max_abs_diff=0.0125, atol=probe.ATTN_ATOL),
+                geometry=dict(layers=36, q_heads=32, kv_heads=8, head_dim=128, hidden=4096),
+                accumulate=dict(dtype="float64", chunk_tokens=2048),
+                libraries=dict(torch=torch.__version__, transformers=Marker("5.26.0"), note=Opaque()))
+    store = probe.metric_store([torch.rand(2, 3, 3)] * 2, [torch.eye(3).repeat(2, 1, 1)] * 2, provenance=prov,
+                               kv_heads=2, head_dim=3, q_heads=4, accumulate={})
+    libs = store["provenance"]["libraries"]
+    assert type(libs["torch"]) is str and type(libs["transformers"]) is str and type(libs["note"]) is str
+    assert libs["torch"] == str(torch.__version__) and libs["transformers"] == "5.26.0"
+    assert all(type(c["kv_head"]) is int and all(type(h) is int for h in c["query_heads"])
+               for c in store["coords"])
+    assert all(type(n) is int for n in store["shapes"]["sigma_q"])
+    assert type(store["provenance"]["weight_files"][0]["bytes"]) is int
+
+    probe.write_artifacts(store, tmp_path, resources=dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0))
+    loaded = torch.load(tmp_path / "metric.pt", map_location="cpu", weights_only=True)  # the pull-side load
+    assert type(loaded["provenance"]["libraries"]["torch"]) is str
+    assert loaded["sigma_q"].device.type == "cpu" and loaded["sigma_q"].dtype == torch.float32
+    manifest = json.loads((tmp_path / "output.json").read_text())
+    assert manifest["output_dir"] == str(tmp_path)
+    assert manifest["sha256"]["metric_pt"] == probe.file_sha256(tmp_path / "metric.pt")
+    for key in ("sigma_q", "m_v", "trace_mv_sigma"):
+        assert manifest["sha256"][key] == probe.tensor_sha256(loaded[key]), key
+    assert probe.verify_artifacts(tmp_path)["metric_pt_sha256"] == manifest["sha256"]["metric_pt"]
+
+
+def test_no_metadata_leaf_needs_a_pickled_class():
+    """Every non-tensor value in the store is a plain Python scalar or container of them."""
+    def walk(value, where):
+        if torch.is_tensor(value):
+            return
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(k, where + ".<key>")
+                walk(v, f"{where}.{k}")
+            return
+        if isinstance(value, list):
+            for i, v in enumerate(value):
+                walk(v, f"{where}[{i}]")
+            return
+        assert value is None or type(value) in (bool, int, float, str), f"{where} is {type(value).__name__}"
+
+    walk(fake_store(), "store")
+
+
 def test_verify_only_cli_reloads_on_cpu(tmp_path, capsys):
     probe.write_artifacts(fake_store(), tmp_path, resources=dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0))
     assert probe.main(["--out", str(tmp_path), "--verify-only"]) == 0
