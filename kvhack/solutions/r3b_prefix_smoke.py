@@ -53,7 +53,7 @@ def assert_parent_config(comp, model):
         raise ValueError(f"parent base configuration changed: {bad}")
 
 
-def assert_real_kvh_registration():
+def assert_real_kvh_registration(harness):
     """The local synthetic test's skip is not accepted as a live registration check."""
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     if "kvh" not in ALL_ATTENTION_FUNCTIONS.valid_keys():
@@ -139,7 +139,7 @@ def run_checks(*, cap, kv, parent_decode, base_assets, model, harness, outdir):
     t0 = time.monotonic()
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    assert_real_kvh_registration()
+    assert_real_kvh_registration(harness)
     L = len(cap["X_sel"])
     if L != 36 or len(kv) != 36 or len(parent_decode) != 36:
         raise ValueError("the one-prefix smoke requires exactly 36 complete parent/capture layers")

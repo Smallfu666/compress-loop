@@ -246,6 +246,24 @@ class TestReplayScoring(unittest.TestCase):
 
 
 class TestPrefixOnlySmoke(unittest.TestCase):
+    def test_registration_uses_supplied_harness_and_callable(self):
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import patch
+        import r3b_prefix_smoke as checking
+        marker = lambda *args, **kwargs: None
+        registry = SimpleNamespace(valid_keys=lambda: ["kvh"], get=lambda key: marker)
+        root = ModuleType("transformers")
+        modeling = ModuleType("transformers.modeling_utils")
+        modeling.ALL_ATTENTION_FUNCTIONS = registry
+        root.modeling_utils = modeling
+        fake_harness = SimpleNamespace(kvh_attention=marker)
+        with patch.dict(sys.modules, {"transformers.modeling_utils": modeling,
+                                      "transformers": root}):
+            checking.assert_real_kvh_registration(fake_harness)
+            registry.get = lambda key: (lambda *args, **kwargs: None)
+            with self.assertRaises(RuntimeError):
+                checking.assert_real_kvh_registration(fake_harness)
+
     def test_archive_contract_counts_real_freq_values_not_groups(self):
         import io
         import tcoder
