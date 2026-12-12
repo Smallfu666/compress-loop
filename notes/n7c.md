@@ -74,6 +74,38 @@ committed identity baselines, and no item's answer is inspected.
 Measured last round at 34.4 GPU-s per item across all 34 cells: 12 items ≈ 6.9 SU plus ~60 s model load.
 One submit, `--time 00:08:00`, worst case 8.0 SU.
 
-## Result
+## Result — NO VERDICT. The control falsified the endpoint.
 
-Filled in after the run; nothing above was edited. See `reports/n7c.json`.
+`reports/n7c.json`. The decision line above was not edited.
+
+Job 1023401, COMPLETED, 261 s = **4.35 SU of the 8 SU cap**. Pipeline verified end to end. Two things
+stopped the matrix being a measurement, and only the second one matters.
+
+**1. Five items, not twelve.** The item count was extrapolated from a probe as `t_probe × 34 × 0.9`, but the
+probe measures prefill + one cell and the prefill happens once per item, not once per cell. It asked for 5.
+Fixed (the driver now targets `--items` and stops on the per-item budget check). The deeper fact is that
+**12 items does not fit 8 SU anyway**: at the measured 35.8 GPU-s per item, 12 items is 430 s of work plus
+~60 s of model load = 490 s against a 480 s cap. Ten or eleven items is the real capacity.
+
+**2. The endpoint is wrong, and its own control says so.** `all8_bits2` — the most damaging cell by
+construction — came out **better than the untouched cache**: dP −68.8, d_lp 1.399 with SE 0.910. And **17 of
+the 32** single-group cells show the degradation *raising* the gold-answer probability, by up to 2.6 nats.
+The group-mean d_lp spans −0.79 to +0.66 nats against a per-item SE of ~0.91: the entire spread is inside
+one standard error at n=5.
+
+The reading is not "add items". Teacher-forced likelihood of a fixed reference answer is **not monotone in
+model quality** on LongBench — a degraded cache can put more probability on an arbitrary specific
+continuation. Aggregating differently does not fix it (sum-of-exp is a one-item statistic here because
+exp(lp) spans 2.2e-3 to 8.3e-5; the per-item relative loss is unbounded below). The endpoint has to be a
+**decision**, not a likelihood: greedy generation and the harness's own score, or at minimum a per-item
+margin between the gold answer and the best competing answer at the same forward pass.
+
+So the 8-SU shortcut that was supposed to replace the 184 SU generation run **does not exist in this form**.
+The measured price of a valid answer, with generation: 12 items × 34 cells ≈ **26.6 SU**, 26 items ≈
+**71 SU**, the instructed 33-pass × 65-item design **184 SU**.
+
+The interaction machinery is verified on four synthetic matrices with known answers (big spread with
+identical ranking → PROMISING 8.0× and 1 ordering; flat → DEAD; **rotation → DEAD on magnitude but 4
+orderings, min Kendall tau −0.667, conflict flagged**; control weaker than single groups → INVALID). It will
+produce the number the moment the endpoint is a decision. The orderings in `out/n7c.json` today are computed
+from the falsified endpoint and mean nothing.

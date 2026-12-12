@@ -1,0 +1,67 @@
+{
+ "question": "do different KV head groups need different compressors?",
+ "round": "N7c: 12 items, 34 cells, 8 SU",
+ "verdict": {
+  "primary": "NO VERDICT",
+  "reason": "the positive control falsifies the endpoint: the all-groups degradation, which must be the most damaging cell, came out BETTER than the untouched cache (dP -68.8, d_lp 1.399 SE 0.910). An endpoint that ranks maximal damage above no damage cannot rank eight groups.",
+  "specialisation": "not computable from an invalid endpoint",
+  "rule": "max/min dP > 3x and control beyond noise -> PROMISING; 1.5-3x UNCLEAR; < 1.5x DEAD (not reached)"
+ },
+ "pipeline": {
+  "status": "verified",
+  "selftest": "passes locally via the repo's CPU torch lockfile (uv run --frozen), before any submit: shapes (1,8,n,128) preserved, other 7 groups bit-identical, finiteness, window25 restricts only the named group and keeps the recent 25%, bits2 <=4 levels per row, lowrank8 rank <=8, recon recovers a group that is a linear mix of the others",
+  "analysis_selftest": "passes on four synthetic matrices with known answers: big spread with identical ranking -> PROMISING 8.0x / 1 ordering; flat -> DEAD; rotation -> DEAD on magnitude but 4 orderings, min Kendall tau -0.667, conflict flagged; control weaker than single groups -> INVALID",
+  "job": {
+   "id": 1023401,
+   "state": "COMPLETED",
+   "elapsed_s": 261,
+   "su": 4.35,
+   "cells": 34,
+   "items_completed": 5
+  },
+  "raw": "out/n7b_cells/ (34 files, one per cell, 5 items each, rectangular)"
+ },
+ "why_only_5_of_12_items": {
+  "bug": "the item count was extrapolated from a probe as t_probe * 34 * 0.9, but the probe measures prefill + one cell and the prefill happens once per item, not once per cell. It asked for 5.",
+  "fixed_in": "this commit; the driver now targets --items and stops on the per-item budget check",
+  "deeper_fact": "even sized correctly, 12 items at the measured 35.8 GPU-s per item is 430 s of work plus ~60 s of model load = 490 s, which is the whole 480 s cap with nothing left. 12 items does not fit 8 SU. 10-11 items does."
+ },
+ "endpoint_falsified": {
+  "what_it_was": "dP = percent loss in the model's probability of the gold answer, from the mean log-prob of its first <=8 tokens under the degraded prefill cache",
+  "evidence": [
+   "the all-groups 2-bit control, the most damaging cell, scored dP -68.8 (negative = better than identity) with dP_se 156.1",
+   "17 of 32 single-group cells show the degradation RAISING the gold-answer probability, by up to 2.6 nats",
+   "exp(lp) spans 2.2e-3 to 8.3e-5 across items, so any sum-of-exp aggregate is a one-item statistic; the per-item relative loss is unbounded below when a cell beats identity",
+   "group-mean d_lp ranges -0.79 to +0.66 nats against a per-item SE of ~0.91, i.e. the entire group spread is inside one standard error at n=5"
+  ],
+  "reading": "teacher-forced likelihood of a fixed reference answer is not monotone in model quality on LongBench: a degraded cache can assign a higher probability to an arbitrary specific continuation. This is not a bug to fix with a better aggregator; it is the wrong quantity. The shortcut that was going to buy this measurement for 8 SU instead of 184 SU does not exist in this form.",
+  "consequence": "the endpoint must be a decision, not a likelihood: greedy generation and the harness's own score, or at minimum a per-item margin between the gold answer and the best competing answer computed at the same forward pass"
+ },
+ "what_a_valid_answer_costs": {
+  "measured_gpu_s_per_item_all_34_cells": 35.8,
+  "with_generation_12_items_34_cells_su": 26.6,
+  "with_generation_26_items_34_cells_su": 71.0,
+  "instructed_33_passes_65_items_su": 184.1,
+  "note": "generation on LongBench dev costs ~3.9 GPU-s per item per cell; the teacher-forced version was 35.8 GPU-s per item for all 34 cells"
+ },
+ "spend": {
+  "this_round_gpu_s": 261,
+  "this_round_su": 4.35,
+  "cap_su": 8,
+  "remaining_su": 3.65,
+  "note": "3.65 SU left is ~4 more items, which cannot fix an endpoint problem"
+ },
+ "interaction_status": {
+  "computed": true,
+  "valid": false,
+  "note": "the 7 distinct orderings and min Kendall tau -1.0 in out/n7c.json are computed from the falsified endpoint and mean nothing. The machinery is verified on synthetic data and will produce the number as soon as the endpoint is fixed.",
+  "why_it_still_matters": "a pure rotation -- every group equally fragile but to a different degradation -- gives a magnitude ratio of 1 and reads DEAD while being the exact evidence a heterogeneous codec needs. The synthetic case C confirms the report now flags that conflict instead of hiding it."
+ },
+ "artefacts": {
+  "prereg": "notes/n7c.md (decision line written before the run, unchanged)",
+  "interventions": "kvhack/solutions/n7b.py",
+  "driver": "kvhack/tools/n7b_run.py",
+  "raw": "out/n7b_cells/",
+  "report": "reports/n7c.json"
+ }
+}

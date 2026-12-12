@@ -260,13 +260,11 @@ def run_cells(rows, budget_s, a_items=12, gold_tokens=GOLD_TOKENS):
     torch.cuda.empty_cache()
     log(f"probe: prefill+one cell on one item = {t_probe:.2f}s ({n0} tokens)")
 
-    n_cells = len(CELLS)
-    # Model load is already spent; price the remaining cells from the probe, holding n fixed for all cells.
-    load_s = 0.0
-    per_item_all_cells = t_probe * n_cells * 0.9  # tail passes are cheaper than the prefill+first cell
-    left = budget_s - (time.time() - t_start)
-    n_items = max(1, min(len(rows), a_items, int(left / max(1e-6, per_item_all_cells))))
-    log(f"n_items per cell = {n_items} (budget {left:.0f}s left of {budget_s:.0f}s)")
+    # Target a_items and let the per-item budget check stop it. Do NOT extrapolate from the probe: the probe
+    # measures prefill + one cell, and multiplying that by 34 assumes the prefill repeats -- it does not, and
+    # the old estimate asked for 5 items when 12 fitted. Cells are the inner loop, so any break is in lockstep.
+    n_items = min(len(rows), a_items)
+    log(f"target {n_items} items per cell (budget {budget_s:.0f}s)")
 
     per_cell = {cell_key(n, h): 0.0 for n, h in CELLS}
     handles = {cell_key(n, h): open(cell_path(n, h), "w") for n, h in CELLS}
@@ -349,8 +347,13 @@ def summary():
         m = {r["id"]: r for r in rows}
         if len(m) != n:
             raise SystemExit(f"cell has {len(m)} of {n} items: the matrix is not rectangular")
+        # Per-item relative loss, averaged. NOT the sum-of-exp leaderboard form: exp(lp) spans orders of
+        # magnitude across items, so that sum is dominated by whichever item has the least negative lp and
+        # dP degenerates into a one-item statistic (it read -190% on 5 items).
+        per_item = [100.0 * (1.0 - math.exp(m[i]["lp"] - bmap[i]["lp"])) for i in ids]
+        dP = sum(per_item) / n
         cell_sum = sum(math.exp(m[i]["lp"]) for i in ids)
-        dP = 100.0 * (1.0 - cell_sum / id_sum)
+        dP_leaderboard_form = 100.0 * (1.0 - cell_sum / id_sum)
         d_lp = [bmap[i]["lp"] - m[i]["lp"] for i in ids]
         mean = sum(d_lp) / n
         se = (sum((x - mean) ** 2 for x in d_lp) / (n - 1) / n) ** 0.5 if n > 1 else float("nan")
@@ -358,7 +361,9 @@ def summary():
         r = [1.0 - math.exp(m[i]["lp"]) / max(1e-300, id_p[i]) for i in ids]
         rm = sum(r) / n
         rse = (sum((x - rm) ** 2 for x in r) / (n - 1) / n) ** 0.5 if n > 1 else float("nan")
-        return dict(n=n, dP=round(dP, 2), dP_se=round(100 * rse, 2), d_lp=round(mean, 4),
+        return dict(n=n, dP=round(dP, 1), dP_se=round(100 * rse, 1),
+                    dP_leaderboard_form=round(dP_leaderboard_form, 1),
+                    dP_median=round(sorted(per_item)[n // 2], 1), d_lp=round(mean, 4),
                     d_lp_se=round(se, 4),
                     first_tok_changed=sum(1 for i in ids if bmap[i]["first_tok"] != m[i]["first_tok"]),
                     gold_ok_id=sum(bmap[i]["gold_ok"] for i in ids),
@@ -398,11 +403,14 @@ def summary():
         rank = {h: {m: order[h].index(m) + 1 for m in dP} for h in range(8)}
         sigs = {h: ">".join(order[h]) for h in range(8)}
         # Kendall tau between every pair of groups: 1 means identical sensitivity ordering.
+        modes = list(dP)
+
         def tau(a, b):
             c = d = 0
             for x in range(4):
                 for y in range(x + 1, 4):
-                    s = (rank[a][order[a][x]] - rank[a][order[a][y]]) * (rank[b][order[b][x]] - rank[b][order[b][y]])
+                    m1, m2 = modes[x], modes[y]
+                    s = (rank[a][m1] - rank[a][m2]) * (rank[b][m1] - rank[b][m2])
                     c += s > 0
                     d += s < 0
             return round((c - d) / 6.0, 3)
