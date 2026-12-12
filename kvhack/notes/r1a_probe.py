@@ -100,6 +100,7 @@ def kvzap_weights():
     return None, None, f"unavailable: {err}"
 
 
+@torch.no_grad()
 def probe(model, tok, text, n, stride, w, b, out_path, label, keeps):
     ids = tok(text, return_tensors="pt", add_special_tokens=False).input_ids[:, :n].cuda()
     n = ids.shape[1]
@@ -107,7 +108,7 @@ def probe(model, tok, text, n, stride, w, b, out_path, label, keeps):
     hq = model.config.num_attention_heads
     g = hq // hk
     d = model.config.head_dim
-    chunk = max(16, int((192 << 20) / (hk * g * n * 4)))  # keep each logits block near 192 MiB
+    chunk = max(16, int((96 << 20) / (hk * g * n * 4)))  # keep each logits block near 96 MiB
     qidx = torch.arange(0, n, stride, device="cuda")
     nq = qidx.numel()
     A, S = {}, {}
@@ -141,7 +142,8 @@ def probe(model, tok, text, n, stride, w, b, out_path, label, keeps):
         hk_.remove()
     ST["observe"] = None
     torch.cuda.synchronize()
-    log(f"{label}: forward + scores done")
+    log(f"{label}: forward + scores done, peak cuda {torch.cuda.max_memory_allocated() / (1 << 30):.1f} GiB")
+    torch.cuda.empty_cache()
     L = len(A)
     Am = torch.stack([A[l] for l in range(L)])  # [L, hk, n]
     Sm = torch.stack([S[l] for l in range(L)])

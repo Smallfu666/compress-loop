@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.." || exit 3   # kvhack/
 mkdir -p out
 python -V; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 export TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export KVH_REV=b968826d9c46dd6066d109eabc6255188de91218
 T0=$(date +%s)
 python notes/r1a_probe.py --seq 512   --stride 1  --out out/smoke.pt            || exit 4
