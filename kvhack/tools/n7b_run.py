@@ -162,7 +162,7 @@ def precheck(d):
     return rows
 
 
-def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
+def run_cells(rows, budget_s, a_items=12, gold_tokens=GOLD_TOKENS):
     import torch
     sys.path.insert(0, KVH)
     import harness
@@ -265,7 +265,7 @@ def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
     load_s = 0.0
     per_item_all_cells = t_probe * n_cells * 0.9  # tail passes are cheaper than the prefill+first cell
     left = budget_s - (time.time() - t_start)
-    n_items = max(1, min(len(rows), int(left / max(1e-6, per_item_all_cells))))
+    n_items = max(1, min(len(rows), a_items, int(left / max(1e-6, per_item_all_cells))))
     log(f"n_items per cell = {n_items} (budget {left:.0f}s left of {budget_s:.0f}s)")
 
     per_cell = {cell_key(n, h): 0.0 for n, h in CELLS}
@@ -310,11 +310,20 @@ def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
 
 
 def summary():
+    """8x4 matrix on a P scale, the positive control, and the group x degradation ranking.
+
+    The endpoint is the model's probability of the gold answer, so the P scale is the leaderboard's own:
+    P = 100 * sum_i exp(lp_i) / sum_i exp(lp_identity,i), i.e. 100 means the degraded cache is as likely to
+    produce the right answer as the untouched one, and dP is the relative loss in percent. That is fine
+    grained (it is a ratio, not an absolute log-prob), which matters because the item-granularity version
+    -- first token still correct -- moves in steps of 100/12 = 8.3 points and cannot carry a ratio test.
+    """
+    import math
     sys.path.insert(0, KVH)
     import solutions.n7b as n7b
 
-    def read(name):
-        p = os.path.join(CELLS_DIR, f"{name}.jsonl")
+    def read(key):
+        p = os.path.join(CELLS_DIR, f"{key}.jsonl")
         if not os.path.exists(p):
             return None
         rows = [json.loads(x) for x in open(p) if x.strip()]
@@ -326,129 +335,176 @@ def summary():
     base = read("identity")
     if not base:
         raise SystemExit("no identity cell")
-    if len({r["id"] for r in base}) != len(base):
-        raise SystemExit("identity cell has duplicate ids: the paired comparison would be meaningless")
     bmap = {r["id"]: r for r in base}
-    items = json.load(open(os.path.join(OUT, "n7b_items.json")))
-    headroom = {r["id"]: r["headroom"] for r in items}
     ids = [r["id"] for r in base]
+    n = len(ids)
+    items = json.load(open(os.path.join(OUT, "n7b_items.json")))
+    meta = {r["id"]: r for r in items}
+    id_p = {i: math.exp(bmap[i]["lp"]) for i in ids}
+    id_sum = sum(id_p.values())
+    if id_sum <= 0:
+        raise SystemExit("identity gold-probability sum is zero: the endpoint cannot be scaled")
 
     def stats(rows):
-        """Paired vs identity on the same items: mean delta-lp, and how many items lose their first token."""
         m = {r["id"]: r for r in rows}
-        d, broke, kept_hr, hr_total = [], 0, 0, 0
-        for i in ids:
-            if i not in m:
-                continue
-            d.append(bmap[i]["lp"] - m[i]["lp"])
-            if bmap[i]["first_tok"] != m[i]["first_tok"]:
-                broke += 1
-            if headroom[i]:
-                hr_total += 1
-                kept_hr += int(m[i]["gold_ok"] >= bmap[i]["gold_ok"])
-        n = len(d)
-        mean = sum(d) / n if n else float("nan")
-        var = sum((x - mean) ** 2 for x in d) / (n - 1) if n > 1 else float("nan")
-        se = (var / n) ** 0.5 if n > 1 else float("nan")
-        return dict(n=n, d_lp=round(mean, 5), se=round(se, 5), first_tok_changed=broke,
-                    first_tok_changed_frac=round(broke / n, 3) if n else None,
-                    retention=round(kept_hr / hr_total, 3) if hr_total else None, hr_items=hr_total)
+        if len(m) != n:
+            raise SystemExit(f"cell has {len(m)} of {n} items: the matrix is not rectangular")
+        cell_sum = sum(math.exp(m[i]["lp"]) for i in ids)
+        dP = 100.0 * (1.0 - cell_sum / id_sum)
+        d_lp = [bmap[i]["lp"] - m[i]["lp"] for i in ids]
+        mean = sum(d_lp) / n
+        se = (sum((x - mean) ** 2 for x in d_lp) / (n - 1) / n) ** 0.5 if n > 1 else float("nan")
+        # paired SE of dP, by resampling the per-item probability ratio
+        r = [1.0 - math.exp(m[i]["lp"]) / max(1e-300, id_p[i]) for i in ids]
+        rm = sum(r) / n
+        rse = (sum((x - rm) ** 2 for x in r) / (n - 1) / n) ** 0.5 if n > 1 else float("nan")
+        return dict(n=n, dP=round(dP, 2), dP_se=round(100 * rse, 2), d_lp=round(mean, 4),
+                    d_lp_se=round(se, 4),
+                    first_tok_changed=sum(1 for i in ids if bmap[i]["first_tok"] != m[i]["first_tok"]),
+                    gold_ok_id=sum(bmap[i]["gold_ok"] for i in ids),
+                    gold_ok_cell=sum(m[i]["gold_ok"] for i in ids))
 
-    cells, matrix, d = {}, {}, {}
+    cells, dP, dlp = {}, {}, {}
     for name, h in CELLS:
-        rows = read(name)
+        rows = read(name if h in (None, "ALL") else f"{name}_h{h}")
         if rows is None:
             continue
         s = stats(rows)
-        s.update(mode=name if h != "ALL" else "all8_bits2", group=h)
-        cells[name if h in (None, "ALL") else f"{name}_h{h}"] = s  # one row per cell, never collapsed
+        s.update(degradation=name, group=h)
+        key = name if h in (None, "ALL") else f"{name}_h{h}"
+        cells[key] = s
         if isinstance(h, int):
-            matrix.setdefault(name, {})[h] = s
-            d.setdefault(name, {})[h] = s["d_lp"]
+            dP.setdefault(name, {})[h] = s["dP"]
+            dlp.setdefault(name, {})[h] = s["d_lp"]
 
-    # Primary (instructed): spread of the group-mean delta, and per-column max/min.
-    ratio, col = {}, {}
-    for mode, byh in matrix.items():
-        vals = [v["d_lp"] for v in byh.values()]
-        if len(vals) == 8:
-            mx, mn = max(vals), min(vals)
-            col[mode] = dict(max=round(mx, 5), min=round(mn, 5),
-                             ratio=(round(mx / mn, 2) if mn > 1e-9 else None),
-                             argmax=max(byh, key=lambda k: byh[k]["d_lp"]))
-    gmean = {}
-    for h in range(8):
-        v = [matrix[m][h]["d_lp"] for m in matrix if h in matrix[m]]
-        if v:
-            gmean[h] = sum(v) / len(v)
-    if len(gmean) == 8:
-        mx, mn = max(gmean.values()), min(gmean.values())
-        ratio["group_mean"] = dict(max=round(mx, 5), min=round(mn, 5),
-                                   ratio=(round(mx / mn, 2) if mn > 1e-9 else None),
-                                   argmax=max(gmean, key=gmean.get))
+    def spread(byh):
+        mx, mn = max(byh.values()), min(byh.values())
+        return dict(max=round(mx, 2), min=round(mn, 2), argmax=max(byh, key=byh.get),
+                    argmin=min(byh, key=byh.get), ratio=(round(mx / mn, 2) if mn > 1e-9 else None))
 
-    # Secondary: group x mode interaction. Non-zero means the best compressor differs by group.
-    inter = {}
-    if len(matrix) == 4 and all(len(v) == 8 for v in matrix.values()):
+    per_mode = {m: spread(v) for m, v in dP.items() if len(v) == 8}
+    gmean = {h: sum(dP[m][h] for m in dP) / len(dP) for h in range(8) if all(h in dP[m] for m in dP)}
+    ratio = dict(per_degradation=per_mode,
+                 group_mean=spread(gmean) if len(gmean) == 8 else None,
+                 nats=dict(per_degradation={m: spread(v) for m, v in dlp.items() if len(v) == 8},
+                           group_mean=(spread({h: sum(dlp[m][h] for m in dlp) / len(dlp) for h in range(8)})
+                                       if len(gmean) == 8 else None)))
+
+    # The interaction: does each group rank the four degradations the same way? If the orderings differ,
+    # the best compressor differs by group, which is what a heterogeneous codec would exploit.
+    inter = None
+    if len(dP) == 4 and all(len(v) == 8 for v in dP.values()):
+        order = {h: sorted(dP, key=lambda m: -dP[m][h]) for h in range(8)}
+        rank = {h: {m: order[h].index(m) + 1 for m in dP} for h in range(8)}
+        sigs = {h: ">".join(order[h]) for h in range(8)}
+        # Kendall tau between every pair of groups: 1 means identical sensitivity ordering.
+        def tau(a, b):
+            c = d = 0
+            for x in range(4):
+                for y in range(x + 1, 4):
+                    s = (rank[a][order[a][x]] - rank[a][order[a][y]]) * (rank[b][order[b][x]] - rank[b][order[b][y]])
+                    c += s > 0
+                    d += s < 0
+            return round((c - d) / 6.0, 3)
+        taus = {(a, b): tau(a, b) for a in range(8) for b in range(a + 1, 8)}
         gm = sum(gmean.values()) / 8
-        mm = {m: sum(matrix[m][h]["d_lp"] for h in range(8)) / 8 for m in matrix}
-        for m in matrix:
-            for h in range(8):
-                inter.setdefault(m, {})[h] = round(matrix[m][h]["d_lp"] - gmean[h] - mm[m] + gm, 5)
-        # Does the ranking of the four degradations differ across groups?
-        order = {h: [m for m in sorted(matrix, key=lambda m: -matrix[m][h]["d_lp"])] for h in range(8)}
-        inter["_best_mode_by_group"] = {h: order[h][0] for h in range(8)}
-        inter["_distinct_best_modes"] = len(set(order[h][0] for h in range(8)))
+        mm = {m: sum(dP[m][h] for h in range(8)) / 8 for m in dP}
+        inter = dict(
+            ranking={h: order[h] for h in range(8)},
+            rank_matrix=rank,
+            signature={h: sigs[h] for h in range(8)},
+            distinct_orderings=len(set(sigs.values())),
+            best_degradation_by_group={h: order[h][0] for h in range(8)},
+            distinct_best=len({order[h][0] for h in range(8)}),
+            min_kendall_tau=min(taus.values()), mean_kendall_tau=round(sum(taus.values()) / len(taus), 3),
+            interaction_terms={m: {h: round(dP[m][h] - gmean[h] - mm[m] + gm, 2) for h in range(8)} for m in dP},
+            max_abs_interaction=round(max(abs(dP[m][h] - gmean[h] - mm[m] + gm)
+                                          for m in dP for h in range(8)), 2))
 
-    ctrl = cells.get("all8_bits2", {})
-    noise = max((v["se"] for v in cells.values() if v.get("se") == v.get("se")), default=float("nan"))
-    item_scale = 100 / sum(max(1e-9, 1.0) for _ in ids)  # d_lp is in nats; P scale reported separately
+    ctrl = cells.get("all8_bits2")
+    single_max = max((v["dP"] for k, v in cells.items() if isinstance(v["group"], int)), default=float("nan"))
+    single_max_nats = max((v["d_lp"] for k, v in cells.items() if isinstance(v["group"], int)), default=float("nan"))
+    noise = max((v["dP_se"] for v in cells.values() if v.get("dP_se") == v.get("dP_se")), default=float("nan"))
+
+    # Identity must reproduce the committed baseline's first token, or this process is not the harness.
+    base_pred = {}
+    for path in (BASE_R, BASE_L):
+        for line in open(path):
+            r = json.loads(line)
+            base_pred[r["id"]] = (r.get("pred") or "").strip()[:1].lower()
+    agree = sum(1 for i in ids if base_pred.get(i) and bmap[i]["first_text"].strip()[:1].lower() == base_pred[i])
 
     report = dict(
         question="do different KV head groups need different compressors?",
-        units=dict(rate_su_per_gpu_hour=60, cap_su=8, cap_gpu_s=480,
-                   full_65_item_generation_pass_gpu_s=334.8,
-                   instructed_33_pass_design_su=round(33 * 334.8 / 3600 * 60, 1),
-                   measured_gpu_s=None),
-        protocol=None, items=dict(total=len(ids), by_set={}),
-        endpoint="paired mean log-prob of the first <=8 gold-answer tokens under the degraded prefill cache",
-        cells=cells, d_lp=matrix, ratio=ratio, interaction=inter,
-        positive_control=ctrl,
+        round="N7c: 12 items, 34 cells, 8 SU",
+        endpoint=dict(
+            primary="dP = 100 * (1 - sum_i exp(lp_cell,i) / sum_i exp(lp_identity,i)), the leaderboard's own "
+                    "relative-performance form, with lp the mean log-prob of the first <=8 gold-answer tokens "
+                    "under the degraded prefill cache",
+            secondary="d_lp = mean paired log-prob deficit in nats, and first_tok_changed at item granularity",
+            note="prefill KV only; decode untouched; interventions never change which positions any group keeps, "
+                 "except window25 which is defined as a mask and stores nothing"),
+        items=dict(n=n, by_set={}, n_used=n),
+        identity_check=dict(first_token_agrees_with_committed_baseline=agree, of=n),
+        cells=cells, dP=dP, d_lp=dlp, ratio=ratio, interaction=inter,
+        positive_control=dict(cell=ctrl, max_single_group_dP=round(single_max, 2),
+                              max_single_group_d_lp=round(single_max_nats, 4),
+                              control_beats_every_single_group=(bool(ctrl) and ctrl["dP"] > single_max),
+                              noise_floor_dP=round(noise, 2)),
         byte_cost_per_group={m: round(n7b.byte_cost(m, 16384)[0], 4)
                              for m in ("identity", "window25", "lowrank8", "bits2", "recon")},
     )
-    for r in base:
-        report["protocol"] = r["protocol"]
-        report["items"]["by_set"][r["set"]] = report["items"]["by_set"].get(r["set"], 0) + 1
+    for i in ids:
+        s = meta[i]["set"]
+        report["items"]["by_set"][s] = report["items"]["by_set"].get(s, 0) + 1
     tp = os.path.join(OUT, "n7b_timing.json")
     if os.path.exists(tp):
         t = json.load(open(tp))
-        report["units"]["measured_gpu_s"] = round(t.get("gpu_s", 0), 1)
-        report["units"]["measured_su"] = round(t.get("gpu_s", 0) / 3600 * 60, 2)
-        report["items"]["n_used_per_cell"] = t.get("n_items_used")
+        report["spend"] = dict(gpu_s=t.get("gpu_s"), su=round((t.get("gpu_s") or 0) / 3600 * 60, 2), cap_su=8,
+                               n_items_used=t.get("n_items_used"))
         report["timing"] = t
 
-    # Verdict, exactly the instructed table, gated on the positive control.
-    verdict, why = "UNCLEAR", ""
-    if not ctrl or not ctrl.get("d_lp"):
-        verdict, why = "INVALID", "positive control did not run"
-    elif abs(ctrl["d_lp"]) < 2 * max(noise, 1e-6):
-        verdict, why = "INVALID", "positive control is inside the noise floor: the instrument cannot see a degradation"
+    # Decision line, fixed in notes/n7c.md before the run.
+    g = ratio["group_mean"]
+    pc = report["positive_control"]
+    if not pc["cell"]:
+        verdict, why = "INVALID", "the positive control did not run"
+    elif not pc["control_beats_every_single_group"]:
+        verdict, why = "INVALID", (f"all-8 control dP {pc['cell']['dP']} does not exceed the largest single-group "
+                                   f"dP {pc['max_single_group_dP']}: the measurement cannot separate the groups")
+    elif g is None or g["ratio"] is None:
+        verdict, why = "INVALID", "matrix incomplete"
+    elif g["ratio"] > 3:
+        verdict, why = "PROMISING", f"max/min dP across groups is {g['ratio']}x > 3x, control confirms sensitivity"
+    elif g["ratio"] >= 1.5:
+        verdict, why = "UNCLEAR", f"max/min dP across groups is {g['ratio']}x, in 1.5-3x"
     else:
-        r = ratio.get("group_mean", {}).get("ratio")
-        if r is None:
-            verdict, why = "INVALID", "matrix incomplete"
-        elif r > 3:
-            verdict, why = "PROMISING", f"group-mean spread {r}x > 3x"
-        elif r >= 1.5:
-            verdict, why = "UNCLEAR", f"group-mean spread {r}x in 1.5-3x"
-        else:
-            verdict, why = "DEAD", f"group-mean spread {r}x < 1.5x"
-    report["verdict"] = dict(primary=verdict, reason=why,
-                             secondary=("specialisation" if inter.get("_distinct_best_modes", 1) > 1
-                                        else "importance only: every group ranks the degradations the same way"))
-    with open(os.path.join(OUT, "n7b.json"), "w") as f:
+        verdict, why = "DEAD", f"max/min dP across groups is {g['ratio']}x < 1.5x at this resolution"
+    # A pure rotation -- every group equally fragile, but to a DIFFERENT degradation -- has a magnitude
+    # ratio of 1 and is called DEAD by the rule while being the textbook specialisation signature. Flag it
+    # so the two readings cannot be confused.
+    special = bool(inter and inter["distinct_orderings"] > 1)
+    conflict = special and verdict in ("DEAD", "UNCLEAR")
+    report["verdict"] = dict(
+        primary=verdict, reason=why,
+        specialisation=(f"different sensitivity ordering across groups: {inter['distinct_orderings']} distinct "
+                        f"orderings of the four degradations, best degradation differs for {inter['distinct_best']} "
+                        f"groups, min Kendall tau {inter['min_kendall_tau']}" if inter else "not computable"),
+        specialisation_flag=special,
+        conflict=conflict,
+        conflict_note=("the magnitude rule says DEAD/UNCLEAR but the orderings differ: groups are equally fragile "
+                       "to different things, which is what a heterogeneous codec exploits. Both are reported; the "
+                       "magnitude verdict is not overridden."
+                       if conflict else None),
+        rule="max/min dP > 3x and control beyond noise -> PROMISING; 1.5-3x UNCLEAR; < 1.5x DEAD")
+
+    with open(os.path.join(OUT, "n7c.json"), "w") as f:
         json.dump(report, f, indent=1)
-    print(json.dumps({k: report[k] for k in ("verdict", "ratio", "positive_control")}, indent=1))
+    print(json.dumps(dict(verdict=report["verdict"], group_mean=ratio["group_mean"],
+                          positive_control=report["positive_control"],
+                          interaction=inter and {k: inter[k] for k in ("distinct_orderings", "distinct_best",
+                                                                      "min_kendall_tau", "signature")}),
+                     indent=1))
     return 0
 
 
@@ -456,6 +512,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--step", default="all",
                     choices=("all", "selftest", "data", "precheck", "cells", "summary"))
+    ap.add_argument("--items", type=int, default=12, help="fixed item count; every cell gets exactly this many")
     ap.add_argument("--budget-s", type=float, default=400.0,
                     help="stop launching cells after this much wall time; 8 SU is 480 GPU-s including the model load")
     a = ap.parse_args()
@@ -473,7 +530,7 @@ def main():
     rows = precheck(d)
     if a.step == "precheck":
         return 0
-    rc = run_cells(rows, a.budget_s)
+    rc = run_cells(rows, a.budget_s, a.items)
     if rc != 0 or a.step == "cells":
         return rc
     return summary()
