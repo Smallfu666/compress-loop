@@ -13,7 +13,7 @@ def bounded_fit(gram, rhs, samples, sweeps=80):
 
     Solve in unit-column coordinates. A large inverse variance in a nearly
     silent channel can amplify quantization noise. Bound its contribution by
-    capping u at 32 times the inverse mean layer energy. Refit all other
+    capping u at 32 times the inverse mean channel energy. Refit all other
     channels after each projection using cyclic coordinate descent.
     """
     g, b = gram.cpu().double(), rhs.cpu().double()
@@ -25,7 +25,10 @@ def bounded_fit(gram, rhs, samples, sweeps=80):
     h = g / scales[:, :, None] / scales[:, None, :]
     h.diagonal(dim1=-2, dim2=-1).add_(1e-6)
     target = b / scales
-    lo, hi = 1e-10 * scales / energy, 32 * scales / energy
+    # A single layer-wide bound suppresses legitimately small channels in
+    # layers with outliers. Constrain each channel's average contribution.
+    channel_energy = (b / (samples * d)).clamp_min(1e-12 * energy)
+    lo, hi = 1e-10 * scales / energy, 32 * scales / channel_energy
     x = torch.linalg.solve(h, target.unsqueeze(-1)).squeeze(-1).clamp(lo, hi)
     residual = target - (h @ x.unsqueeze(-1)).squeeze(-1)
     for _ in range(sweeps):

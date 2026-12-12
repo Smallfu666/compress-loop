@@ -10,5 +10,6 @@ if (( fit == 0 )); then
     mv out/fit.tmp out/qk.pt
 fi
 echo "$fit" > out/fit_rc.txt
-python -u kvhack/notes/qk_rescue/screen.py > out/screen.log 2>&1
+if [[ ${1:-} == --only-qk && $fit != 0 ]]; then exit "$fit"; fi
+python -u kvhack/notes/qk_rescue/screen.py "$@" > out/screen.log 2>&1
 exit "$fit"

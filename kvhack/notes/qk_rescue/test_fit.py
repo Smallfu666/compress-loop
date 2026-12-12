@@ -18,7 +18,7 @@ def test_refit_near_silent_channel_and_negative_unconstrained_estimate():
     old = torch.linalg.solve(g, b.unsqueeze(-1)).squeeze(-1)
     assert (old < 0).any()
     u = solve(x).double()
-    assert (u > 0).all() and (u <= 32.001 / x.mean((1, 2))[:, None]).all()
+    assert (u > 0).all() and (u <= 32.001 / x.mean(1)).all()
     assert (x @ u.unsqueeze(-1) / 8 - 1).abs().mean() < 0.001
 
 
@@ -32,3 +32,10 @@ def test_recovers_positive_scalings_and_handles_singular_data():
     assert (solve(x) > 0).all()
     with pytest.raises(ValueError):
         solve(x * float("nan"))
+
+def test_small_but_informative_channels():
+    torch.manual_seed(92)
+    u = torch.tensor([1e-2, 0.5, 1, 1.5, 5, 25, 100, 400])
+    x = torch.rand(2, 4096, 8, dtype=torch.double)
+    x = x / x.mean(-1, keepdim=True) / u
+    torch.testing.assert_close(solve(x), u.expand(2, -1), atol=1e-5, rtol=1e-4)

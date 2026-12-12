@@ -29,8 +29,11 @@ def main():
     configs = {"p20": (.20, 1.6, 1.5), "p16": (.16, 1.6, 1.5), "f_p16": (.16, 1.4, 1.3)}
     if Path("out/qk.pt").is_file():
         configs["qkf_p16"] = configs["f_p16"]
+    only = "--only-qk" in sys.argv
+    if only:
+        configs = {"qkf_p16": configs["qkf_p16"]}
     with tempfile.TemporaryDirectory(dir=".") as temp:
-        paths = {"identity": "kvhack/solutions/identity.py"}
+        paths = {} if only else {"identity": "kvhack/solutions/identity.py"}
         for name, (keep, k, v) in configs.items():
             dst = Path(temp) / name
             qk = ["--qk", "out/qk.pt"] if name == "qkf_p16" else []
@@ -57,7 +60,7 @@ def main():
                         rows[name] = row
                         harness.check_hooks(model)
                     assert len({r["orig"] for r in rows.values()}) == 1
-                    if "qkf_p16" in rows:
+                    if "qkf_p16" in rows and not only:
                         assert rows["qkf_p16"]["nbytes"] == rows["f_p16"]["nbytes"]
                     print(json.dumps(dict(shard=shard, item_hash=harness.item_identity(item), revision=MREV,
                                           protocol=harness.PROTOCOL, arms=rows)), file=stream, flush=True)
