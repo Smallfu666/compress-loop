@@ -1,4 +1,4 @@
-"""Soft eviction with KVzap, a per-head KLT and two quantization steps."""
+"""KVzap with anchor-lifted sketches (KVH_LIFT=90/110/130) or the original c01 soft eviction."""
 import math
 import os
 import zlib
@@ -136,7 +136,7 @@ def orthonormal(q, scale, dev):
     return out.view(B.shape)
 
 
-class KVCompressor:
+class _SoftEviction:
     query_window = 1
 
     def __init__(self, model, tokenizer):
@@ -363,3 +363,241 @@ def decode_ints(obj, dev):
     if escapes.numel():
         q[nib == 8] = escapes.to(dev)
     return q
+
+
+_BUDGETS = {
+    90: ((112, 176), (80, 96)),
+    110: ((104, 152), (64, 64)),
+    130: ((96, 136), (56, 40)),
+}
+_TAIL_BITS = (160, 224)
+
+
+class _VisibleRows:
+    """Map original positions to compact, head-padded rows and three disjoint coding passes."""
+
+    def __init__(self, keep, anchors, width):
+        counts = keep.sum(1)
+        self.count = counts.clamp_min(1)[:, None]
+        self.valid = torch.arange(width, device=keep.device)[None] < counts[:, None]
+        self.head, self.pos = keep.nonzero(as_tuple=True)
+        self.row = torch.arange(self.pos.numel(), device=keep.device) - (counts.cumsum(0) - counts)[self.head]
+        tail = self.pos >= anchors.shape[1]
+        primary = F.pad(anchors, (0, keep.shape[1] - anchors.shape[1]))[self.head, self.pos]
+        self.groups = [(self.head[group], self.row[group]) for group in (tail, primary, ~(tail | primary))]
+
+    def project(self, values, basis):
+        compact = values.new_zeros(*self.valid.shape, values.shape[-1])
+        compact[self.head, self.row] = values
+        coeff = torch.bmm(compact, basis)
+        mean = (coeff.sum(1) / self.count).half()
+        centered = (coeff - mean.float()[:, None]) * self.valid[..., None]
+        spread = (centered.square().sum(1) / self.count).sqrt().clamp_min(1e-6).half()
+        return centered / spread.float()[:, None], torch.stack((mean, spread))
+
+    def predict(self, decoded):
+        keys, values = decoded.unbind()
+        features = keys[..., :24]
+        train = features.clone()
+        train[self.groups[2]] = 0
+        gram = train.transpose(1, 2) @ train
+        gram.diagonal(dim1=1, dim2=2).add_(16)
+        weights = torch.linalg.solve(gram, train.transpose(1, 2) @ values)
+        heads, rows = self.groups[2]
+        return (features @ weights)[heads, rows]
+
+    def prefer_lift(self, direct_error, lifted_error):
+        change = direct_error.new_zeros(*self.valid.shape, direct_error.shape[-1])
+        change[self.groups[2]] = lifted_error.square() - direct_error.square()
+        return change.sum(1) < 0
+
+
+class _Planes:
+    """The bit order is shared by the encoder and decoder, including tied marginal gains."""
+
+    def __init__(self, offers, heads, bits):
+        chosen = offers[:, :bits]
+        columns = chosen // 4
+        widths = columns.new_zeros(offers.shape[0], offers.shape[1] // 4)
+        widths.scatter_add_(1, columns, torch.ones_like(columns))
+        self.widths = widths[heads]
+        self.columns = columns[heads]
+        self.shifts = (chosen % 4).int()[heads]
+        self.size = heads.numel() * ((bits + 7) // 8)
+
+    def pack(self, codes):
+        planes = (codes.gather(1, self.columns).int() >> self.shifts) & 1
+        return pack_mask(planes).flatten()
+
+    def unpack(self, payload):
+        rows, bits = self.columns.shape
+        planes = unpack_mask(payload.view(rows, -1), rows, bits).int() << self.shifts
+        codes = torch.zeros_like(self.widths, dtype=torch.int32)
+        return codes.scatter_add_(1, self.columns, planes)
+
+
+class _Lloyd:
+    def __init__(self, device):
+        gains = (1 - .36338, .36338 - .11748, .11748 - .03455, .03455 - .00950)
+        self.gains = torch.tensor(gains, dtype=torch.float64, device=device)
+        positive = ((.797885,), (.45278, 1.51042), (.2451, .7560, 1.3439, 2.1519), LM4)
+        levels = torch.zeros(5, 16)
+        cuts, offsets = [], [0]
+        for width, values in enumerate(positive, 1):
+            table = torch.tensor([-value for value in reversed(values)] + list(values))
+            levels[width, :table.numel()] = table
+            offsets.append(len(cuts))
+            cuts.extend(((table[:-1] + table[1:]) / 2 + width * 8).tolist())
+        self.levels = levels.to(device)
+        self.offsets = torch.tensor(offsets, device=device)
+        self.cuts = torch.tensor(cuts, device=device)
+
+    def quantize(self, values, widths):
+        # The four disjoint intervals let one bucketize handle all widths, including zero.
+        codes = torch.bucketize(values.clamp(-3, 3) + 8 * widths, self.cuts) - self.offsets[widths]
+        return codes, self.levels[widths, codes]
+
+    def passes(self, layout, stats, point):
+        dim = stats.shape[-1]
+        for kind in (0, 1):
+            gains = stats[kind, 1].double().square()[..., None] * self.gains
+            order = gains.flatten(1).argsort(dim=1, descending=True, stable=True)
+            for group, (indices, budget) in enumerate(zip(layout.groups, (_TAIL_BITS, *_BUDGETS[point]))):
+                heads = indices[0]
+                if heads.numel():
+                    bits = max(1, round(budget[kind] * dim / 128))
+                    yield kind, indices, _Planes(order, heads, bits), kind == 1 and group == 2
+
+
+class KVCompressor(_SoftEviction):
+    def __init__(self, model, tokenizer):
+        self.point = int(os.environ.get("KVH_LIFT", "0"))
+        if self.point and self.point not in _BUDGETS:
+            raise ValueError("KVH_LIFT must be 0, 90, 110 or 130")
+        super().__init__(model, tokenizer)
+
+    def _dev(self, dev):
+        if not self.point:
+            return super()._dev(dev)
+        if self._on != dev:
+            self._B = orthonormal(self.q, self.scale, "cpu").to(dev)
+            self._lloyd = _Lloyd(dev)
+            self._on = dev
+
+    def _route(self, kv, sinks, tail):
+        try:
+            scores = self._scores(kv)
+        finally:
+            self.seen.clear()
+        keep = self._select(scores, sinks, tail)
+        body = keep[..., :keep.shape[-1] - tail]
+        priority = scores[..., sinks:sinks + body.shape[-1]][body]
+        flags = torch.zeros_like(priority, dtype=torch.bool)
+        flags[priority.argsort(descending=True)[:round(priority.numel() / 4)]] = True
+        anchors = torch.zeros_like(body)
+        anchors[body] = flags
+        return keep, anchors, pack_mask(body.flatten(0, 1)), pack_mask(flags[None])
+
+    def _encode(self, layout, stats, source):
+        decoded = torch.zeros_like(source)
+        use = torch.zeros_like(stats[0, 0], dtype=torch.bool)
+        chunks = []
+        for kind, indices, planes, bridge in self._lloyd.passes(layout, stats, self.point):
+            target = source[kind][indices]
+            codes, direct = self._lloyd.quantize(target, planes.widths)
+            if bridge:
+                prediction = layout.predict(decoded)
+                residual, delta = self._lloyd.quantize(target - prediction, planes.widths)
+                use = layout.prefer_lift(direct - target, prediction + delta - target)
+                codes = torch.where(use[indices[0]], residual, codes)
+            else:
+                decoded[kind][indices] = direct
+            chunks.append(planes.pack(codes))
+        return chunks, use
+
+    def _decode(self, layout, stats, use, payload):
+        decoded = stats.new_zeros(2, *layout.valid.shape, stats.shape[-1], dtype=torch.float32)
+        offset = 0
+        for kind, indices, planes, bridge in self._lloyd.passes(layout, stats, self.point):
+            codes = planes.unpack(payload[offset:offset + planes.size])
+            offset += planes.size
+            values = self._lloyd.levels[planes.widths, codes]
+            if bridge:
+                values += layout.predict(decoded) * use[indices[0]]
+            decoded[kind][indices] = values
+        mean, spread = stats.float().unbind(1)
+        return decoded * spread[:, :, None] + mean[:, :, None], offset
+
+    @torch.no_grad()
+    def compress(self, kv, queries, info):
+        if not self.point:
+            return super().compress(kv, queries, info)
+        layers = len(kv)
+        batch, heads, length, dim = kv[0][0].shape
+        device = kv[0][0].device
+        if batch != 1 or self.q.shape != (layers, 2, heads, dim, dim):
+            raise ValueError("per-head KLT basis does not match cache")
+        self._dev(device)
+        sinks = min(length, self.sink)
+        tail = min(length - sinks, self.tail)
+        keep, anchors, mask, flags = self._route(kv, sinks, tail)
+        widths = keep.sum(-1).amax(-1).tolist()
+        cos, sin = rope_cos_sin(length, dim, device)
+        first = torch.stack([tensor[0, :, :sinks] for layer in kv for tensor in layer])
+        sink_data = sink_quant(first.reshape(-1, dim).float() @ hadamard(dim).to(device))
+        metadata, chunks, gates = [], [], []
+        for layer, (keys, values) in enumerate(kv):
+            layout = _VisibleRows(keep[layer], anchors[layer], widths[layer])
+            pos = layout.pos + sinks
+            raw = keys[0, layout.head, pos].float()
+            raw = rope(raw, cos[pos, 0], sin[pos, 0], inverse=True)
+            key, key_stats = layout.project(raw, self._B[layer, 0])
+            value, value_stats = layout.project(values[0, layout.head, pos].float(), self._B[layer, 1])
+            stats = torch.stack((key_stats, value_stats))
+            parts, use = self._encode(layout, stats, torch.stack((key, value)))
+            metadata.append(stats)
+            chunks.extend(parts)
+            gates.append(use)
+        payload = torch.cat(chunks) if chunks else mask.new_empty(0)
+        return dict(point=self.point, length=length, sinks=sink_data, mask=mask, flags=flags,
+                    stats=torch.stack(metadata), use=pack_mask(torch.cat(gates)), payload=payload)
+
+    @torch.no_grad()
+    def decompress(self, obj):
+        if not self.point:
+            return super().decompress(obj)
+        if obj["point"] != self.point:
+            raise ValueError("archive and KVH_LIFT settings differ")
+        stats, payload = obj["stats"], obj["payload"]
+        device = stats.device
+        self._dev(device)
+        layers, _, _, heads, dim = stats.shape
+        length = obj["length"]
+        sinks = min(length, self.sink)
+        tail = min(length - sinks, self.tail)
+        body = unpack_mask(obj["mask"], layers * heads, length - sinks - tail).view(layers, heads, -1)
+        anchors = torch.zeros_like(body)
+        flags = obj["flags"]
+        anchors.masked_scatter_(body, unpack_mask(flags, 1, flags.numel() * 8))
+        keep = F.pad(body, (0, tail), value=True)
+        widths = keep.sum(-1).amax(-1).tolist()
+        use = unpack_mask(obj["use"], layers * heads, dim).view(layers, heads, dim)
+        first = sink_dequant(obj["sinks"], dim, device) @ hadamard(dim).to(device).T
+        first = first.view(layers, 2, heads, sinks, dim)
+        cos, sin = rope_cos_sin(length, dim, device)
+        out = []
+        for layer, width in enumerate(widths):
+            layout = _VisibleRows(keep[layer], anchors[layer], width)
+            coeff, size = self._decode(layout, stats[layer], use[layer], payload)
+            payload = payload[size:]
+            raw = coeff @ self._B[layer].transpose(-1, -2)
+            pos = layout.pos + sinks
+            indices = layout.head, layout.row
+            raw[0][indices] = rope(raw[0][indices], cos[pos, 0], sin[pos, 0])
+            raw.masked_fill_(~layout.valid[None, :, :, None], 0)
+            keys, values = torch.cat((first[layer], raw), dim=2).bfloat16().unbind()
+            mask = F.pad(layout.valid, (sinks, 0), value=True)
+            out.append((keys[None], values[None], mask[None]))
+        if payload.numel():
+            raise ValueError("unexpected bytes after sketch payload")
+        return out

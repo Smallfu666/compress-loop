@@ -1,5 +1,6 @@
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -212,3 +213,250 @@ def test_pool_keeps_the_span_around_a_strong_slot():
     assert fine.nonzero().flatten().tolist() == [19, 20, 21]
     c.pool = 1
     assert 20 in c._select(s, 4, 0)[0, 0].nonzero().flatten().tolist()
+
+
+def lift_fixture(path, layers, heads, length, dim):
+    params = make_assets(path, layers, heads, dim)
+    rng = torch.Generator().manual_seed(1100 + length)
+    cache = [make_layer(params, layer, length, rng) for layer in range(layers)]
+    hidden = torch.randn(layers, 1, length, 16, generator=rng).bfloat16()
+    return params, cache, hidden
+
+
+def prefill(codec, cache, hidden):
+    for layer, (keys, values) in enumerate(cache):
+        codec.observe_prefill(layer, hidden[layer], None, keys, values)
+
+
+def direct_oracle(coeff, stats, bits):
+    mean, spread = stats.float()
+    target = (coeff - mean) / spread
+    costs = (1, .36338, .11748, .03455, .00950)
+    offers = [(float(scale) ** 2 * (left - right), column) for column, scale in enumerate(spread)
+              for left, right in zip(costs, costs[1:])]
+    order = [column for _, column in sorted(offers, key=lambda item: -item[0])[:bits]]
+    result = torch.zeros_like(target)
+    levels = [(), (.797885,), (.45278, 1.51042), (.2451, .7560, 1.3439, 2.1519), v11.LM4]
+    for column in set(order):
+        positive = torch.tensor(levels[order.count(column)])
+        table = torch.cat((-positive.flip(0), positive))
+        result[:, column] = table[(target[:, column, None] - table).abs().argmin(-1)]
+    return result * spread + mean
+
+
+@pytest.mark.parametrize("length", [3, 4, 29, 132, 247, 997])
+def test_lift_support_and_original_rotation(tmp_path, monkeypatch, length):
+    path = tmp_path / "assets.pt"
+    params, cache, hidden = lift_fixture(path, 2, 3, length, 16)
+    monkeypatch.setenv("KVH_ASSETS", str(path))
+    monkeypatch.setenv("KVH_LIFT", "110")
+    encoder = v11.KVCompressor(None, None)
+    prefill(encoder, cache, hidden)
+    sinks = min(4, length)
+    tail = min(128, length - sinks)
+    body = length - sinks - tail
+    scores = encoder._scores(cache)
+    expected = v10.KVCompressor._select(encoder, scores, sinks, length - sinks, tail)
+    obj = encoder.compress(cache, None, {"context_length": length})
+    with pytest.raises(RuntimeError, match="prefill"):
+        encoder.compress(cache, None, {})
+    actual = v11.unpack_mask(obj["mask"], 6, body).view(2, 3, body)
+    assert torch.equal(actual, expected[:, :, :body])
+    main_scores = scores[:, :, sinks:sinks + body][actual]
+    flags = v11.unpack_mask(obj["flags"], 1, main_scores.numel()).flatten()
+    assert int(flags.sum()) == round(main_scores.numel() / 4)
+    if flags.any():
+        assert main_scores[flags].min() >= main_scores[~flags].max()
+    primary = torch.zeros_like(expected)
+    primary[:, :, :body][actual] = flags
+    buf = io.BytesIO()
+    torch.save(obj, buf)
+    buf.seek(0)
+    layers = v11.KVCompressor(None, None).decompress(torch.load(buf, weights_only=True))
+    assert len(layers) == 2
+    cos, sin = v11.rope_cos_sin(length, 16, "cpu")
+    for layer, (keys, values, mask) in enumerate(layers):
+        counts = sinks + expected[layer].sum(1)
+        assert mask.dtype == torch.bool and mask.shape == (1, 3, int(counts.max()))
+        assert torch.equal(mask[0], torch.arange(mask.shape[2])[None] < counts[:, None])
+        for tensor in (keys, values):
+            assert tensor.dtype == torch.bfloat16 and tensor.shape == (*mask.shape, 16)
+            assert torch.isfinite(tensor).all() and not tensor[~mask].count_nonzero()
+        for head in range(3):
+            positions = expected[layer, head].nonzero().flatten()
+            absolute = positions + sinks
+            basis = params["q"][layer, 0, head].float()
+            raw = cache[layer][0][0, head, absolute].float()
+            coeff = v11.rope(raw, cos[absolute, 0], sin[absolute, 0], inverse=True) @ basis
+            anchor = primary[layer, head, positions]
+            for members, bits in ((positions >= body, 20), (anchor, 13), ((positions < body) & ~anchor, 8)):
+                if members.any():
+                    chosen = absolute[members]
+                    quant = direct_oracle(coeff[members], obj["stats"][layer, 0, :, head], bits)
+                    want = v11.rope(quant @ basis.T, cos[chosen, 0], sin[chosen, 0]).bfloat16()
+                    got = keys[0, head, sinks:counts[head]][members]
+                    torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_lift_wire_rates(tmp_path, monkeypatch):
+    path = tmp_path / "assets.pt"
+    length = 10240
+    _, cache, hidden = lift_fixture(path, 1, 8, length, 128)
+    monkeypatch.setenv("KVH_ASSETS", str(path))
+    original = sum(tensor.nbytes for tensor in cache[0])
+    count = round(.2 * 8 * (length - 4)) - 128 * 8
+    anchors = round(count / 4)
+    queries = torch.randn(128, 64, generator=torch.Generator().manual_seed(55)) / 128 ** .5
+    logit_errors = []
+    for point, high, low in ((90, 288, 176), (110, 256, 128), (130, 232, 96)):
+        monkeypatch.setenv("KVH_LIFT", str(point))
+        encoder = v11.KVCompressor(None, None)
+        prefill(encoder, cache, hidden)
+        obj = encoder.compress(cache, None, {})
+        assert 8 * obj["payload"].numel() == 128 * 8 * 384 + anchors * high + (count - anchors) * low
+        buf = io.BytesIO()
+        torch.save(obj, buf)
+        ratio = original / buf.tell()
+        print(f"lift{point} synthetic original={original} saved={buf.tell()} ratio={ratio:.3f}")
+        assert ratio == pytest.approx(point, rel=.05)
+        buf.seek(0)
+        keys, values, mask = v11.KVCompressor(None, None).decompress(torch.load(buf, weights_only=True))[0]
+        assert keys.shape == values.shape == (*mask.shape, 128)
+        assert int(mask.sum()) == 8 * 132 + count
+        body = v11.unpack_mask(obj["mask"], 8, length - 132)
+        sketch = ~v11.unpack_mask(obj["flags"], 1, count)[0]
+        compact = torch.arange(keys.shape[2] - 4)[None] < body.sum(1, keepdim=True)
+        error = (keys[0, :, 4:][compact][sketch].float() - cache[0][0][0, :, 4:-128][body][sketch].float())
+        logit_mse = float((error @ queries).square().mean())
+        print(f"lift{point} sketch K energy/d={float(error.square().mean()):.5f} logit_mse={logit_mse:.5f}")
+        assert logit_mse == pytest.approx(float(error.square().mean()), rel=.10)
+        logit_errors.append(logit_mse)
+    assert logit_errors[0] < logit_errors[1] < logit_errors[2]
+
+
+@pytest.mark.parametrize("correlated", [True, False])
+def test_lift_innovation_error(tmp_path, monkeypatch, correlated):
+    length, dim = 8192, 128
+    path = tmp_path / "assets.pt"
+    params = make_assets(path, 1, 1, dim)
+    monkeypatch.setenv("KVH_ASSETS", str(path))
+    monkeypatch.setenv("KVH_LIFT", "110")
+    rng = torch.Generator().manual_seed(411)
+    keys = torch.randn(length, dim, generator=rng)
+    keys[:, :4] *= 5
+    values = torch.randn(length, dim, generator=rng)
+    if correlated:
+        values = keys[:, :4] @ torch.randn(4, dim, generator=rng) / 10 + .05 * values
+    cos, sin = v11.rope_cos_sin(length, dim, "cpu")
+    key_basis, value_basis = params["q"][0, :, 0].float()
+    rotated = v11.rope(keys @ key_basis.T, cos[:, 0], sin[:, 0])
+    cache = [(rotated[None, None].bfloat16(), (values @ value_basis.T)[None, None].bfloat16())]
+    encoder = v11.KVCompressor(None, None)
+    prefill(encoder, cache, torch.randn(1, 1, length, 16, generator=rng))
+    obj = encoder.compress(cache, None, {})
+    _, restored, _ = v11.KVCompressor(None, None).decompress(obj)[0]
+    positions = v11.unpack_mask(obj["mask"], 1, length - 132)[0].nonzero().flatten()
+    sketch = ~v11.unpack_mask(obj["flags"], 1, positions.numel())[0]
+    target = cache[0][1][0, 0, positions[sketch] + 4].float()
+    direct = direct_oracle(target @ value_basis, obj["stats"][0, 1, :, 0], 64) @ value_basis.T
+    lifted = restored[0, 0, 4:4 + positions.numel()][sketch].float()
+    plain_mse = float((direct.bfloat16().float() - target).square().mean())
+    lift_mse = float((lifted - target).square().mean())
+    print(f"correlated={correlated} direct_mse={plain_mse:.6f} lift_mse={lift_mse:.6f}")
+    assert lift_mse <= plain_mse * (.75 if correlated else 1.0001)
+
+
+def test_lift_standalone_processes(tmp_path, monkeypatch):
+    params, cache, hidden = lift_fixture(tmp_path / "params.pt", 2, 2, 1537, 32)
+    klt, kvzap = tmp_path / "klt.pt", tmp_path / "kvzap.pt"
+    basis = torch.linalg.qr(torch.randn(params["q"].shape, generator=torch.Generator().manual_seed(62))).Q
+    torch.save(dict(head_all=(basis, params["var"])), klt)
+    torch.save(dict(w=params["w"], b=params["b"]), kvzap)
+    out = tmp_path / "lift"
+    pack_v11.main(["--klt", str(klt), "--kvzap", str(kvzap), "--unit", "head", "--fit", "all",
+                   "--out-dir", str(out), "KVH_LIFT=130", "KVH_FINE=0.2"])
+    monkeypatch.setenv("KVH_ASSETS", "missing")
+    monkeypatch.setenv("KVH_LIFT", "0")
+    torch.save((cache, hidden), tmp_path / "inputs.pt")
+    setup = """
+import io, runpy, torch
+codec = runpy.run_path('lift/compress.py')['KVCompressor'](None, None)
+"""
+    encode = """
+cache, hidden = torch.load('inputs.pt', weights_only=True)
+for layer, (keys, values) in enumerate(cache):
+    codec.observe_prefill(layer, hidden[layer], None, keys, values)
+obj = codec.compress(cache, None, {})
+stream = io.BytesIO()
+torch.save(obj, stream)
+"""
+    first = encode + """
+from pathlib import Path
+Path('wire.pt').write_bytes(stream.getvalue())
+torch.save(codec.decompress(obj), 'local.pt')
+"""
+    second = """
+from pathlib import Path
+wire = Path('wire.pt').read_bytes()
+obj = torch.load(io.BytesIO(wire), weights_only=True)
+assert obj['point'] == 130
+decoded = codec.decompress(obj)
+for actual, expected in zip(decoded, torch.load('local.pt', weights_only=True), strict=True):
+    assert all(torch.equal(left, right) for left, right in zip(actual, expected, strict=True))
+""" + encode + "assert stream.getvalue() == wire\n"
+    for seed, script in enumerate((first, second)):
+        subprocess.run([sys.executable, "-I", "-B", "-c", setup + f"torch.manual_seed({seed})\n" + script],
+                       cwd=tmp_path, check=True)
+
+
+def test_lift_contest_report(tmp_path):
+    protocol = "agnostic:mask=normal:model=Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+    sizes = dict(lb=39, lbv=39, r16=26, s16=26, t16=39, r8=26, mrcr=24)
+    for shard, count in sizes.items():
+        for arm in ("base", "c663", "lift90", "lift110", "lift130"):
+            name = f"base_{shard}" if arm == "base" else f"{shard}_{arm}"
+            with (tmp_path / f"{name}.jsonl").open("w") as output:
+                for index in reversed(range(count)) if arm == "base" else range(count):
+                    item = f"{shard}-{index}"
+                    length = 16384 if shard.endswith("16") else 8192
+                    row = dict(id=item, item_hash=f"hash-{item}", protocol=protocol, n=length, orig=85 * length,
+                               nbytes=length, score=1, token_f1=.3, difflib=.2, t_compress=5, t_decompress=10)
+                    if shard == "lb":
+                        if (index == 0 and arm != "lift90") or (index == 1 and arm == "c663"):
+                            row["score"] = 0
+                        if index in (2, 3) and arm == "lift90":
+                            row["score"] = 0
+                    if shard == "r16" and index == 0:
+                        row.update(score=.25 if arm == "lift90" else .5, t_compress=12, t_decompress=3)
+                    if shard == "t16" and index == 2 and arm == "lift110":
+                        row["t_compress"] += .0001
+                    if shard == "r8" and index in (3, 4) and arm == "lift130":
+                        row["score"] = 0
+                    if shard == "mrcr":
+                        del row["score"]
+                        row.update(answer=["Needle!"], pred="a NEEDLE!" if index == 0 else "Needle")
+                        if arm == "lift130":
+                            row["nbytes"] *= 2
+                    output.write(json.dumps(row) + "\n")
+
+    def report():
+        return subprocess.run(["bash", str(ROOT / "tools/loop_v11.sh"), "--report", str(tmp_path)],
+                              env={**os.environ, "KVH_PYTHON": sys.executable}, text=True, capture_output=True)
+
+    result = report()
+    assert result.returncode == 0, result.stderr
+    lines = {tuple(line.split()[:2]): line for line in result.stdout.splitlines()}
+    assert "P=99.02" in lines["lift90", "r16"]
+    assert "score=1.0000/1.0000 P=100.00" in lines["lift90", "mrcr"]
+    assert "vs_id=-2/+1 vs_663=-2/+2 id_solved_vs_663=-2/+1" in lines["lift90", "lb"]
+    assert "n=219 ratio=85.00000x" in lines["lift90", "pooled"]
+    assert "max16k_pair=15.0000s lb_net=1 ruler_net=0 gate=PASS" in lines["lift90", "pooled"]
+    assert "max16k_pair=15.0001s" in lines["lift110", "pooled"] and "gate=FAIL" in lines["lift110", "pooled"]
+    assert "ruler_net=2 gate=FAIL" in lines["lift130", "pooled"]
+    assert f"ratio={85 * 310 / (310 + 24):.5f}x" in lines["lift130", "pooled"]
+    file = tmp_path / "lbv_lift90.jsonl"
+    rows = file.read_text().splitlines()
+    for invalid in (rows[:-1], rows + rows[:1], [rows[0].replace("hash-", "other-")] + rows[1:]):
+        file.write_text("\n".join(invalid))
+        result = report()
+        assert result.returncode and "gate=PASS" not in result.stdout
