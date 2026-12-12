@@ -133,6 +133,7 @@ def parse_args(argv, *, sensitivity=False):
         p.add_argument("--sens", help="sens.py output with mult [layers, 2] in K, V order")
         p.add_argument("--pred", help="fit_pred.py output to embed and enable")
         p.add_argument("--pred-previous-layer", action="store_true", help="pack the fit that uses the previous layer")
+        p.add_argument("--ctx-temporal-from", help="take temporal weights from a matching c29 predictor bundle")
         p.add_argument("--bytes-probe", help="c26 per-item JSONL for choosing the KVH_PACK2=1 layout")
     p.add_argument("overrides", nargs="*", metavar="KVH_NAME=value")
     return p.parse_args(argv)
@@ -220,6 +221,13 @@ def main(argv=None):
         raise SystemExit("KVH_CTX_PASSES expects 1, or 2/3 with KVH_PRED=ctx")
     passes = int(passes)
     policy = vals.get("KVH_CTX_TABLES", "archive")
+    ctx_model = vals.get("KVH_CTX_MODEL", "archive")
+    if ctx_model not in ("archive", "param") or (ctx_model == "param" and (pred_mode, policy) != ("ctx", "archive")):
+        raise SystemExit("KVH_CTX_MODEL=param requires KVH_PRED=ctx and archive table policy")
+    if vals.get("KVH_SIDE", "0") not in ("0", "1"):
+        raise SystemExit("KVH_SIDE expects 0 or 1")
+    if a.ctx_temporal_from and passes == 1:
+        raise SystemExit("--ctx-temporal-from requires 2 or 3 passes")
     if policy not in ("archive", "fixed") or (policy == "fixed" and pred_mode != "ctx"):
         raise SystemExit("fixed tables require KVH_PRED=ctx and KVH_CTX_TABLES=fixed")
     if a.pred_previous_layer and not a.pred:
@@ -263,15 +271,23 @@ def main(argv=None):
         if pred_mode == "int" and pred["previous"]:
             raise SystemExit("KVH_PRED=int requires VK independent predictor weights")
         temporal = pred.pop("ctx_temporal", None)
+        if a.ctx_temporal_from:
+            other = torch.load(a.ctx_temporal_from, map_location="cpu", weights_only=True)
+            frozen = load_pred(a, var, other)
+            if frozen["order"] != pred["order"] or any(
+                not torch.equal(t, frozen[field][key]) for field in ("weights", "cols") for key, t in pred[field].items()
+            ):
+                raise SystemExit("c29 temporal bundle has a different base predictor")
+            temporal = frozen.get("ctx_temporal")
         if passes > 1:
             expected = (*var.shape[:-1], 2, 2, var.shape[-1])
             if (not isinstance(temporal, torch.Tensor) or temporal.dtype != torch.float16
                     or temporal.shape != expected or not temporal.isfinite().all()):
                 raise SystemExit("temporal passes require fp16 weights from fit_pred.py --ctx-temporal")
             pred["ctx_temporal"] = temporal[..., :passes - 1, :, :].contiguous()
-        if scale_bins == "1":
+        if ctx_model != "param" and scale_bins == "1":
             pred.pop("ctx_scale", None)
-        else:
+        elif ctx_model != "param" or "ctx_scale" in pred:
             scales = pred.get("ctx_scale")
             if not isinstance(scales, dict) or scales.keys() != pred["weights"].keys() or any(
                 not isinstance(w, torch.Tensor) or w.shape != (2, len(pred["cols"][k]))
@@ -297,12 +313,12 @@ def main(argv=None):
 
     os.makedirs(a.out_dir, exist_ok=True)
     dst = os.path.join(a.out_dir, "assets.pt")
-    limit = CTX_LIMIT if new_ctx and passes == 1 else LIMIT
+    limit = CTX_LIMIT if new_ctx and passes == 1 and ctx_model != "param" else LIMIT
     with tempfile.TemporaryDirectory(dir=a.out_dir) as scratch:
         staged = os.path.join(scratch, "assets.pt")
         torch.save(assets, staged)
         size = os.path.getsize(staged)
-        if (new_ctx or passes > 1) and size > limit:
+        if (new_ctx or passes > 1 or ctx_model == "param") and size > limit:
             assets["pred"] = deflate_weights(assets["pred"])
             torch.save(assets, staged)
             print(f"lossless fp16 weight packing: {size} -> {os.path.getsize(staged)} asset bytes")

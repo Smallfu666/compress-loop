@@ -10,7 +10,7 @@ with one scale per column, which is re-orthonormalised after loading, and option
 Env, frozen to literals in the packed file:
 KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
 KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_CTX_PASSES,
-KVH_PACK2, KVH_ASSETS, KVH_LOG.
+KVH_CTX_MODEL, KVH_SIDE, KVH_PACK2, KVH_ASSETS, KVH_LOG.
 """
 import json
 import math
@@ -38,6 +38,14 @@ CTX_GROUPS = NGRP * CTX_BUCKETS
 CTX_726 = (False, 8, 1)  # previous layer, prediction buckets, scale buckets
 CTX_ALPHA = 31  # 63 signed symbols and one int16 escape
 CTX_SYMBOLS = 2 * CTX_ALPHA + 2
+CTX_MODEL = os.environ.get("KVH_CTX_MODEL", "archive")
+SIDE = os.environ.get("KVH_SIDE", "0") == "1"
+PARAM_SCALES = 32
+PARAM_PHASES = 16
+PARAM_ZERO = CTX_ALPHA * PARAM_PHASES
+PARAM_LOCATIONS = 2 * PARAM_ZERO + 1
+# A feature ID holds the spread group, six uncertainty bits and ten location bits.
+PARAM_GROUP_STRIDE = 64 * 1024
 PACK2_LAYOUT = "tables"  # the packer can freeze the layout selected by the real-item byte probe
 BIN_LO, BIN_HI = -4, 20
 REPLAY_CHUNK = 2048
@@ -91,13 +99,14 @@ def _unpack4(p, numel, device):
     return torch.stack([x & 15, x >> 4], 1).reshape(-1)[:numel].to(torch.uint8)
 
 
-def sink_quant(x):
-    """v8's quant_rows(x, 4): row-RMS Lloyd-Max at 4 bits, two codes per byte, Huffman-only zlib."""
+def sink_quant(x, raw=False):
+    """Pack row-RMS Lloyd-Max codes in nibbles for the side stream or legacy Huffman-only zlib."""
     rms = x.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-6).half()
     pos = torch.tensor(LM4, device=x.device)
     levels = torch.cat([-pos.flip(0), pos])
     q = torch.bucketize(x / rms.float(), (levels[1:] + levels[:-1]) / 2).to(torch.uint8)
-    return dict(q=_zip(_pack4(q)), rms=rms, m=int(x.shape[0]))
+    packed = _pack4(q)
+    return dict(q=packed if raw else _zip(packed), rms=rms, m=int(x.shape[0]))
 
 
 def sink_dequant(d, dim, device):
@@ -106,7 +115,8 @@ def sink_dequant(d, dim, device):
         return torch.zeros(0, dim, device=device)
     pos = torch.tensor(LM4, device=device)
     levels = torch.cat([-pos.flip(0), pos])
-    q = _unpack4(_unzip(d["q"], device), m * dim, device).view(m, dim)
+    packed = d["raw"] if "raw" in d else _unzip(d["q"], device)
+    q = _unpack4(packed, m * dim, device).view(m, dim)
     return levels[q.long()] * d["rms"].to(device).float()
 
 
@@ -126,6 +136,82 @@ def unpack_mask(p, rows, n):
         return torch.zeros(rows, 0, dtype=torch.bool, device=p.device)
     w = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.int16, device=p.device)
     return ((p.to(torch.int16)[:, :, None] & w) > 0).reshape(rows, -1)[:, :n]
+
+
+def _fold_sink(pairs):
+    # Fold each negative Lloyd-Max nibble around its central magnitude. The fold is its own inverse.
+    low = ((pairs & 8) == 0).byte() * 7
+    high = ((pairs & 128) == 0).byte() * 112
+    return pairs ^ low ^ high
+
+
+def _side_pack(values, *, sink=False):
+    x = values.reshape(-1).cpu()
+    x = (_fold_sink(x) if sink else x).int()
+    planes = torch.stack([(x >> k) & 1 for k in range(values.element_size() * 8)])
+    data = zlib.compress(pack_mask(planes).numpy().tobytes(), 1)
+    raw = values.reshape(-1).contiguous().view(torch.uint8)
+    if len(data) >= raw.numel():
+        return raw, False
+    return torch.frombuffer(bytearray(data), dtype=torch.uint8).to(values.device), True
+
+
+def _side_read(data, coded, count, dtype):
+    if not coded:
+        return data.view(dtype)
+    width = dtype.itemsize * 8
+    raw = bytearray(zlib.decompress(data.cpu().numpy().tobytes()))
+    packed = torch.frombuffer(raw, dtype=torch.uint8).view(width, (count + 7) // 8)
+    bits = unpack_mask(packed, width, count)
+    x = torch.zeros(count, dtype=torch.int32, device="cpu")
+    for k, plane in enumerate(bits):
+        x |= plane.int() << k
+    return x.to(dtype).to(data.device)
+
+
+def _pack_side(obj):
+    stats = [obj["mu"].flatten(), obj.pop("s").flatten()]
+    sinks = [block for kind in ("k", "v") for block in obj["sink"][kind]]
+    if sinks:
+        stats.append(torch.cat([block["rms"] for block in sinks]).flatten())
+    obj["mu"], floats = _side_pack(torch.cat(stats).view(torch.int16))
+    sink_coded = False
+    if sinks:
+        raw = torch.cat([block["q"] for block in sinks])
+        obj["sink"], sink_coded = _side_pack(raw, sink=True)
+    else:
+        obj["sink"] = None
+    obj["side"] = (floats, sink_coded)
+    rans = obj["rans"]
+    if rans is not None:
+        states = rans["states"]
+        packed, coded = _side_pack(states)
+        if coded:
+            rans.update(states=packed, lanes=states.numel())
+    return obj
+
+
+def _unpack_side(wire):
+    obj = dict(wire)
+    l, h, d, n = obj["layers"], obj["heads"], obj["dim"], obj["nsink"]
+    floats, sink_coded = obj["side"]
+    count = 2 * l * h
+    stats = _side_read(obj["mu"], floats, count * (d + 1 + n), torch.int16).view(torch.float16)
+    mu, s, rms = stats.split([count * d, count, count * n])
+    obj["mu"], obj["s"] = mu.view(l, 2, h, d), s.view(l, 2, h)
+    sinks = dict(k=[], v=[])
+    if n:
+        stride = (n * h * d + 1) // 2
+        raw = _side_read(obj["sink"], sink_coded, 2 * l * stride, torch.uint8)
+        if sink_coded:
+            raw = _fold_sink(raw)
+        for i, (q, scale) in enumerate(zip(raw.split(stride), rms.split(n * h))):
+            sinks["kv"[i // l]].append(dict(raw=q, rms=scale.view(-1, 1), m=n * h))
+    obj["sink"] = sinks
+    rans = obj["rans"]
+    if rans is not None and "lanes" in rans:
+        obj["rans"] = dict(rans, states=_side_read(rans["states"], True, rans["lanes"], torch.int32))
+    return obj
 
 
 def _mask_model(bits):
@@ -264,6 +350,8 @@ def _pack2_blob(obj, *, compact_tables=True):
     if compact_tables and rans is not None:
         if obj.get("pred") == "ctx":
             fields = ("sizes", "freq") if "freq" in rans else ("sizes",)
+            if "param" in rans:
+                fields = ("sizes", "cells", "param")
         else:
             fields = ("alpha", "used", "freq")
         raw = b"".join(rans[k].cpu().contiguous().numpy().tobytes() for k in fields)
@@ -308,7 +396,10 @@ def _unpack2_blob(blob):
     if rans is not None and "tables" in rans:
         raw = zlib.decompress(rans.pop("tables").cpu().numpy().tobytes())
         tables = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(blob.device)
-        if obj.get("pred") == "ctx":
+        if obj.get("ctx_model") == "param":
+            sizes, cells = tables[:-2 * NGRP].view(torch.int32).chunk(2)
+            rans.update(sizes=sizes, cells=cells, param=tables[-2 * NGRP:])
+        elif obj.get("pred") == "ctx":
             _, u_buckets, scale_buckets = obj.get("ctx_spec", CTX_726)
             groups = NGRP * u_buckets * scale_buckets
             end = groups * 4
@@ -393,6 +484,89 @@ def _ctx_bucket(u):
     return (resolution * u).round().clamp_(1 - center, center - 1).short() + center
 
 
+def _param_location(u):
+    return (u * PARAM_PHASES).round().clamp_(-PARAM_ZERO, PARAM_ZERO).int() + PARAM_ZERO
+
+
+def _param_tables():
+    # Integrate over the absolute signed literals. Both outside tails belong to the escape.
+    loc = (torch.arange(PARAM_LOCATIONS, dtype=torch.float64, device="cpu") / PARAM_PHASES) - CTX_ALPHA
+    edges = torch.arange(-CTX_ALPHA, CTX_ALPHA + 2, dtype=torch.float64, device="cpu") - 0.5
+    distance = edges - loc[:, None]
+    tables = torch.empty(3, PARAM_SCALES, PARAM_LOCATIONS, CTX_SYMBOLS, dtype=torch.int16, device="cpu")
+    for scale in range(PARAM_SCALES):
+        x = distance / (2 ** ((scale - 16) / 4))
+        normal = torch.erfc(x / -math.sqrt(2)) * 0.5
+        tail = (-math.sqrt(2) * x.abs()).exp() * 0.5
+        laplace = torch.where(x >= 0, 1 - tail, tail)
+        cdf = torch.stack((normal, (normal + laplace) * 0.5, laplace))
+        prob = torch.cat((cdf.diff(dim=-1), 1 - cdf[..., -1:] + cdf[..., :1]), -1)
+        freq = (4096 * prob).round().int().clamp_min_(1)
+        freq.scatter_add_(-1, freq.argmax(-1, keepdim=True), 4096 - freq.sum(-1, keepdim=True, dtype=torch.int32))
+        tables[:, scale] = freq
+    return tables.view(-1, CTX_SYMBOLS)
+
+
+def _param_parts(ids):
+    location = ids & 1023
+    uncertainty = (ids >> 10) & 63
+    fit_group = (ids // PARAM_GROUP_STRIDE) * 2 + (uncertainty > 0).int()
+    return location, uncertainty, fit_group
+
+
+def _param_cell(choice, location, uncertainty):
+    # Without a scale head the fitted index is absolute. With it, 16 means unit multiplier.
+    scale = choice % PARAM_SCALES
+    scale = torch.where(uncertainty > 0, (scale + uncertainty - 17).clamp(0, 31), scale)
+    return (choice // PARAM_SCALES * PARAM_SCALES + scale) * PARAM_LOCATIONS + location
+
+
+def _param_fit(symbols, groups, cost):
+    # Bound the fit cost on long items. Take one sample from each equal-sized interval.
+    sample_q, sample_ids = [], []
+    for q, ids in zip(symbols, groups):
+        if q.numel() > 4096:
+            i = torch.arange(4096, dtype=torch.int64, device=q.device)
+            start = i * q.numel() // 4096
+            width = (i + 1) * q.numel() // 4096 - start
+            # Vary the offset so repeated channels do not always occupy the sampled position.
+            index = start + ((i * 2654435761) % 2147483647) % width
+            q, ids = q[index], ids[index]
+        sample_q.append(q)
+        sample_ids.append(ids)
+    q, ids = torch.cat(sample_q).cpu(), torch.cat(sample_ids).cpu()
+    location, uncertainty, group = _param_parts(ids)
+    symbol = _ctx_symbol(q)
+    choices = torch.arange(3 * PARAM_SCALES, dtype=torch.int32, device="cpu")
+    totals = torch.zeros(2 * NGRP, len(choices), dtype=torch.int64, device="cpu")
+    for start in range(0, len(q), 8192):
+        rows = slice(start, start + 8192)
+        cell = _param_cell(choices, location[rows, None], uncertainty[rows, None])
+        loss = cost[cell * CTX_SYMBOLS + symbol[rows, None]]
+        totals.index_add_(0, group[rows], loss.long())
+    # Fall back to the spread prior for groups absent from the sample.
+    base = torch.arange(NGRP, device="cpu") % 25
+    prior = torch.stack(((16 + (base - 4) * 2).clamp(0, 31), torch.full_like(base, 16)), 1)
+    return torch.where(totals.sum(1) == 0, prior.flatten(), totals.argmin(1)).byte().to(groups[0].device)
+
+
+def _param_encode(symbols, groups, freq, cost):
+    params = _param_fit(symbols, groups, cost)
+    used = torch.zeros(len(freq), dtype=torch.bool, device=freq.device)
+    cells = []
+    for ids in groups:
+        location, uncertainty, group = _param_parts(ids)
+        cell = _param_cell(params[group].int(), location, uncertainty)
+        used[cell] = True
+        cells.append(cell)
+    active = used.nonzero().flatten().int()
+    rank = used.cumsum(0, dtype=torch.int32) - 1
+    dense = [rank[cell] for cell in cells]
+    wire = _ctx_encode(symbols, dense, freq[active])
+    wire.update(cells=active.diff(prepend=active.new_zeros(1)), param=params)
+    return wire
+
+
 def _ctx_passes(count):
     stride = 1 << (count - 1)
     yield slice(0, None, stride), 0
@@ -418,6 +592,9 @@ def _ctx_refine(ids, decoded, prediction, step, gap, weights):
     mean = (decoded[:-stride:stride].double() + right) * 0.5
     a, b = weights
     p = mean * a + prediction[interior] * b
+    if CTX_MODEL == "param":
+        target.copy_((target & ~1023) | _param_location(p / step[interior, None]))
+        return
     location = _ctx_bucket(p / step[interior, None])
     old = (target // CTX_SCALE_BUCKETS) % CTX_U_BUCKETS
     target.add_((location - old) * CTX_SCALE_BUCKETS)
@@ -461,8 +638,10 @@ def _ctx_order(groups, boundaries):
 def _ctx_encode(symbols, groups, fixed):
     # Group queues retain the order of visits within each table. Only their total lengths go on the wire.
     dev = symbols[0].device
-    boundaries = torch.arange(CTX_GROUPS + 1, dtype=torch.int16, device=dev)
-    sizes = torch.zeros(CTX_GROUPS, dtype=torch.int32, device=dev)
+    num_groups = fixed.shape[0] if fixed is not None else CTX_GROUPS
+    id_type = torch.int32 if num_groups >= 32767 else torch.int16
+    boundaries = torch.arange(num_groups + 1, dtype=id_type, device=dev)
+    sizes = torch.zeros(num_groups, dtype=torch.int32, device=dev)
     counts = sizes.new_zeros((CTX_GROUPS, CTX_SYMBOLS), dtype=torch.int64) if fixed is None else None
     blocks = []
     for sym, group in zip(symbols, groups):
@@ -485,7 +664,7 @@ def _ctx_encode(symbols, groups, fixed):
     wire["esc"] = queue[(queue < -CTX_ALPHA) | (queue > CTX_ALPHA)]
     groups = torch.repeat_interleave(boundaries[:-1], sizes.long(), output_size=n)
     # Interleave independent lanes. The short last row leaves idle lanes untouched.
-    lanes = min(n, max(32, (n + 1023) // 1024))
+    lanes = min(n, max(1 if SIDE else 32, (n + 1023) // 1024))
     steps = (n + lanes - 1) // lanes
     state = torch.full((lanes,), 1 << 15, device=dev, dtype=torch.int32)
     freq = freq.int()
@@ -516,18 +695,25 @@ class ContextQueues:
     def __init__(self, stream, fixed):
         sizes, n = stream["sizes"], stream["n"]
         dev = sizes.device
-        self.boundaries = torch.arange(CTX_GROUPS + 1, dtype=torch.int16, device=dev)
+        self.param = stream.get("param")
+        id_type = torch.int32 if sizes.numel() >= 32767 else torch.int16
+        self.boundaries = torch.arange(sizes.numel() + 1, dtype=id_type, device=dev)
         self.ends = sizes.cumsum(0, dtype=torch.int32)
         self.cursor = self.ends - sizes
         freq = stream.get("freq", fixed)
         if freq is None:
             raise ValueError("ctx stream requires fitted tables in assets.pt")
+        if self.param is not None:
+            active = stream["cells"].cumsum(0, dtype=torch.int32)
+            self.cell_rank = torch.full((len(freq),), -1, dtype=torch.int32, device=dev)
+            self.cell_rank[active] = torch.arange(len(active), dtype=torch.int32, device=dev)
+            freq = freq[active]
         freq = freq.int()
         cum = freq.cumsum(1, dtype=torch.int32) - freq
         sy = torch.arange(CTX_SYMBOLS, dtype=torch.int32, device=dev)
         # Each 32-bit slot holds the symbol, its interval start, and its frequency minus one.
         entries = (sy << 24) | (cum << 12) | (freq - 1)
-        lookup = torch.repeat_interleave(entries.flatten(), freq.flatten().long(), output_size=CTX_GROUPS * 4096)
+        lookup = torch.repeat_interleave(entries.flatten(), freq.flatten().long(), output_size=sizes.numel() * 4096)
         groups = torch.repeat_interleave(self.boundaries[:-1], sizes.long(), output_size=n)
         words, state = stream["words"], stream["states"].clone()
         lanes = state.numel()
@@ -553,9 +739,12 @@ class ContextQueues:
         self.queue = queue
 
     def take(self, groups):
+        if self.param is not None:
+            location, uncertainty, group = _param_parts(groups)
+            groups = self.cell_rank[_param_cell(self.param[group].int(), location, uncertainty)]
         ids, perm, bounds = _ctx_order(groups, self.boundaries)
         local = torch.arange(ids.numel(), dtype=torch.int32, device=ids.device)
-        result = torch.empty_like(groups)
+        result = self.queue.new_empty(groups.shape)
         result[perm] = self.queue[(self.cursor - bounds[:-1])[ids] + local]
         self.cursor += bounds.diff()
         return result
@@ -594,20 +783,28 @@ class PredState:
         return x @ self.pred["weights"][key], present, x
 
     def contexts(self, key, pos, step, width, with_prediction=False):
-        ctx = torch.zeros((len(pos), width), dtype=torch.int16, device=pos.device)
+        param = CTX_MODEL == "param"
+        ctx = torch.full((len(pos), width), PARAM_ZERO if param else 0,
+                         dtype=torch.int32 if param else torch.int16, device=pos.device)
         prediction = torch.zeros_like(ctx, dtype=torch.float64) if with_prediction else None
         p, present, x = self.ctx_prediction(key, pos)
         if p is not None:
             cols = self.pred["cols"][key]
-            buckets = _ctx_bucket(p / step[:, None])
-            if CTX_SCALE_BUCKETS > 1:
+            u = p / step[:, None]
+            buckets = _param_location(u) if param else _ctx_bucket(u)
+            if (param and "ctx_scale" in self.pred) or (not param and CTX_SCALE_BUCKETS > 1):
                 intercept, slope = self.pred["ctx_scale"][key]
                 mad = (intercept + slope * _ctx_strength(x)) / step[:, None]
-                scale = (mad >= 0.5).short()
-                if CTX_SCALE_BUCKETS == 4:
-                    scale += (mad >= 0.25).short() + (mad >= 1).short()
-                buckets = buckets * CTX_SCALE_BUCKETS + scale
-            ctx.index_copy_(1, cols, buckets.masked_fill_(~present[:, None], 0))
+                if param:
+                    sigma = mad.clamp_min(1e-8) * math.sqrt(math.pi / 2)
+                    scale = (16 + 4 * sigma.log2()).round().clamp_(0, 31).int()
+                    buckets += (scale + 1) << 10
+                else:
+                    scale = (mad >= 0.5).short()
+                    if CTX_SCALE_BUCKETS == 4:
+                        scale += (mad >= 0.25).short() + (mad >= 1).short()
+                    buckets = buckets * CTX_SCALE_BUCKETS + scale
+            ctx.index_copy_(1, cols, buckets.masked_fill_(~present[:, None], PARAM_ZERO if param else 0))
             if with_prediction:
                 prediction.index_copy_(1, cols, p.masked_fill_(~present[:, None], 0))
         return (ctx, prediction) if with_prediction else ctx
@@ -776,6 +973,8 @@ class KVCompressor:
         pred_mode = os.environ.get("KVH_PRED", "0")
         self.int_pred = pred_mode == "int"
         self.ctx_pred = pred_mode == "ctx"
+        if CTX_MODEL not in ("archive", "param") or (CTX_MODEL == "param" and not self.ctx_pred):
+            raise ValueError("KVH_CTX_MODEL=param requires KVH_PRED=ctx")
         self.ctx_passes = int(os.environ.get("KVH_CTX_PASSES", "1"))
         if self.ctx_passes not in (1, 2, 3) or (self.ctx_passes > 1 and not self.ctx_pred):
             raise ValueError("KVH_CTX_PASSES expects 1, or 2/3 with KVH_PRED=ctx")
@@ -795,11 +994,13 @@ class KVCompressor:
                 if (self.pred["order"] != "VK" or CTX_U_BUCKETS not in (8, 16, 32)
                         or CTX_SCALE_BUCKETS not in (1, 2, 4)):
                     raise ValueError("invalid ctx predictor order or bucket count")
-                if CTX_SCALE_BUCKETS > 1 and "ctx_scale" not in self.pred:
+                if CTX_MODEL != "param" and CTX_SCALE_BUCKETS > 1 and "ctx_scale" not in self.pred:
                     raise ValueError("scale buckets require fitted ctx_scale weights")
                 if self.ctx_passes > 1 and "ctx_temporal" not in self.pred:
                     raise ValueError("temporal passes require fitted ctx_temporal weights")
                 if policy == "fixed":
+                    if CTX_MODEL == "param":
+                        raise ValueError("parametric contexts cannot use fixed histogram tables")
                     if self.ctx_spec != CTX_726:
                         raise ValueError("fixed ctx tables require independent layers and the original eight buckets")
                     self.ctx_freq = a["ctx_freq"]
@@ -807,6 +1008,9 @@ class KVCompressor:
                         raise ValueError("fixed ctx tables need positive frequencies summing to 4096 in every row")
                 elif policy != "archive":
                     raise ValueError("KVH_CTX_TABLES must be archive or fixed")
+                elif CTX_MODEL == "param":
+                    self.ctx_freq = _param_tables()
+                    self.param_cost = (-256 * (self.ctx_freq.float() / 4096).log2()).round().short().flatten()
         elif pred_mode != "0":
             raise ValueError("KVH_PRED must be 0, 1, int or ctx")
         if self.tiers and self.unit != "head":
@@ -828,7 +1032,7 @@ class KVCompressor:
                 self._pred["cols"] = {k: t.to(dev) for k, t in self.pred["cols"].items()}
                 dtype = torch.float64 if self.lossless_pred else torch.float32
                 self._pred["weights"] = {k: w.to(dev, dtype) for k, w in self.pred["weights"].items()}
-                if self.ctx_pred and CTX_SCALE_BUCKETS > 1:
+                if self.ctx_pred and "ctx_scale" in self.pred and (CTX_SCALE_BUCKETS > 1 or CTX_MODEL == "param"):
                     self._pred["ctx_scale"] = {k: w.to(dev, dtype) for k, w in self.pred["ctx_scale"].items()}
                 if self.ctx_passes > 1:
                     self._pred["ctx_temporal"] = self.pred["ctx_temporal"].to(dev, dtype)
@@ -1114,7 +1318,7 @@ class KVCompressor:
         else:
             q = symbols.masked_fill(~cmask, 0).float()
             coeff = self._reconstruct(q, dict(body=body, stepr=step), shrink)
-            groups = torch.empty_like(symbols)
+            groups = torch.empty_like(symbols, dtype=torch.int32 if CTX_MODEL == "param" else symbols.dtype)
         for h, (a, m, b) in enumerate(rec["spans"]):
             if a == b:
                 continue
@@ -1127,8 +1331,9 @@ class KVCompressor:
             if "high" in rec:
                 body_group = torch.where(rec["high"][a:m, None], rec["gh"][h], body_group)
             body_rows = m - a
-            ids[:body_rows] += body_group.short() * CTX_BUCKETS
-            ids[body_rows:] += rec["gt"][h].short() * CTX_BUCKETS
+            stride = PARAM_GROUP_STRIDE if CTX_MODEL == "param" else CTX_BUCKETS
+            ids[:body_rows] += body_group.to(ids.dtype) * stride
+            ids[body_rows:] += rec["gt"][h].to(ids.dtype) * stride
             for part, gap in _ctx_passes(self.ctx_passes):
                 if gap:
                     weights = self._pred["ctx_temporal"][l, j, h, gap - 1]
@@ -1266,8 +1471,8 @@ class KVCompressor:
                     state.layer(l)
                 raw = [K[0].float().transpose(0, 1), V[0].float().transpose(0, 1)]  # [tokens, heads, dim], post-RoPE
                 if nsink:
-                    sk.append(sink_quant(raw[0][:nsink].reshape(-1, d) @ hm))
-                    sv.append(sink_quant(raw[1][:nsink].reshape(-1, d) @ hm))
+                    sk.append(sink_quant(raw[0][:nsink].reshape(-1, d) @ hm, raw=SIDE))
+                    sv.append(sink_quant(raw[1][:nsink].reshape(-1, d) @ hm, raw=SIDE))
                 raw[0] = rope(raw[0], cos, sin, inverse=True)
                 xs, ml, sl = [], [], []
                 for j in (0, 1):
@@ -1390,10 +1595,16 @@ class KVCompressor:
                         parts[-2:] = reversed(parts[-2:])
             rans = None
             if any(part.numel() for part in syms):
-                if self.ctx_pred:
+                if CTX_MODEL == "param":
+                    rans = _param_encode(syms, grps, self._ctx_freq, self.param_cost)
+                elif self.ctx_pred:
                     rans = _ctx_encode(syms, grps, self._ctx_freq)
                 else:
-                    rans = tcoder.encode(torch.cat(syms), torch.cat(grps), NGRP)
+                    codes, groups = torch.cat(syms), torch.cat(grps)
+                    if SIDE and codes.numel() < 256 * 1024:
+                        rans = tcoder.encode(codes, groups, NGRP, streams=(codes.numel() + 1023) // 1024)
+                    else:
+                        rans = tcoder.encode(codes, groups, NGRP)
             rows = L * H if self.unit == "head" else L
             obj = dict(rans=rans,
                        mask=pack_mask(mask.reshape(rows, nbody)), unit=int(self.unit == "layer"),
@@ -1403,6 +1614,8 @@ class KVCompressor:
                        steps=header)
             if state:
                 obj["pred"] = self.pred_tag
+                if CTX_MODEL == "param":
+                    obj["ctx_model"] = "param"
                 if self.ctx_pred and self.ctx_spec != CTX_726:
                     obj["ctx_spec"] = self.ctx_spec
                 if self.ctx_passes > 1:
@@ -1417,6 +1630,8 @@ class KVCompressor:
                 obj["shrink"] = fitted if fitted is not None else self.shrink
             if any(norm_parts):
                 obj["norm"] = tuple(torch.cat(parts) if parts else None for parts in norm_parts)
+            if SIDE:
+                obj = _pack_side(obj)
             if self.log:
                 rel = (err / den.clamp_min(1e-12)).tolist()
                 stats = {}
@@ -1425,7 +1640,7 @@ class KVCompressor:
                                  norm_checked_kv=checked_rows)
                 stats.update(n=n, kept=float(mask.float().mean()) if mask.numel() else 0.0,
                              rans=_nbytes(obj["rans"]), mask=_nbytes(obj["mask"]),
-                             ms=_nbytes(obj["mu"]) + _nbytes(obj["s"]), sink=_nbytes(obj["sink"]),
+                             ms=_nbytes(obj["mu"]) + _nbytes(obj.get("s")), sink=_nbytes(obj["sink"]),
                              rn=_nbytes(obj["rn"]), other=_nbytes(obj.get("columns")) + _nbytes(fitted)
                              + _nbytes(obj.get("tiers")), rel_k=rel[0], rel_v=rel[1])
                 with open(self.log, "a") as f:
@@ -1442,7 +1657,7 @@ class KVCompressor:
                             continue
                         q, group = next(streams)
                         if self.ctx_pred:
-                            group = (group // CTX_BUCKETS).byte()
+                            group = (group // (PARAM_GROUP_STRIDE if CTX_MODEL == "param" else CTX_BUCKETS)).byte()
                         live = self._code_mask(rec).cpu()
                         if self.ctx_passes > 1:
                             visit = _ctx_visit_order(rec, self.ctx_passes).cpu()
@@ -1484,6 +1699,8 @@ class KVCompressor:
     def decompress(self, c):
         if "pack2" in c:
             c = _unpack2_blob(c["pack2"])
+        if "side" in c:
+            c = _unpack_side(c)
         dev = c["mu"].device
         L, H, d, n = c["layers"], c["heads"], c["dim"], c["n"]
         nsink, ntail = c["nsink"], c["ntail"]
@@ -1502,6 +1719,8 @@ class KVCompressor:
                 raise ValueError("archive requires matching ctx layer and bucket settings")
             if self.ctx_pred and c.get("ctx_passes", 1) != self.ctx_passes:
                 raise ValueError("archive requires matching ctx pass count")
+            if self.ctx_pred and c.get("ctx_model", "archive") != CTX_MODEL:
+                raise ValueError("archive requires matching ctx model")
             state = PredState(nbody, self._pred)
             order = tuple("KV".index(k) for k in self.pred["order"])
         dv = H * d if self.unit == "layer" else d
