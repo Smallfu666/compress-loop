@@ -19,16 +19,32 @@ export HF_HUB_OFFLINE=1
 BASE=$KVH_STORE/base/${KVH_REV:0:8}/s16.jsonl
 
 # The login image and the compute image are not the same; resolve an interpreter that can import the stack.
+# The sglang image is not on every node and its site-packages path differs, so try every python on the node both
+# plain and with each /opt site-packages directory on PYTHONPATH.
 PY=""
-SP=/opt/sglang/lib/python3.12/site-packages
-for cand in python python3 /opt/sglang/bin/python /opt/sglang/bin/python3 /usr/bin/python3.12 /usr/bin/python3; do
+can() { "$1" -c 'import torch, transformers, pyarrow' >/dev/null 2>&1; }
+SPS=$(ls -d /opt/*/lib/python3*/site-packages 2>/dev/null)
+CANDS="python python3 $(ls /opt/*/bin/python3 2>/dev/null) $(ls "$HOME"/.conda/envs/*/bin/python 2>/dev/null) \
+  $(ls /usr/bin/python3.* 2>/dev/null) $(ls /work/$USER/*/venv/bin/python 2>/dev/null)"
+for cand in $CANDS; do
   command -v "$cand" >/dev/null 2>&1 || continue
-  if "$cand" -c 'import torch, pyarrow, transformers' >/dev/null 2>&1; then PY=$cand; break; fi
-  if [ -d "$SP" ] && PYTHONPATH="$SP${PYTHONPATH:+:$PYTHONPATH}" \
-       "$cand" -c 'import torch, pyarrow, transformers' >/dev/null 2>&1; then
-    export PYTHONPATH="$SP${PYTHONPATH:+:$PYTHONPATH}"; PY=$cand; break
-  fi
+  if can "$cand"; then PY=$cand; break; fi
+  for sp in $SPS; do
+    if PYTHONPATH="$sp${PYTHONPATH:+:$PYTHONPATH}" can "$cand"; then
+      export PYTHONPATH="$sp${PYTHONPATH:+:$PYTHONPATH}"; PY=$cand; break 2
+    fi
+  done
 done
+if [ -z "$PY" ]; then
+  echo "no interpreter with torch+pyarrow+transformers on $(hostname)"
+  echo "candidates: $CANDS"; echo "site-packages: $SPS"
+  echo "which -a python python3: $(which -a python python3 2>/dev/null | tr '\n' ' ')"
+  echo "ls /opt: $(ls /opt 2>/dev/null | tr '\n' ' ')"
+  for cand in $CANDS; do
+    command -v "$cand" >/dev/null 2>&1 && echo "  $cand ($("$cand" -V 2>&1 | tr -d '\n')): $("$cand" -c 'import torch' 2>&1 | tail -1)"
+  done
+  exit 6
+fi
 [ -n "$PY" ] || { echo "no interpreter with torch+pyarrow+transformers on $(hostname)"; exit 6; }
 echo "=== node $(hostname) $(date -Is) python $PY ($("$PY" -V 2>&1))"
 "$PY" -c 'import torch, transformers, pyarrow; print("torch", torch.__version__, "transformers", transformers.__version__)'
