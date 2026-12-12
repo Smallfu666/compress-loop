@@ -147,9 +147,11 @@ def load_model_and_harness(args, need_harness):
         os.environ.update(PROTOCOL_ENV)
         sys.path.insert(0, str(SOL.parent))  # harness.py lives in kvhack/
         import harness  # noqa: F401  registers kvh BEFORE the model is constructed
-        from transformers.modeling_utils import AttentionInterface
-        if "kvh" not in AttentionInterface:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        if "kvh" not in ALL_ATTENTION_FUNCTIONS.valid_keys():
             raise RuntimeError("harness imported but did not register kvh before model construction")
+        if ALL_ATTENTION_FUNCTIONS.get("kvh") is not harness.kvh_attention:
+            raise RuntimeError("the registered kvh callable is not harness.kvh_attention")
     if need_harness:
         if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
             raise RuntimeError("the prefix gate requires exactly one allocated, usable GPU")

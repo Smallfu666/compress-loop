@@ -207,8 +207,9 @@ class TestRuntimeOrder(unittest.TestCase):
             _os.environ.update(drv.PROTOCOL_ENV)
             sys.path.insert(0, str(Path(drv.SOL).parent))
             import harness  # registers kvh with AttentionInterface at import time
-            from transformers.modeling_utils import AttentionInterface
-            self.assertIn("kvh", AttentionInterface)
+            from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+            self.assertIn("kvh", ALL_ATTENTION_FUNCTIONS.valid_keys())
+            self.assertIs(ALL_ATTENTION_FUNCTIONS.get("kvh"), harness.kvh_attention)
             self.assertEqual(_os.environ.get("KVH_MASKMODE"), "normal")
         finally:
             _os.environ.clear()

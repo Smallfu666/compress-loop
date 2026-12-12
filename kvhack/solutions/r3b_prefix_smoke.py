@@ -55,9 +55,11 @@ def assert_parent_config(comp, model):
 
 def assert_real_kvh_registration():
     """The local synthetic test's skip is not accepted as a live registration check."""
-    from transformers.modeling_utils import AttentionInterface
-    if "kvh" not in AttentionInterface:
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    if "kvh" not in ALL_ATTENTION_FUNCTIONS.valid_keys():
         raise RuntimeError("kvh is not registered after the explicit harness import")
+    if ALL_ATTENTION_FUNCTIONS.get("kvh") is not harness.kvh_attention:
+        raise RuntimeError("the registered callable is not harness.kvh_attention")
 
 
 def _equal(actual, expected, layer, kind):
