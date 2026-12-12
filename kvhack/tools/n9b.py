@@ -185,7 +185,7 @@ def compress_block(l, j, src, mask_l, steps, nctx, mode, repair, st):
     H, d = src.shape[1], src.shape[3]
     nsink = min(SINK, nctx)
     cos, sin = v10.rope_cos_sin(nctx, d, DEV)
-    raw = src[0].float().transpose(0, 1)                            # [nctx, H, d], post-RoPE
+    raw = src[0][:, :nctx].float().transpose(0, 1)                   # [nctx, H, d], post-RoPE
     if j == 0:
         raw = v10.rope(raw, cos, sin, inverse=True)                 # the codec stores de-RoPE'd keys
     mu = raw[nsink:].mean(0)
@@ -315,7 +315,7 @@ def run_item(model, cfg, item, args):
     kv = [(cap[l][0], cap[l][1]) for l in range(cfg.num_hidden_layers)]
     del cap
     torch.cuda.empty_cache()
-    S = torch.stack(scores)
+    S = torch.stack(scores)[:, :, :nctx]           # the codec scores the compressed region only
     c = object.__new__(v10.KVCompressor)
     c.keep, c.unit = args.keep, "head"
     mask = c._select(S, min(SINK, nctx), max(nctx - min(SINK, nctx), 0), min(TAIL, nctx))
