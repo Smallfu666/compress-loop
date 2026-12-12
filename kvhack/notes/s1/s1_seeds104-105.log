@@ -1,0 +1,12 @@
+seed 104: P=2338 held lines 30
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.905 logZ 0.876  F64 out 0.461 logZ 0.358  F128 out 0.410 logZ 0.309  F1024 out 0.406 logZ 0.294
+  R2 F64: K layers 0/1/2/mid/last 0.971/0.935/0.874/0.510/0.807  V 0.952/0.935/0.905/0.423/0.738  median K 0.752 V 0.777
+  R2 F128: K layers 0/1/2/mid/last 0.999/0.976/0.904/0.522/0.844  V 0.999/0.978/0.946/0.448/0.787  median K 0.777 V 0.811
+  R2 F1024: K layers 0/1/2/mid/last 1.000/0.977/0.905/0.521/0.846  V 1.000/0.980/0.947/0.450/0.788  median K 0.777 V 0.811
+seed 105: P=2378 held lines 30
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.886 logZ 0.867  F64 out 0.418 logZ 0.327  F128 out 0.381 logZ 0.276  F1024 out 0.379 logZ 0.262
+  R2 F64: K layers 0/1/2/mid/last 0.971/0.936/0.876/0.526/0.812  V 0.951/0.938/0.908/0.419/0.741  median K 0.754 V 0.781
+  R2 F128: K layers 0/1/2/mid/last 0.999/0.979/0.909/0.540/0.851  V 0.999/0.982/0.950/0.443/0.793  median K 0.779 V 0.815
+  R2 F1024: K layers 0/1/2/mid/last 1.000/0.980/0.910/0.539/0.852  V 1.000/0.983/0.951/0.445/0.794  median K 0.779 V 0.815
+pooled held: full out 0.0000 logZ 0.0000  A out 1.0000 logZ 1.0000  B out 0.8962 logZ 0.8719  F64 out 0.4415 logZ 0.3428  F128 out 0.3969 logZ 0.2926  F1024 out 0.3940 logZ 0.2786
+gate (out <= 0.8 A and logZ <= A): F64 True, F128 True -> pass; fit 128 s, total 385 s

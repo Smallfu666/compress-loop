@@ -51,3 +51,31 @@ Also reported: the surrogate's R² for K and V per layer.
 
 Fitting on the same synthetic distribution as the test makes this optimistic. A fail kills the idea; a pass only
 motivates an 8B check.
+
+## Result (4750a39, local CPU, 2 threads, rc 0, 385 s including 128 s of fitting)
+
+Held SSE against the full cache relative to drop (A), pooled over documents 104 and 105, 60 held lines:
+
+| arm | output | logZ |
+|---|---|---|
+| A drop | 1.000 | 1.000 |
+| B P11 mean summary | 0.896 | 0.872 |
+| **F64** | **0.442** | **0.343** |
+| F128 | 0.397 | 0.293 |
+| F1024 (full embedding, counterfactual) | 0.394 | 0.279 |
+
+- Both documents agree: F64 is 0.461/0.358 on 104 and 0.418/0.327 on 105.
+- Surrogate R² (median over layers): F64 K .75, V .78; F128 K .78, V .81.
+  - Layer 0 is .97 at rank 64 and .999 at rank 128.
+  - Middle layers are only .42–.54.
+- **Gate passes at F64.**
+
+**What this does not show.**
+- **In distribution:** the surrogate was fitted on documents from the same synthetic generator (names, cities, filler
+  sentences) as the test documents.
+- **Not submittable as built.** `decompress` may not use the model's weights or a copy of them.
+  - F1024 is the embedding matrix itself: a counterfactual upper bound only, not submittable.
+  - F64 and F128 are PCA projections of that matrix, so they are not submittable either.
+- **Next check:** a token table and map learned only from public calibration text, with K/V activations as targets,
+  scored on documents of a different kind. The asset budget and the rules are checked again then.
+- **Not shown:** containment or P on Qwen3-8B; no GPU and no submission here.
