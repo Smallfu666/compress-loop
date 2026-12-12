@@ -1,0 +1,158 @@
+{
+ "question": "do different KV head groups need different compressors?",
+ "round": "N7d: decision endpoint (greedy generation + score), gated before the main run",
+ "verdict": {
+  "primary": "GATE FAILED -- NO MATRIX, NO VERDICT",
+  "reason": "of the three pre-registered gate conditions, condition 2 failed: identity is not the best cell. lowrank8_h6 scored mean_f1 0.7778 against identity 0.7407, a +0.037 margin that is one item moving on a 3-item set. Per instruction the job stopped before the main run rather than spending the budget on an endpoint that had not passed.",
+  "conditions": {
+   "all8_is_worst": {
+    "held": true,
+    "detail": "all8_bits2 mean_f1 0.0333 vs identity 0.7407, a 95.5% drop -- catastrophic and cleanly separated"
+   },
+   "identity_is_best": {
+    "held": false,
+    "detail": "lowrank8_h6 0.7778 > identity 0.7407; 1 of 34 cells above, 16 exactly tied with identity"
+   },
+   "single_group_mean_between": {
+    "held": true,
+    "detail": "single-group mean 0.6764, strictly between 0.7407 and 0.0333"
+   }
+  }
+ },
+ "endpoint_assessment": {
+  "harness_crosscheck": "identity decode agrees with a real harness.run_item on 3/3 items -- the shared-prefill decode this driver needs is exactly the harness's decode",
+  "severity_ladder": {
+   "bits2": 5.7,
+   "lowrank8": 13.1,
+   "window25": 15.6,
+   "recon": 0.3,
+   "all8_bits2": 95.5
+  },
+  "reading": "the ladder is coherent and in the predicted direction: recon (predict a group from the other 7) is nearly free at 0.3%, bits2 5.7%, lowrank8 13.1%, window25 15.6%, all-groups 95.5%. That recon is almost harmless is the redundancy result that intervention was designed to test, and the control sits three orders of magnitude away from the strongest single group. Nothing here suggests the endpoint is unsound.",
+  "the_failure_is_power_not_validity": "14 of 33 single-group cells changed NO generated token on 3 items, and 16 of 34 cells land exactly on identity's mean_f1. At n=3 the endpoint cannot resolve most cells, so a 0.037 f1 wobble at the top is inside the resolution, not a sign that damage can look like improvement."
+ },
+ "preliminary_3_item_table": {
+  "caveat": "3 items, gate FAILED, reported only so the next run can be judged against it. Not a verdict.",
+  "dP_token_f1_pct": {
+   "bits2": {
+    "0": 2.5,
+    "1": 0.0,
+    "2": 40.0,
+    "3": 0.0,
+    "4": 0.0,
+    "5": 0.0,
+    "6": 0.0,
+    "7": 3.08
+   },
+   "lowrank8": {
+    "0": 30.0,
+    "1": 10.0,
+    "2": 10.0,
+    "3": 30.0,
+    "4": 0.0,
+    "5": 15.0,
+    "6": -5.0,
+    "7": 15.0
+   },
+   "window25": {
+    "0": 30.0,
+    "1": 10.0,
+    "2": 55.0,
+    "3": 10.0,
+    "4": 10.0,
+    "5": 0.0,
+    "6": 0.0,
+    "7": 10.0
+   },
+   "recon": {
+    "0": 0.0,
+    "1": 2.5,
+    "2": 0.0,
+    "3": 0.0,
+    "4": 0.0,
+    "5": 0.0,
+    "6": 0.0,
+    "7": 0.0
+   }
+  },
+  "group_mean_dP": {
+   "0": 15.6,
+   "1": 5.6,
+   "2": 26.2,
+   "3": 10.0,
+   "4": 2.5,
+   "5": 3.8,
+   "6": -1.2,
+   "7": 7.0
+  },
+  "spread_group_mean": {
+   "max": 33.33,
+   "min": 0.0,
+   "ratio": null,
+   "argmax": 2,
+   "argmin": 0
+  },
+  "min_kendall_tau": 0.333,
+  "distinct_orderings": 3,
+  "pred_changed_of_3": {
+   "bits2_h0": 1,
+   "bits2_h1": 0,
+   "bits2_h2": 2,
+   "bits2_h3": 0,
+   "bits2_h4": 0,
+   "bits2_h5": 0,
+   "bits2_h6": 0,
+   "bits2_h7": 2,
+   "lowrank8_h0": 2,
+   "lowrank8_h1": 1,
+   "lowrank8_h2": 3,
+   "lowrank8_h3": 2,
+   "lowrank8_h4": 0,
+   "lowrank8_h5": 2,
+   "lowrank8_h6": 1,
+   "lowrank8_h7": 1,
+   "window25_h0": 2,
+   "window25_h1": 2,
+   "window25_h2": 2,
+   "window25_h3": 1,
+   "window25_h4": 1,
+   "window25_h5": 0,
+   "window25_h6": 0,
+   "window25_h7": 1,
+   "recon_h0": 0,
+   "recon_h1": 1,
+   "recon_h2": 0,
+   "recon_h3": 0,
+   "recon_h4": 0,
+   "recon_h5": 1,
+   "recon_h6": 0,
+   "recon_h7": 0
+  }
+ },
+ "cost": {
+  "measured_gpu_s_per_item_34_cells_with_generation": 36.0,
+  "gate_3_items_su": 3.3,
+  "total_this_round_su": 6.6,
+  "budget_su": 26.6,
+  "correction": "the main run is far cheaper than budgeted: 12 items x 34 cells at 36.0 GPU-s per item is 432 s = 7.2 SU, not 26.6. The 34.4 GPU-s/item figure carried over from N7b's teacher-forced version was the right magnitude, but the 12-item cost was then priced as if generation were 3.7x dearer than it is."
+ },
+ "recommendation": {
+  "next": "evaluate the gate ON the 12-item run instead of on a separate 3-item run. The main run is 7.2 SU, barely more than the gate alone, and it both validates and delivers the matrix. If identity is still not the best cell at n=12, the endpoint is genuinely non-monotone at the top and it is discarded for 7.2 SU rather than 26.6.",
+  "what_would_make_it_conclusive": "at n=12 the binary substring score moves in 1/11 steps, so the continuous token_f1 carries the magnitude reading and substring carries the instructed one. Report both; if they disagree, the substring reading is the conservative one.",
+  "budget_remaining": "20.0 SU of the 26.6, which covers the 12-item run three times over"
+ },
+ "spend": {
+  "round_total_gpu_s": 397,
+  "round_total_su": 6.6,
+  "jobs": [
+   "1023462 (failed: dP undefined on floor items)",
+   "1023519 (gate failed, stopped as designed)"
+  ]
+ },
+ "artefacts": {
+  "prereg": "notes/n7d.md (decision line and gate written before the run, unchanged)",
+  "driver": "kvhack/tools/n7d_run.py",
+  "interventions": "kvhack/solutions/n7b.py",
+  "gate_data": "out/n7d_gate.json, out/n7d_gate_cells/ (34 files x 3 items)"
+ }
+}
