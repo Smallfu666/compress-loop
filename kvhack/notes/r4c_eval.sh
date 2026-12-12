@@ -23,10 +23,14 @@ BASE=$KVH_STORE/base/${KVH_REV:0:8}/s16.jsonl
 # plain and with each /opt site-packages directory on PYTHONPATH.
 PY=""
 can() { "$1" -c 'import torch, transformers, pyarrow' >/dev/null 2>&1; }
+# A caller-supplied interpreter wins: the GB200 nodes carry no torch at all, so the only way in is a /work venv
+# (R4C_PY) plus a --target install for whatever that venv lacks (R4C_PYPATH, e.g. pyarrow).
+[ -n "${R4C_PYPATH:-}" ] && export PYTHONPATH="$R4C_PYPATH${PYTHONPATH:+:$PYTHONPATH}"
+if [ -n "${R4C_PY:-}" ] && can "$R4C_PY"; then PY=$R4C_PY; fi
 SPS=$(ls -d /opt/*/lib/python3*/site-packages 2>/dev/null)
 CANDS="python python3 $(ls /opt/*/bin/python3 2>/dev/null) $(ls "$HOME"/.conda/envs/*/bin/python 2>/dev/null) \
   $(ls /usr/bin/python3.* 2>/dev/null) $(ls /work/$USER/*/venv/bin/python 2>/dev/null)"
-for cand in $CANDS; do
+[ -n "$PY" ] || for cand in $CANDS; do
   command -v "$cand" >/dev/null 2>&1 || continue
   if can "$cand"; then PY=$cand; break; fi
   for sp in $SPS; do
