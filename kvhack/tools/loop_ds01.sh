@@ -20,13 +20,13 @@ pk() { local n=$1 k=$2; shift 2
   echo "packed $n keep=$k"
 }
 pk keep20 0.20
-pk keep15 0.15
+# keep15 measured: P 84.71 at 84.51x
 pk keep12 0.12
-pk keep10 0.10
+# keep10 measured: P 82.64 at 123.52x
 cd ..
 
 set +e
 SB_SETS="${SB_SETS:-r16}" \
-SB_CANDS="keep20=out/keep20 keep15=out/keep15 keep12=out/keep12 keep10=out/keep10" \
-SB_GPUS="${SB_GPUS:-2}" bash kvhack/tools/sbench.sh
+SB_CANDS="${SB_CANDS:-keep20=out/keep20 keep12=out/keep12}" \
+SB_GPUS="${SB_GPUS:-1}" bash kvhack/tools/sbench.sh
 echo "sbench rc=$?"
