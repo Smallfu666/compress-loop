@@ -8,3 +8,9 @@ Allocate the original total non-sink row count nearly equally among heads and pr
     python kvhack/notes/p18/build.py CONTROL_PACK_DIR NEW_RESEARCH_DIR
 
 A generated source file is not a validated competition candidate. Check paired 8B generation, real torch.save bytes, head counts, peaks and timing against the source pack on fresh public prompts before considering deployment.
+
+## CPU integration at 67602ee
+
+All three tests passed. The tiny Qwen3 fixture uses a 523-token synthetic prefix, two layers, three KV heads and two query heads per KV head. The explicit eager-attention reference checks the causal denominator and query grouping. Hook cleanup is checked after both normal return and a forced exception. The original decoder and a fresh derived decoder without a model produced equal tensors. A separate local bf16 check had maximum absolute score error 0.001403 or less. The local Transformers version warns of future deprecation of the cache keyword.
+
+The full-size research pack derived from #94 was 108,703 bytes plus the original 100,763,271-byte asset. Its constructor loaded and the decoder method was inherited unchanged. See [build hashes and scope](https://github.com/Smallfu666/compress-loop/issues/111). No 8B generation or GPU timing was run.
