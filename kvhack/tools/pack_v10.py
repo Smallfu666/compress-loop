@@ -3,6 +3,8 @@
 Usage: python tools/pack_v10.py --klt klt_v1.pt --kvzap assets_kvzap.pt --unit layer --fit all \
            --out-dir out/v10 [--sens sens.pt] [--pred weights.pt [--pred-previous-layer]] [KVH_KEEP=0.2 ...]
 
+For fixed ctx tables use a fit_pred.py --ctx-from bundle with --pred, KVH_PRED=ctx and KVH_CTX_TABLES=fixed.
+
 compress.py is solutions/v10.py with the rANS codec inlined and every KVH_* lookup replaced by the value given on
 the command line (the source default otherwise); the output may not read the environment, import a second module or
 add to sys.path, so the judge can load it by path.  assets.pt holds the KVzap scorer as it is, plus the fitted basis
@@ -149,13 +151,12 @@ def measured_pack2_layout(path, arm):
                                 for k in ("mask", "blob", "blob_tables")})
 
 
-def load_pred(args, var):
+def load_pred(args, var, bundle):
     sys.path.insert(0, os.path.join(HERE, ".."))
     from solutions.v10 import pred_sources
 
     if args.unit != "head" or args.fit != "all":
         raise SystemExit("--pred requires the head_all basis used for calibration")
-    bundle = torch.load(args.pred, map_location="cpu", weights_only=True)
     for asset in ("klt", "kvzap"):
         if sha256(getattr(args, asset)) != bundle[asset + "_sha256"]:
             raise SystemExit(f"predictor was fitted with a different {asset} asset")
@@ -198,15 +199,19 @@ def main(argv=None):
         print("KVH_LOG is fixed to the empty string in the packed file", file=sys.stderr)
     vals.pop("KVH_DUMP", None)
     pred_mode = vals.get("KVH_PRED", "1" if a.pred else "0")
-    if pred_mode not in (("1", "int") if a.pred else ("0",)):
+    if pred_mode not in (("1", "int", "ctx") if a.pred else ("0",)):
         raise SystemExit("KVH_PRED must agree with --pred")
+    policy = vals.get("KVH_CTX_TABLES", "archive")
+    if policy not in ("archive", "fixed") or (policy == "fixed" and pred_mode != "ctx"):
+        raise SystemExit("fixed tables require KVH_PRED=ctx and KVH_CTX_TABLES=fixed")
     if a.pred_previous_layer and not a.pred:
         raise SystemExit("--pred-previous-layer requires --pred")
     layout = None
     if a.bytes_probe:
-        if vals.get("KVH_PACK2") != "1" or pred_mode not in ("int", "0"):
-            raise SystemExit("--bytes-probe requires KVH_PACK2=1 and a plain or integer control")
-        layout = measured_pack2_layout(a.bytes_probe, "int" if pred_mode == "int" else "plain")
+        if vals.get("KVH_PACK2") != "1" or pred_mode not in ("int", "0", "ctx"):
+            raise SystemExit("--bytes-probe requires KVH_PACK2=1 and a plain, int or ctx arm")
+        arm = f"ctx_{policy}" if pred_mode == "ctx" else ("int" if pred_mode == "int" else "plain")
+        layout = measured_pack2_layout(a.bytes_probe, arm)
 
     key = f"{'head' if a.unit == 'head' else 'lay'}_{a.fit}"
     store = torch.load(a.klt, map_location="cpu", weights_only=True)
@@ -222,9 +227,16 @@ def main(argv=None):
         raise SystemExit(f"{a.kvzap} scores {kv['w'].shape[0]} layers but {a.klt} has {q.shape[0]}")
     assets = dict(w=kv["w"], b=kv["b"], q=q, scale=scale, var=var.float(), unit=a.unit)
     if a.pred:
-        assets["pred"] = load_pred(a, var)
-        if pred_mode == "int" and (assets["pred"]["order"] != "VK" or assets["pred"]["previous"]):
-            raise SystemExit("KVH_PRED=int requires VK independent predictor weights")
+        bundle = torch.load(a.pred, map_location="cpu", weights_only=True)
+        assets["pred"] = load_pred(a, var, bundle)
+        if pred_mode in ("int", "ctx") and (assets["pred"]["order"] != "VK" or assets["pred"]["previous"]):
+            raise SystemExit(f"KVH_PRED={pred_mode} requires VK independent predictor weights")
+        if policy == "fixed":
+            from solutions.v10 import valid_ctx_freq
+            freq = bundle.get("ctx_freq")
+            if not valid_ctx_freq(freq):
+                raise SystemExit("predictor needs fixed tables from fit_pred.py --ctx-from")
+            assets["ctx_freq"] = freq
         vals["KVH_PRED"] = pred_mode
     if a.sens:
         mult = torch.load(a.sens, map_location="cpu", weights_only=True).get("mult")
