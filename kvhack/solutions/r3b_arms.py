@@ -3,10 +3,10 @@
 This is the CPU-verifiable core of the r3b public-calibration kill gate (see
 ../notes/r3b_gate_prereg.md, committed before any implementation).  What it does:
 
-- Consumes a frozen capture (dict, schema 1): the parent's actual per-(layer,head) selection
-  (rows/head/counts + mask), raw post-RoPE K rows at those positions, the parent-decoded V rows,
-  the parent's fp16 mu/s constants [L, 2, H, d], the parent's coded sinks, the capture's own
-  prefill Sigma_q, and the token ids.  Nothing is re-selected or re-fitted here.
+- Consumes a frozen capture (dict, schema 2): the parent's actual per-(layer,head) selection,
+  its full-float32 normalized X_sel/X_sel_v coefficients before KLT, archival fp16 mu/s,
+  parent-decoded V and coded sinks, the capture's own prefill Sigma_q, and the token ids.
+  Nothing is re-selected or re-fitted here.
 - Encodes the K stream (optionally V, for the v10 equivalence check) exactly like v10's plain
   path: per (layer, kind, head) coded domain y = ((raw - mu)/s) @ basis; the spread-based column
   drop and half-octave table ids of v10's _groups; round-half-to-even with the +-32767 clamp;
@@ -186,9 +186,11 @@ def _layer_stream(capture, assets, l, j, steps, want="encode"):
         (steps["v_matrix"], steps["v_matrix_tail"])
     body_v, tail_v = (steps["values"], steps["values_tail"]) if j == 0 else \
         (steps["v_values"], steps["v_values_tail"])
-    basis, var = assets["basis"][l, j], assets["var"][l, j]
-    X = (capture["X_sel"] if j == 0 else capture["X_sel_v"])[l]
-    rows, head = capture["rows"][l], capture["head"][l]
+    dev = capture["mu"].device
+    body, tail, body_v, tail_v = (x.to(dev) for x in (body, tail, body_v, tail_v))
+    basis, var = assets["basis"][l, j].to(dev), assets["var"][l, j].to(dev)
+    X = (capture["X_sel"] if j == 0 else capture["X_sel_v"])[l].to(dev)
+    rows, head = capture["rows"][l].to(dev), capture["head"][l].to(dev)
     out = []
     off = 0
     for h in range(capture["heads"]):
@@ -196,28 +198,30 @@ def _layer_stream(capture, assets, l, j, steps, want="encode"):
         a, m, b = off, off + Rh - min(capture["ntail"], Rh), off + Rh
         off = b
         if b <= a:
-            out.append(dict(y=torch.zeros(0, capture["dim"]), q=None, cmask=torch.zeros(0, capture["dim"], dtype=torch.bool),
-                            grp=torch.zeros(0, capture["dim"], dtype=torch.uint8),
-                            step_mat=torch.zeros(0, capture["dim"]), pos=rows[a:b].long()))
+            out.append(dict(y=torch.zeros(0, capture["dim"], device=dev), q=None,
+                            cmask=torch.zeros(0, capture["dim"], dtype=torch.bool, device=dev),
+                            grp=torch.zeros(0, capture["dim"], dtype=torch.uint8, device=dev),
+                            step_mat=torch.zeros(0, capture["dim"], device=dev),
+                            pos=rows[a:b].long()))
             continue
         y = X[a:b] @ basis[h]
         spread = var[h].double().clamp_min(1e-24).sqrt()  # v10's _groups takes variances, ours spreads
         coded_b, grp_b = group_index(spread, body_v[l, h])
         coded_t, grp_t = group_index(spread, tail_v[l, h])
         R, d = y.shape
-        cmask = torch.empty(R, d, dtype=torch.bool)
-        grp = torch.empty(R, d, dtype=torch.uint8)
+        cmask = torch.empty(R, d, dtype=torch.bool, device=dev)
+        grp = torch.empty(R, d, dtype=torch.uint8, device=dev)
         cmask[:m - a] = coded_b
         cmask[m - a:] = coded_t
         grp[:m - a] = grp_b
         grp[m - a:] = grp_t
-        step_mat = torch.empty(R, d)
+        step_mat = torch.empty(R, d, device=dev)
         step_mat[:m - a] = body[l, h]
         step_mat[m - a:] = tail[l, h]
         q = None
         if want == "encode":
             q = torch.round(y / step_mat).clamp_(-QCLAMP, QCLAMP)
-        out.append(dict(y=y, q=q, cmask=cmask, grp=grp, step_mat=step_mat, pos=rows[a:b].long()))
+        out.append(dict(y=y, q=q, cmask=cmask, grp=grp, step_mat=step_mat, pos=rows[a:b].long().to(dev)))
     return out
 
 
@@ -266,6 +270,7 @@ def decode_arm(archive, capture, assets=None, check=False):
     Bit-exactly equal to `v10.KVCompressor.decompress` on the same v10-schema archive.
     """
     validate_capture(capture)
+    dev = capture["mu"].device
     assets = _assets_of(capture, assets)
     steps = steps_from_archive(archive, capture)
     kinds = (0, 1) if "sink" in archive else (0,)
@@ -277,21 +282,21 @@ def decode_arm(archive, capture, assets=None, check=False):
             total_syms += int(sum(int(hb["cmask"].sum()) for hb in streams[j, l]))
     grps = [hb["grp"][hb["cmask"]] + NGRP_PER_KIND * j for l in range(len(capture["X_sel"]))
             for j in kinds for hb in streams[j, l]]
-    grps = torch.cat(grps) if grps else torch.zeros(0, dtype=torch.uint8)
+    grps = (torch.cat(grps) if grps else torch.zeros(0, dtype=torch.uint8)).to(dev)
     if archive["rans"] is None:
-        sym = torch.zeros(0, dtype=torch.int16)
+        sym = torch.zeros(0, dtype=torch.int16, device=dev)
     else:
         if check and int(archive["rans"]["n"]) != total_syms:
             raise ValueError("archive symbol count does not match the capture's coded columns")
-        sym = tcoder.decode(archive["rans"], grps)  # raises ValueError on a tampered step table
+        sym = tcoder.decode(archive["rans"], grps).to(dev)  # raises on a tampered step table
     at = 0
-    n, d, dev = capture["n"], capture["dim"], capture["mu"].device
+    n, d = capture["n"], capture["dim"]
     cos, sin = rope_cos_sin(n, d, dev)
     hm = hadamard(d).to(dev)
     nsink = capture["nsink"]
     out = dict(K=[], V=[] if len(kinds) == 2 else None, valid=[])
     for l in range(len(capture["X_sel"])):
-        KV = {0: torch.zeros(capture["heads"], n, d), 1: torch.zeros(capture["heads"], n, d)}
+        KV = {j: torch.zeros(capture["heads"], n, d, device=dev) for j in (0, 1)}
         for j in kinds:
             if len(kinds) == 2:
                 sink = archive["sink"]["k" if j == 0 else "v"][l]
@@ -307,7 +312,7 @@ def decode_arm(archive, capture, assets=None, check=False):
                 R = hb["cmask"].shape[0]
                 if not R:
                     continue
-                q = torch.zeros(R, d)
+                q = torch.zeros(R, d, device=dev)
                 ns = int(hb["cmask"].sum())
                 q[hb["cmask"]] = sym[at:at + ns].float()
                 at += ns
@@ -317,8 +322,8 @@ def decode_arm(archive, capture, assets=None, check=False):
                     pos = nsink + hb["pos"]  # rows are body-relative mask columns, like v10's rec["rows"]
                     raw = rope(raw, cos[pos, 0], sin[pos, 0])
                 KV[j][h, nsink:nsink + R] = raw
-        cnt = nsink + capture["counts"][l]
-        valid = torch.arange(n)[None, :] < cnt[:, None]
+        cnt = nsink + capture["counts"][l].to(dev)
+        valid = torch.arange(n, device=dev)[None, :] < cnt[:, None]
         out["K"].append(KV[0][None].bfloat16())
         if len(kinds) == 2:
             out["V"].append(KV[1][None].bfloat16())
@@ -340,14 +345,14 @@ def rebuild_v(capture, assets=None):
     hm = hadamard(d).to(dev)
     out = []
     for l in range(len(capture["X_sel"])):
-        V = torch.zeros(capture["heads"], n, d)
+        V = torch.zeros(capture["heads"], n, d, device=dev)
         V[:, :nsink] = (sink_dequant(capture["sink_v"][l], d, dev) @ hm.T) \
             .view(nsink, capture["heads"], d).permute(1, 0, 2)
         off = 0
         for h in range(capture["heads"]):
             R = int(capture["counts"][l][h])
             if R:
-                V[h, nsink:nsink + R] = capture["V_dec"][l][off:off + R].float()
+                V[h, nsink:nsink + R] = capture["V_dec"][l][off:off + R].to(dev).float()
             off += R
         out.append(V[None].bfloat16())
     return out
@@ -456,26 +461,27 @@ def _fit_tables(fits, assets, grid):
     tables = []
     for cap in fits:
         L, H, d = len(cap["X_sel"]), cap["heads"], cap["dim"]
-        dist = torch.zeros(L, H, d, len(grid))
-        rate = torch.zeros(L, H, d, len(grid))
+        dev = cap["mu"].device
+        dist = torch.zeros(L, H, d, len(grid), device=dev)
+        rate = torch.zeros(L, H, d, len(grid), device=dev)
         for l in range(L):
             for h in range(H):
-                sel = cap["head"][l] == h
-                rows_h = cap["rows"][l][sel].long()
+                sel = cap["head"][l].to(dev) == h
+                rows_h = cap["rows"][l][sel].long().to(dev)
                 Rh = int(rows_h.numel())
                 if not Rh:
                     continue
                 t = min(cap["ntail"], Rh)
                 body_n = Rh - t
-                y = cap["X_sel"][l][sel] @ assets["basis"][l, 0, h]
-                v = assets["var"][l, 0, h].double().clamp_min(1e-24).sqrt()
+                y = cap["X_sel"][l].to(dev)[sel] @ assets["basis"][l, 0, h].to(dev)
+                v = assets["var"][l, 0, h].to(dev).double().clamp_min(1e-24).sqrt()
                 # position-rotated proxy weight, exactly r3's construction on these rows;
                 # rows are body-relative, RoPE angles need the absolute position
                 ang = _angles(rows_h + cap["nsink"], d)
                 cos, sin = ang.cos(), ang.sin()
                 S = cap["sigma_q"][l, h].double()
                 Sb = _pair_view(S, d)
-                J = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=torch.float64)
+                J = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=torch.float64, device=dev)
                 A = cos.T @ cos
                 Bc = cos.T @ sin
                 C = sin.T @ cos
@@ -485,11 +491,11 @@ def _fit_tables(fits, assets, grid):
                 Wb = (A[:, None, :, None] * Sb + Bc[:, None, :, None] * SJ
                       - C[:, None, :, None] * JS - Dm[:, None, :, None] * (JS @ J))
                 W = _unpair_view(Wb, d)
-                basis = assets["basis"][l, 0, h].double()
+                basis = assets["basis"][l, 0, h].to(dev).double()
                 Gsum = torch.einsum("ic,ij,jc->c", basis, W, basis)
                 s2 = float(cap["s"][l, 0, h]) ** 2
                 for gi, delta in enumerate(grid):
-                    st_b = torch.full((d,), float(delta))
+                    st_b = torch.full((d,), float(delta), device=dev)
                     coded_b, _ = group_index(v, st_b)
                     coded_t, _ = group_index(v, st_b * (float(cap["tailstep"])))
                     q = torch.round(y / torch.cat([st_b.repeat(body_n, 1),
@@ -501,8 +507,9 @@ def _fit_tables(fits, assets, grid):
                     qc = torch.where(torch.cat([coded_b.repeat(body_n, 1), coded_t.repeat(t, 1)]),
                                      q, torch.zeros_like(q))
                     rate[l, h, :, gi] = torch.where(coded_b, column_entropy_bits(qc[:body_n]) * body_n,
-                                                    torch.zeros(())) + \
-                        torch.where(coded_t, column_entropy_bits(qc[body_n:]) * t, torch.zeros(()))
+                                                    torch.zeros((), device=dev)) + \
+                        torch.where(coded_t, column_entropy_bits(qc[body_n:]) * t,
+                                    torch.zeros((), device=dev))
         tables.append((dist, rate))
     return tables
 
@@ -519,8 +526,9 @@ def _unpair_view(Sb, d):
 
 
 def _angles(positions, d, theta=1_000_000.0):
-    inv = theta ** (-torch.arange(0, d, 2, dtype=torch.float64) / d)
-    pos = torch.as_tensor(positions, dtype=torch.float64)
+    dev = torch.as_tensor(positions).device
+    inv = theta ** (-torch.arange(0, d, 2, dtype=torch.float64, device=dev) / d)
+    pos = torch.as_tensor(positions, dtype=torch.float64, device=dev)
     return pos[:, None] * inv[None, :]
 
 
@@ -536,7 +544,7 @@ def fit_arm(fits, assets, kind, grid=(0.25, 0.5, 1.0, 2.0, 4.0), tol=0.005, iter
     """
     if kind not in ("H", "B"):
         raise ValueError("fit_arm fits H or B")
-    grid = torch.tensor(grid, dtype=torch.float64)
+    grid = torch.tensor(grid, dtype=torch.float64, device=fits[0]["mu"].device)
     tables = _fit_tables(fits, assets, grid)
     a_steps = arm_steps("A", fits[0], None)
     target = sum(encode_arm(cap, a_steps, kinds=("k",), assets=assets)["bytes"] for cap in fits)

@@ -287,6 +287,21 @@ class TestArms(unittest.TestCase):
         self.assertTrue(torch.allclose(a, want))
 
 
+class TestBufferDevice(unittest.TestCase):
+    def test_allocates_masks_groups_and_steps_on_capture_device(self):
+        cap = synth_capture(seed=90)
+        cap["X_sel"] = [x.to("meta") for x in cap["X_sel"]]
+        cap["mu"] = cap["mu"].to("meta")
+        assets = dict(basis=torch.eye(D).expand(L, 2, H, D, D).to("meta"),
+                      var=torch.ones(L, H, D).to("meta"))
+        steps = g.arm_steps("B", cap, torch.full((L, H, D), 0.9))
+        blocks = g._layer_stream(cap, assets, 0, 0, steps, want="decode")
+        self.assertTrue(blocks)
+        for block in blocks:
+            for key in ("cmask", "grp", "step_mat", "pos"):
+                self.assertEqual(block[key].device, cap["mu"].device, key)
+
+
 class TestV10Equivalence(unittest.TestCase):
     def test_arm_a_decode_is_bit_exact_v10_decompress(self):
         if v10 is None:
@@ -343,11 +358,14 @@ class TestParentEndToEnd(unittest.TestCase):
                                 assets=gate_assets)
             dec = g.decode_arm(arch, cap, assets=gate_assets, check=True)
             vd = g.extract_parent_v(real, [c.clone() for c in cap["counts"]], cap["nsink"])
+            rebuilt_v = g.rebuild_v(cap)
             for li in range(l):
                 # the captured-schema arm A reproduces the real parent's decoded cache exactly
                 self.assertTrue(torch.equal(dec["K"][li], real[li][0]), f"layer {li} K differs")
                 self.assertTrue(torch.equal(dec["valid"][li], real[li][2]),
                                 f"layer {li} validity differs")
+                self.assertTrue(torch.equal(rebuilt_v[li], real[li][1]),
+                                f"layer {li} rebuilt V differs from the genuine parent decode")
                 # the frozen V is the parent-decoded V, and it is not the raw cache V
                 self.assertTrue(torch.equal(vd[li].float(), cap["V_dec"][li].float()))
                 head_h, rows_h = cap["mask"][li].nonzero(as_tuple=True)  # (head, position)

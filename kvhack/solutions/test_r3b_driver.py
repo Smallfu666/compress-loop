@@ -215,5 +215,82 @@ class TestRuntimeOrder(unittest.TestCase):
             _os.environ.update(old)
 
 
+class TestReplayScoring(unittest.TestCase):
+    def test_replay_inputs_positions_and_targets(self):
+        from types import SimpleNamespace
+
+        class RecordingModel:
+            def __init__(self):
+                self.calls = []
+
+            def parameters(self):
+                return iter((torch.zeros(1),))
+
+            def __call__(self, input_ids, past_key_values, use_cache, **kwargs):
+                assert "position_ids" in kwargs
+                self.calls.append((int(input_ids.item()), int(kwargs["position_ids"].item())))
+                return SimpleNamespace(logits=torch.ones(1, 1, 4))
+
+        model, audit = RecordingModel(), []
+        ids = list(range(drv.CTX + drv.CONT))
+        lps = drv.run_scoring(model, SimpleNamespace(ST={}), object(), {}, ids, audit=audit)
+        self.assertEqual(lps.shape, (drv.CONT, 4))
+        self.assertEqual(model.calls, list(zip(
+            [drv.CTX - 1] + list(range(drv.CTX, drv.CTX + drv.CONT - 1)),
+            range(drv.CTX, drv.CTX + drv.CONT))))
+        self.assertEqual([row["target_id"] for row in audit],
+                         list(range(drv.CTX, drv.CTX + drv.CONT)))
+        self.assertNotEqual(model.calls[-1][0], ids[drv.CTX + drv.CONT - 1])
+        self.assertTrue(torch.allclose(lps.exp().sum(-1), torch.ones(drv.CONT), atol=1e-6))
+
+
+class TestPrefixOnlySmoke(unittest.TestCase):
+    def test_archive_contract_counts_real_freq_values_not_groups(self):
+        import io
+        import tcoder
+        from r3b_prefix_smoke import _archive_contract
+        symbols = torch.tensor([-2, -1, 0, 0, 1, 2, 3], dtype=torch.int16)
+        groups = torch.tensor([0, 1, 1, 2, 5, 0, 24], dtype=torch.uint8)
+        rans = tcoder.encode(symbols, groups, 25)
+        arch = dict(arm="A", layers=36, heads=8,
+                    steps=torch.tensor([16000, 15000, 5000], dtype=torch.int64), rans=rans)
+        buf = io.BytesIO(); torch.save(arch, buf)
+        arch["bytes"] = buf.tell()
+        with tempfile.TemporaryDirectory() as td:
+            loaded, info = _archive_contract(arch, Path(td) / "arm.pt", arch["bytes"])
+        decoded = tcoder.decode(loaded["rans"], groups)
+        self.assertTrue(torch.equal(decoded, symbols))
+        self.assertEqual(info["logical_group_count"], 25)
+        self.assertEqual(info["used_groups"], int(rans["used"].sum()))
+        self.assertEqual(info["frequency_values"], rans["freq"].numel())
+        self.assertNotEqual(info["frequency_values"], 25)
+
+    def test_requires_external_expected_asset_hash(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(assets="", assets_sha256=None)
+        with self.assertRaises(SystemExit):
+            drv.stage_capture(args, capture_limit=1, smoke=True)
+
+    def test_limit_cannot_be_used_for_a_wider_or_full_capture(self):
+        from types import SimpleNamespace
+        with self.assertRaises(ValueError):
+            drv.stage_capture(SimpleNamespace(assets="", assets_sha256=None),
+                              capture_limit=2, smoke=False)
+
+    def test_parent_configuration_is_the_frozen_plain_parent(self):
+        from types import SimpleNamespace
+        import r3b_prefix_smoke as checking
+        attrs = dict(unit="head", keep=0.20, step=(1.6, 1.5), tailstep=0.5,
+                     norm=("0", "0"), shrink=0.0, rownorm=False, mult=None, tiers=None,
+                     pred=None, pack2=False, lossless_pred=False, ctx_pred=False,
+                     int_pred=False, ctx_passes=1, score="kvzap", rnd=0.5,
+                     auto_shrink=False, query_window=1)
+        comp = SimpleNamespace(**attrs)
+        checking.assert_parent_config(comp, SimpleNamespace(training=False))
+        comp.pack2 = True
+        with self.assertRaises(ValueError):
+            checking.assert_parent_config(comp, SimpleNamespace(training=False))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

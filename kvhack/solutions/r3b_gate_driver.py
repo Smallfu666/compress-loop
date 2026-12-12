@@ -6,7 +6,7 @@ Stages (see ../notes/r3b_gate_prereg.md, frozen before implementation):
           assumptions, and the failure classifications. Safe to run anywhere.
   capture H200 (model + parent assets). For each of the 12 disjoint public WikiText train
           captures: frozen deterministic tokenize, prefill through the parent's real
-          KVCompressor (kvzap scoring, keep 0.2, forced tail), and write the schema-1 capture
+          KVCompressor (kvzap scoring, keep 0.2, forced tail), and write the schema-2 capture
           file: the parent's actual mask, fp16 mu/s, coded sinks, the RoPE-removed selected K
           rows, the PARENT-DECODED V rows (from comp.decompress(obj), not raw V), the
           capture's own prefill Sigma_q, the token ids and their hashes.  Also writes
@@ -147,6 +147,14 @@ def load_model_and_harness(args, need_harness):
         os.environ.update(PROTOCOL_ENV)
         sys.path.insert(0, str(SOL.parent))  # harness.py lives in kvhack/
         import harness  # noqa: F401  registers kvh BEFORE the model is constructed
+        from transformers.modeling_utils import AttentionInterface
+        if "kvh" not in AttentionInterface:
+            raise RuntimeError("harness imported but did not register kvh before model construction")
+    if need_harness:
+        if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+            raise RuntimeError("the prefix gate requires exactly one allocated, usable GPU")
+        torch.zeros(1, device="cuda")
+        torch.cuda.synchronize()
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
     impl = "kvh" if need_harness else "sdpa"
@@ -228,12 +236,16 @@ def load_capture_verified(entry, want_split, device="cpu"):
 # ------------------------------------------------------------------ capture stage (H200)
 
 
-def stage_capture(args):
+def stage_capture(args, capture_limit=None, smoke=False):
     import torch
     # the asset lineage is bound and verified BEFORE the model loads and before any
     # compressor exists; the environment is restored no matter how the stage ends
-    assets_identity = bind_assets_env(args.assets)
+    if smoke and (capture_limit != 1 or not getattr(args, "assets_sha256", None)):
+        raise SystemExit("fidelity smoke requires one prefix and an externally supplied --assets-sha256")
+    if capture_limit is not None and capture_limit != 1:
+        raise ValueError("capture_limit is reserved for the dedicated one-prefix smoke")
     old_env = dict(os.environ)
+    assets_identity = bind_assets_env(args.assets, getattr(args, "assets_sha256", None))
     try:
         model, tok, harness = load_model_and_harness(args, need_harness=True)
         if file_sha256(args.data) != DATA_SHA:
@@ -245,13 +257,15 @@ def stage_capture(args):
         comp = v10.KVCompressor(model, tok)
         if comp.unit != "head":
             raise SystemExit("the parent assets must hold the per-head basis this gate freezes")
+        from r3b_prefix_smoke import assert_parent_config
+        assert_parent_config(comp, model)
         dev = next(model.parameters()).device
         assets = dict(basis=comp._dev(dev)[0].cpu(), var=comp._V.cpu(),
                       identity=assets_identity)
         torch.save(assets, outdir / "parent-assets.pt")
 
-        captures = load_capture_ids(args.data, tok, N_FIT + N_KILL)
-        manifest = []
+        captures = load_capture_ids(args.data, tok, N_FIT + N_KILL if capture_limit is None else 1)
+        manifest, smoke_report = [], None
         for idx, (ctx_ids, cont_ids, digest) in enumerate(captures):
             ctx = torch.tensor([ctx_ids], device="cuda")
             sigma = {}
@@ -299,6 +313,14 @@ def stage_capture(args):
             cap = arms.freeze_capture_from_parent(
                 kv, obj, dec, sig, list(ctx_ids) + list(cont_ids), digest, idx,
                 "fit" if idx < N_FIT else "kill", cont=CONT)
+            if smoke:
+                from r3b_prefix_smoke import run_checks, write_smoke_failure
+                try:
+                    smoke_report = run_checks(cap=cap, kv=kv, parent_decode=dec, base_assets=assets,
+                                              model=model, harness=harness, outdir=outdir)
+                except Exception as error:
+                    write_smoke_failure(outdir, error)
+                    raise
             path = outdir / f"capture-{idx:02d}.pt"
             torch.save(cap, path)
             manifest.append(dict(index=idx, split="fit" if idx < N_FIT else "kill",
@@ -311,7 +333,9 @@ def stage_capture(args):
     (Path(args.out) / "captures.json").write_text(json.dumps(
         dict(model=args.model, revision=args.revision, assets=assets_identity,
              assets_sha256=assets_identity["sha256"], data_file=DATA_FILE, data_sha256=DATA_SHA,
-             captures=manifest, parent_env=PARENT_ENV), indent=2))
+             captures=manifest, parent_env=PARENT_ENV,
+             scope="one-prefix-fidelity-smoke" if smoke else "public-calibration-fit-kill",
+             smoke=smoke_report), indent=2))
 
 
 def comp_q_heads(model):
@@ -430,33 +454,45 @@ def prefill_cache(model, harness, ctx_ids):
     return cache
 
 
-def run_scoring(model, harness, cache, masks, ids):
-    """One token at a time through the harness's kvh decode attention; [128, vocab] log-probs."""
+def run_scoring(model, harness, cache, masks, ids, audit=None):
+    """Replay-frozen teacher forcing through kvh; [128, vocab] log-probs.
+
+    The prefill retains no logits, so the first call replays the last prefix token.  Row t's
+    next-token distribution corresponds to target ids[CTX + t], with explicit position CTX + t.
+    This is the preregistered replay convention, not a claim of strict factorized Wikitext NLL.
+    ``audit`` may collect token/position/target IDs for fidelity diagnosis, without any text.
+    """
     import torch
     import torch.nn.functional as F
     from transformers import DynamicCache  # noqa: F401  (cache is passed in, never rebuilt)
+    dev = next(model.parameters()).device
     harness.ST.update(mode="decode", masks=masks)
     logps = []
     for t in range(CONT):
-        step = torch.tensor([[ids[CTX - 1] if t == 0 else ids[CTX + t - 1]]], device="cuda")
+        step = torch.tensor([[ids[CTX - 1] if t == 0 else ids[CTX + t - 1]]], device=dev)
+        position_ids = torch.tensor([[CTX + t]], device=dev)
         with torch.no_grad():
-            out = model(input_ids=step, past_key_values=cache, use_cache=True)
+            out = model(input_ids=step, position_ids=position_ids,
+                        past_key_values=cache, use_cache=True)
         logps.append(F.log_softmax(out.logits[0, -1].float(), -1))
+        if audit is not None:
+            audit.append(dict(input_id=int(step.item()), position_id=int(position_ids.item()),
+                              target_id=ids[CTX + t]))
     return torch.stack(logps)
 
 
-def reference_logps(model, harness, ids):
-    """The reference path for one kill segment, computed ONCE and reused by all three arms."""
+def reference_logps(model, harness, ids, audit=None):
+    """The reference path for one capture, computed ONCE and reused by all three arms."""
     ref_cache = prefill_cache(model, harness, ids[:CTX])
-    return run_scoring(model, harness, ref_cache, {}, ids)
+    return run_scoring(model, harness, ref_cache, {}, ids, audit=audit)
 
 
-def compressed_kl(model, harness, lp_ref, decoded, v_rows, ids):
-    """KL(reference || compressed) against the GIVEN reference log-probs (never recomputed).
+def compressed_logps(model, harness, decoded, v_rows, ids, audit=None):
+    """Compacted-cache continuation scoring through the harness's kvh validity masks.
 
     The compressed path feeds the compacted K' plus the parent-decoded V through the harness's
-    own per-layer validity masks. Returns the mean per-position KL over the 128 continuation
-    positions and the accompanying sum (mean x 128); the CI uses the per-segment mean.
+    own per-layer validity masks; it returns the 128 full-vocabulary log-probabilities.
+    `compressed_kl` consumes those outputs for its scalar mean and confidence interval.
     """
     import torch
     from transformers import DynamicCache
@@ -466,10 +502,19 @@ def compressed_kl(model, harness, lp_ref, decoded, v_rows, ids):
         v = v_rows[i].to(torch.bfloat16).cuda()
         comp_cache.update(k.to(torch.bfloat16).cuda().contiguous(), v.contiguous(), i)
         masks[i] = decoded["valid"][i].cuda()
-    lp_comp = run_scoring(model, harness, comp_cache, masks, ids)
+    return run_scoring(model, harness, comp_cache, masks, ids, audit=audit)
+
+
+def compressed_kl(model, harness, lp_ref, decoded, v_rows, ids, audit=None,
+                  return_per_position=False):
+    """KL(reference || compressed) using the supplied reference, without recomputing it."""
+    lp_comp = compressed_logps(model, harness, decoded, v_rows, ids, audit=audit)
     per_pos = arms.kl_per_position(lp_ref, lp_comp)
     mean = float(per_pos.mean())
-    return dict(kl=mean, kl_sum=mean * CONT)
+    result = dict(kl=mean, kl_sum=mean * CONT)
+    if return_per_position:
+        result["per_position"] = per_pos
+    return result
 
 
 def decide(results, stopped=None):
@@ -563,7 +608,13 @@ def stage_plan(args):
     ), indent=2))
 
 
-STAGES = dict(plan=stage_plan, capture=stage_capture, fit=stage_fit, kill=stage_kill)
+def stage_smoke(args):
+    """One public prefix only; never the full four-FIT/eight-KILL gate."""
+    return stage_capture(args, capture_limit=1, smoke=True)
+
+
+STAGES = dict(plan=stage_plan, capture=stage_capture, fit=stage_fit, kill=stage_kill,
+              smoke=stage_smoke)
 
 
 def main(argv=None):
@@ -572,6 +623,8 @@ def main(argv=None):
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--revision", default=MODEL_REVISION)
     ap.add_argument("--assets", default="", help="the parent's assets.pt (capture/run)")
+    ap.add_argument("--assets-sha256", default=None,
+                    help="externally expected assets SHA256; mandatory for the one-prefix smoke")
     ap.add_argument("--data", default="", help="the pinned WikiText parquet shard")
     ap.add_argument("--out", default="r3b-out", help="output directory (capture/run) or file")
     ap.add_argument("--captures", default="", help="capture directory (fit/kill)")
