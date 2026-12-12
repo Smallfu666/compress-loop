@@ -1,0 +1,8 @@
+seed 104: P=2338 held lines 30 keep_M 0.1240
+  held: A out 1.000 logZ 1.000  E out 0.837 logZ 0.847  M out 14.328 logZ 13.511
+  median cos on kept rows (K, V) per pair: 14-15 -0.01/-0.01 16-17 -0.03/0.01 18-19 -0.02/0.01 20-21 -0.04/-0.00 22-23 0.03/0.01 24-25 0.03/-0.00 26-27 0.01/0.01
+seed 105: P=2378 held lines 30 keep_M 0.1240
+  held: A out 1.000 logZ 1.000  E out 0.809 logZ 0.835  M out 18.189 logZ 14.583
+  median cos on kept rows (K, V) per pair: 14-15 -0.02/-0.01 16-17 -0.03/0.00 18-19 -0.02/0.01 20-21 -0.02/0.00 22-23 0.03/0.01 24-25 0.04/-0.01 26-27 -0.00/0.01
+pooled held: A out 1.0000 logZ 1.0000  E out 0.8240 logZ 0.8411  M out 16.0868 logZ 14.0284
+gate (M out <= 0.9 A and logZ <= A at equal bytes): FAIL; total 86 s
