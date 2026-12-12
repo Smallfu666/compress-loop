@@ -25,7 +25,9 @@ ENV = {"KVH_KEEP": str(KEEP), "KVH_STEP_K": str(STEP), "KVH_STEP_V": str(STEP),
 def load(path, name):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # Compile from source each time: a packed compress.py rewritten within a second at the same size would
+    # otherwise be loaded from a stale .pyc.
+    exec(compile(open(path).read(), str(path), "exec"), mod.__dict__)
     return mod
 
 
