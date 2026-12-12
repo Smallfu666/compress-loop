@@ -63,3 +63,43 @@ is the load-bearing part and no per-cell budget can be sized from this signal.
 - `notes/r5a_guard.py` → `out/r5a_guard.json`
 - `notes/r5a_eval.sh` (3 arms concurrently, 700 s budget)
 - `solutions/v15.py` (v10 + `KVH_KEEPC`, 288 fractions of the free-competition body, layer-major then head)
+
+## GPU status: the job never got an interpreter (5 launches, rc 6, nothing measured)
+
+`dsrun r5a --time 00:15:00 -- bash kvhack/notes/r5a_eval.sh` was submitted five times between 14:31 and 14:36 and
+every one landed on **`25a-hgpn012`**, where no python has `torch` (`python3.9`, the system `python`, and
+`~/.conda/envs/gpu-byteplane-scan` all raise `ModuleNotFoundError: torch`; `/opt` carries no sglang image, so the
+script's `/opt/*/lib/python3*/site-packages` fallback has nothing to add).  r3a hit the same node once and a retry
+landed elsewhere; the scheduler gave me the same node five times in a row, so retrying is not a strategy here.
+`/opt/offline-repo` is an RPM repo (no torch wheels), and there is no venv on `/work` (r4c's `r4c-py` is only the
+`--target` pyarrow dir, not an interpreter).
+
+Ledger: 5 minutes of the 60-minute session cap, all of it launch overhead; **no eval data was produced**.
+
+To finish it on a node that has the image, nothing needs rebuilding — the commit is complete and the script packs
+its own arms:
+
+```bash
+ssh nano4 "cd /work/\$USER/ds/r1c && git fetch -q origin search/ds-r1c && git checkout -q FETCH_HEAD && \
+  /work/\$USER/ds/bin/dsrun r5a --time 00:15:00 -- bash kvhack/notes/r5a_eval.sh"
+# or, on a node reached with a /work venv:  R5A_PY=/work/\$USER/.../bin/python R5A_PYPATH=<pyarrow target> ...
+```
+
+It prints one `P`/`ratio`/`kept_frac` line per arm plus the paired difference on the common items.
+
+## What the CPU work already says about the outcome (prediction, not measurement)
+
+At the same mean keep .11307, **max-min water-filling is dominated by the plain per-cell uniform budget on the very
+statistic it optimises**: total coverage 71.50 vs 79.09 (mean coverage .2483 vs .2746), because equalising the floor
+takes budget from cells where KVzap is nearly exhaustive. It only wins on the floor (.1974 vs .0403). The control's
+own total is 40.33 — half of uniform — and it is the arm that reads 92.14.
+
+So the two monotone stories both put `mm` at or below `uni`:
+
+* if P tracks *retained mass*, `control (40.3) < mm (71.5) < uni (79.1) < greedy (81.5)` and the control's 92.14 is
+  already 45–73 points above the arms with more mass (r2a 47.67, r3a 19.21) — the ordering is inverted;
+* if P tracks *concentration*, the control is the most concentrated arm and wins again.
+
+Either way `mm` is the arm that moved halfway in the direction that has lost twice, and `uni` (r2a's 47.67) is the
+ceiling of the family. My prediction stands: **P(mm) ≤ P(uni) < P(kvzap)**, and the one thing worth measuring is
+whether `mm` sits closer to 47 or to 92 — i.e. whether the 5.2× floor lift is worth anything at all.
