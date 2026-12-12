@@ -106,6 +106,7 @@ class Layer:
         return a.o_proj(out.transpose(1, 2).reshape(1, T, -1)), k0, v0
 
 
+@torch.no_grad()
 def forward_layers(model, ids, start, past=None, mask=None, cap=None, scores=None, logit_at=None):
     """The 36 layers over ids at absolute positions start..start+T-1.
 
@@ -155,6 +156,7 @@ def kvzap_scores(li, h):
     return F.linear(h[0], w, b).float().T.contiguous()          # [kv_heads, T]
 
 
+@torch.no_grad()
 def target_matrices(model, cfg, nlayer):
     """M[l][j][h] = B^T W_h^T W_h B, the Gram matrix of the decode map W_h in the codec's basis."""
     H, g = cfg.num_key_value_heads, cfg.num_attention_heads // cfg.num_key_value_heads
@@ -266,6 +268,7 @@ def pack_cache(kv, mask, steps, nctx, mode, repair, st):
     return blocks, valid
 
 
+@torch.no_grad()
 def build_past(blocks, valid, Wn):
     """Pad every head to a common axis; the window is entirely after the compressed region, so all
     compressed slots are visible and only the window is causal."""
@@ -301,6 +304,7 @@ def compare(ref, got, nxt):
                 nll_ref=float(-a.gather(1, nxt[:, None]).mean()))
 
 
+@torch.no_grad()
 def run_item(model, cfg, item, args):
     ids = item["ids"]
     n, Wn = ids.shape[1], args.window
