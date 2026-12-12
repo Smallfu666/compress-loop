@@ -1,0 +1,698 @@
+{
+ "question": "can a FIXED, shared matrix rebuild a dropped KV head group well enough that dropping 3 of 8 groups is not just losing the information?",
+ "round": "N7h - CPU only, 0 SU. train = positions 0..8191, test = 8192..16383 of generic16k.pt",
+ "verdict": {
+  "primary": "PROMISING on the aggregate, NOT SAFE as a uniform drop",
+  "rule_applied": "pre-registered: PROMISING needs the residual error to fall >50% vs the global mean (R2 > 0.50) on ALL THREE of {2,5,7}, 'real' variant (5 kept groups), on test. Got 0.5445 / 0.5326 / 0.5586 -> all three clear 0.50, worst is 0.5326.",
+  "what_it_does_not_show": "R2 > 0.50 on KV variance is not a task-accuracy result. N7f measured that replacing 1-2 groups with a per-item ORACLE ridge cost 0-14.29% substring, so a 0.53-0.56 fixed reconstruction of THREE groups will very likely cost more than n7g's 5% bar. This try can license the measurement, not the submission.",
+  "the_verdict_flips_on_lambda": {
+   "at_registered_primary_1e-3": 0.2865,
+   "at_train_selected_1e-5": 0.5326,
+   "reading": "the pre-registered primary lambda (1e-3*n) would have returned DEAD at 0.2865. It is 100x over-regularised. lambda chosen on train data only, by two independent protocols, is 1e-5 both times, and at 1e-5 the test R2 is 0.53-0.56. The registered lambda was a bad guess, and the sensitivity check the prereg asked for is what exposed it - it did not show the verdict is lambda-proof, it showed the opposite.",
+   "honest_statement": "0.29 at the registered lambda, 0.54 at the lambda train data selects. Both are reported; the second is the defensible one because nothing in it touched test."
+  },
+  "the_per_layer_answer_is_no": "25 of 36 layers have at least one (kind, group) cell below R2 0.40, and the worst is -0.114 (layer 5, K, group 2). K is much worse than V (0.458 vs 0.633). A codec that drops the same 3 groups in all 36 layers is not supported by this data; a per-layer, per-kind decision is."
+ },
+ "instrument_checks": {
+  "mean_predictor_r2": 0.0,
+  "self_predict_r2": 1.0,
+  "note": "the mean predictor must score exactly 0 and a predictor that is given the group itself must score exactly 1. Both hold. The Gram-based SSE was also checked against a brute-force reconstruction on layer 17 (direct_check below); they agree to 7 significant digits. Two real bugs were caught by these checks before any arm was read: the y-squared term had to be a trace, not a full block sum, and the target scale vector was aliased to the feature scale vector.",
+  "direct_check_layer17_K": {
+   "2": {
+    "r2_direct": 0.2196,
+    "r2_gram": 0.2196
+   },
+   "5": {
+    "r2_direct": 0.3047,
+    "r2_gram": 0.3047
+   },
+   "7": {
+    "r2_direct": 0.2315,
+    "r2_gram": 0.2315
+   }
+  }
+ },
+ "lambda": {
+  "registered_primary": "1e-3 * n_train on standardised columns",
+  "test_r2_armA_vs_lambda": {
+   "0.0001": 0.5121,
+   "0.001": 0.2953,
+   "0.01": 0.069,
+   "0.1": 0.0083
+  },
+  "selected_on_train_only": {
+   "adjacent_holdout_fit0-6143_eval6144-8191": {
+    "best": 1e-05,
+    "curve": {
+     "1e-07": 0.7606,
+     "1e-06": 0.7703,
+     "1e-05": 0.7811,
+     "3e-05": 0.7731,
+     "0.0001": 0.7411,
+     "0.0003": 0.6802,
+     "0.001": 0.5691,
+     "0.003": 0.4293,
+     "0.01": 0.2532
+    }
+   },
+   "gap_holdout_fit0-4095_eval6144-8191": {
+    "best": 1e-05,
+    "curve": {
+     "1e-06": 0.5959,
+     "1e-05": 0.6571,
+     "0.0001": 0.6346,
+     "0.001": 0.4712,
+     "0.01": 0.2203
+    }
+   },
+   "why_two_protocols": "the adjacent holdout is optimistic (neighbouring positions are far more predictable than positions 8192 away), so it could have preferred less shrinkage than the real task can use. The gap protocol removes that objection. Both pick 1e-5."
+  },
+  "used_for_the_verdict": 1e-05
+ },
+ "arms": {
+  "A_257": {
+   "dropped": [
+    2,
+    5,
+    7
+   ],
+   "kept": [
+    0,
+    1,
+    3,
+    4,
+    6
+   ],
+   "r2_sel": 0.5452,
+   "r2_sel_int8": 0.5442,
+   "r2_registered_lambda": 0.2953,
+   "r2_eqaffine": 0.1242,
+   "r2_eqmean": -0.8567,
+   "per_group_sel": {
+    "2": 0.5445,
+    "5": 0.5326,
+    "7": 0.5586
+   }
+  },
+  "B_157": {
+   "dropped": [
+    1,
+    5,
+    7
+   ],
+   "kept": [
+    0,
+    2,
+    3,
+    4,
+    6
+   ],
+   "r2_sel": 0.5521,
+   "r2_sel_int8": 0.5515,
+   "r2_registered_lambda": 0.298,
+   "r2_eqaffine": 0.1253,
+   "r2_eqmean": -1.1181,
+   "per_group_sel": {
+    "1": 0.5702,
+    "5": 0.5296,
+    "7": 0.5565
+   }
+  },
+  "B_247": {
+   "dropped": [
+    2,
+    4,
+    7
+   ],
+   "kept": [
+    0,
+    1,
+    3,
+    5,
+    6
+   ],
+   "r2_sel": 0.5505,
+   "r2_sel_int8": 0.55,
+   "r2_registered_lambda": 0.2994,
+   "r2_eqaffine": 0.1199,
+   "r2_eqmean": -0.8955,
+   "per_group_sel": {
+    "2": 0.5398,
+    "4": 0.5523,
+    "7": 0.5595
+   }
+  },
+  "B_256": {
+   "dropped": [
+    2,
+    5,
+    6
+   ],
+   "kept": [
+    0,
+    1,
+    3,
+    4,
+    7
+   ],
+   "r2_sel": 0.5281,
+   "r2_sel_int8": 0.527,
+   "r2_registered_lambda": 0.2883,
+   "r2_eqaffine": 0.1203,
+   "r2_eqmean": -0.9369,
+   "per_group_sel": {
+    "2": 0.5415,
+    "5": 0.5252,
+    "6": 0.5176
+   }
+  },
+  "C_1": {
+   "dropped": [
+    2,
+    3,
+    4
+   ],
+   "kept": [
+    0,
+    1,
+    5,
+    6,
+    7
+   ],
+   "r2_sel": 0.5491,
+   "r2_sel_int8": 0.5484,
+   "r2_registered_lambda": 0.2971,
+   "r2_eqaffine": 0.1295,
+   "r2_eqmean": -0.9496,
+   "per_group_sel": {
+    "2": 0.5284,
+    "3": 0.5663,
+    "4": 0.5526
+   }
+  },
+  "C_2": {
+   "dropped": [
+    1,
+    5,
+    6
+   ],
+   "kept": [
+    0,
+    2,
+    3,
+    4,
+    7
+   ],
+   "r2_sel": 0.5361,
+   "r2_sel_int8": 0.5354,
+   "r2_registered_lambda": 0.2901,
+   "r2_eqaffine": 0.1221,
+   "r2_eqmean": -0.914,
+   "per_group_sel": {
+    "1": 0.5667,
+    "5": 0.5214,
+    "6": 0.5203
+   }
+  }
+ },
+ "arm_A_257_detail": {
+  "real_5_kept_per_group": {
+   "2": 0.5445,
+   "5": 0.5326,
+   "7": 0.5586
+  },
+  "ub7_7_kept_per_group_at_selected_lambda": {
+   "2": 0.583,
+   "5": 0.5713,
+   "7": 0.5979
+  },
+  "real_vs_ub7": "0.5452 vs 0.5830 pooled. Having the two other dropped groups as inputs would buy only +0.04 R2, so the 5-kept design is nearly as good as the impossible 7-input one.",
+  "int8_W": {
+   "r2_float": 0.5452,
+   "r2_int8": 0.5442,
+   "cost": 0.001
+  },
+  "baselines_at_selected_lambda": {
+   "eqaffine_fixed_per_dim_scale_and_offset": 0.1242,
+   "eqmean_equal_weight_mean_of_kept_groups": -0.8567,
+   "mean": 0.0,
+   "reading": "the equal-weight mean of the other groups is WORSE than the group's own mean (R2 -0.86): cross-group averaging carries nothing. A free per-dim scale and offset on top of it reaches only 0.124. So the ridge's 0.54 is genuine multivariate structure, not a rescaling of a trivial average."
+  }
+ },
+ "per_layer_spread_arm_A": {
+  "cells": {
+   "0": {
+    "K2": 0.6306,
+    "K5": 0.3247,
+    "K7": 0.6814,
+    "V2": 0.6974,
+    "V5": 0.7026,
+    "V7": 0.7249,
+    "min": 0.3247
+   },
+   "1": {
+    "K2": 0.2216,
+    "K5": 0.298,
+    "K7": 0.3054,
+    "V2": 0.7494,
+    "V5": 0.8289,
+    "V7": 0.8603,
+    "min": 0.2216
+   },
+   "2": {
+    "K2": 0.4088,
+    "K5": 0.45,
+    "K7": 0.1298,
+    "V2": 0.6676,
+    "V5": 0.7338,
+    "V7": 0.839,
+    "min": 0.1298
+   },
+   "3": {
+    "K2": 0.3746,
+    "K5": 0.2781,
+    "K7": 0.6262,
+    "V2": 0.7206,
+    "V5": 0.6589,
+    "V7": 0.8622,
+    "min": 0.2781
+   },
+   "4": {
+    "K2": 0.6002,
+    "K5": 0.0327,
+    "K7": 0.0487,
+    "V2": 0.687,
+    "V5": 0.6143,
+    "V7": 0.6505,
+    "min": 0.0327
+   },
+   "5": {
+    "K2": -0.1143,
+    "K5": 0.2498,
+    "K7": 0.2068,
+    "V2": 0.865,
+    "V5": 0.7025,
+    "V7": 0.6275,
+    "min": -0.1143
+   },
+   "6": {
+    "K2": 0.4513,
+    "K5": 0.5768,
+    "K7": 0.4802,
+    "V2": 0.6026,
+    "V5": 0.8115,
+    "V7": 0.6983,
+    "min": 0.4513
+   },
+   "7": {
+    "K2": 0.5014,
+    "K5": 0.5201,
+    "K7": 0.5515,
+    "V2": 0.6925,
+    "V5": 0.7011,
+    "V7": 0.6159,
+    "min": 0.5014
+   },
+   "8": {
+    "K2": 0.5058,
+    "K5": 0.408,
+    "K7": 0.4715,
+    "V2": 0.6725,
+    "V5": 0.6644,
+    "V7": 0.6308,
+    "min": 0.408
+   },
+   "9": {
+    "K2": 0.1652,
+    "K5": 0.3801,
+    "K7": 0.1015,
+    "V2": 0.5899,
+    "V5": 0.5283,
+    "V7": 0.7166,
+    "min": 0.1015
+   },
+   "10": {
+    "K2": 0.5697,
+    "K5": 0.3026,
+    "K7": 0.4338,
+    "V2": 0.5381,
+    "V5": 0.2861,
+    "V7": 0.4846,
+    "min": 0.2861
+   },
+   "11": {
+    "K2": -0.038,
+    "K5": 0.511,
+    "K7": 0.4627,
+    "V2": 0.7354,
+    "V5": 0.5065,
+    "V7": 0.5353,
+    "min": -0.038
+   },
+   "12": {
+    "K2": 0.4452,
+    "K5": 0.2367,
+    "K7": 0.3489,
+    "V2": 0.6072,
+    "V5": 0.5285,
+    "V7": 0.7202,
+    "min": 0.2367
+   },
+   "13": {
+    "K2": 0.4398,
+    "K5": 0.3592,
+    "K7": 0.5289,
+    "V2": 0.8423,
+    "V5": 0.5734,
+    "V7": 0.7291,
+    "min": 0.3592
+   },
+   "14": {
+    "K2": 0.3444,
+    "K5": 0.5407,
+    "K7": 0.443,
+    "V2": 0.7698,
+    "V5": 0.6643,
+    "V7": 0.5865,
+    "min": 0.3444
+   },
+   "15": {
+    "K2": 0.5437,
+    "K5": 0.5189,
+    "K7": 0.5097,
+    "V2": 0.8143,
+    "V5": 0.5917,
+    "V7": 0.796,
+    "min": 0.5097
+   },
+   "16": {
+    "K2": 0.4691,
+    "K5": 0.3532,
+    "K7": 0.5163,
+    "V2": 0.5322,
+    "V5": 0.6934,
+    "V7": 0.775,
+    "min": 0.3532
+   },
+   "17": {
+    "K2": 0.302,
+    "K5": 0.444,
+    "K7": 0.396,
+    "V2": 0.4318,
+    "V5": 0.674,
+    "V7": 0.5979,
+    "min": 0.302
+   },
+   "18": {
+    "K2": 0.4372,
+    "K5": 0.4749,
+    "K7": 0.3942,
+    "V2": 0.7757,
+    "V5": 0.8286,
+    "V7": 0.7538,
+    "min": 0.3942
+   },
+   "19": {
+    "K2": 0.4444,
+    "K5": 0.5304,
+    "K7": 0.612,
+    "V2": 0.6689,
+    "V5": 0.8024,
+    "V7": 0.4356,
+    "min": 0.4356
+   },
+   "20": {
+    "K2": 0.6054,
+    "K5": 0.6823,
+    "K7": 0.6263,
+    "V2": 0.624,
+    "V5": 0.7762,
+    "V7": 0.8099,
+    "min": 0.6054
+   },
+   "21": {
+    "K2": 0.6586,
+    "K5": 0.6666,
+    "K7": 0.6822,
+    "V2": 0.7489,
+    "V5": 0.6592,
+    "V7": 0.7593,
+    "min": 0.6586
+   },
+   "22": {
+    "K2": 0.5466,
+    "K5": 0.2354,
+    "K7": 0.3576,
+    "V2": 0.3878,
+    "V5": 0.5516,
+    "V7": 0.4518,
+    "min": 0.2354
+   },
+   "23": {
+    "K2": 0.6873,
+    "K5": 0.567,
+    "K7": 0.7489,
+    "V2": 0.2957,
+    "V5": 0.6511,
+    "V7": 0.7052,
+    "min": 0.2957
+   },
+   "24": {
+    "K2": 0.5883,
+    "K5": 0.5909,
+    "K7": 0.7268,
+    "V2": 0.6493,
+    "V5": 0.7119,
+    "V7": 0.5572,
+    "min": 0.5572
+   },
+   "25": {
+    "K2": 0.2866,
+    "K5": 0.3758,
+    "K7": 0.3977,
+    "V2": 0.3889,
+    "V5": 0.5307,
+    "V7": 0.6176,
+    "min": 0.2866
+   },
+   "26": {
+    "K2": 0.3903,
+    "K5": 0.5697,
+    "K7": 0.6421,
+    "V2": 0.4435,
+    "V5": 0.4908,
+    "V7": 0.5282,
+    "min": 0.3903
+   },
+   "27": {
+    "K2": 0.4884,
+    "K5": 0.3221,
+    "K7": 0.4894,
+    "V2": 0.3056,
+    "V5": 0.5443,
+    "V7": 0.3544,
+    "min": 0.3056
+   },
+   "28": {
+    "K2": 0.5851,
+    "K5": 0.6836,
+    "K7": 0.4625,
+    "V2": 0.5831,
+    "V5": 0.7745,
+    "V7": 0.6145,
+    "min": 0.4625
+   },
+   "29": {
+    "K2": 0.7231,
+    "K5": 0.1747,
+    "K7": 0.3686,
+    "V2": 0.8856,
+    "V5": 0.6048,
+    "V7": 0.4077,
+    "min": 0.1747
+   },
+   "30": {
+    "K2": 0.5709,
+    "K5": 0.3614,
+    "K7": 0.4969,
+    "V2": 0.7034,
+    "V5": 0.4212,
+    "V7": 0.3964,
+    "min": 0.3614
+   },
+   "31": {
+    "K2": 0.4642,
+    "K5": 0.5631,
+    "K7": 0.7815,
+    "V2": 0.3697,
+    "V5": 0.7563,
+    "V7": 0.7401,
+    "min": 0.3697
+   },
+   "32": {
+    "K2": 0.7174,
+    "K5": 0.468,
+    "K7": 0.5145,
+    "V2": 0.8706,
+    "V5": 0.5675,
+    "V7": 0.5195,
+    "min": 0.468
+   },
+   "33": {
+    "K2": 0.7376,
+    "K5": 0.6042,
+    "K7": 0.7742,
+    "V2": 0.9208,
+    "V5": 0.9107,
+    "V7": 0.8946,
+    "min": 0.6042
+   },
+   "34": {
+    "K2": 0.2638,
+    "K5": 0.5233,
+    "K7": 0.6431,
+    "V2": 0.5076,
+    "V5": 0.3948,
+    "V7": 0.3106,
+    "min": 0.2638
+   },
+   "35": {
+    "K2": 0.3161,
+    "K5": 0.5133,
+    "K7": 0.4307,
+    "V2": 0.5238,
+    "V5": 0.2124,
+    "V7": 0.5183,
+    "min": 0.2124
+   }
+  },
+  "distribution_over_216_cells": {
+   "min": -0.1143,
+   "p10": 0.3026,
+   "median": 0.5516,
+   "mean": 0.5452,
+   "max": 0.9208
+  },
+  "by_kind": {
+   "K_mean": 0.4576,
+   "V_mean": 0.6328
+  },
+  "worst_cell": {
+   "layer": 5,
+   "r2": -0.1143
+  },
+  "layers_with_a_cell_below_0.40": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   16,
+   17,
+   18,
+   22,
+   23,
+   25,
+   26,
+   27,
+   29,
+   30,
+   31,
+   34,
+   35
+  ],
+  "layers_with_a_cell_below_0.45": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   16,
+   17,
+   18,
+   19,
+   22,
+   23,
+   25,
+   26,
+   27,
+   29,
+   30,
+   31,
+   34,
+   35
+  ]
+ },
+ "is_the_group_choice_special": {
+  "all_56_triples_spread_at_registered_lambda": [
+   0.3025,
+   0.2876
+  ],
+  "A_257_rank": "37 of 56",
+  "reading": "the whole 56-triple range is 0.015 wide at the registered lambda. Every triple costs the same, so {2,5,7} is not special - which reproduces N7f's own control arm and kills the 'hunt for the right 3 groups' route. The good news is the opposite of what N7f wanted: it does not matter WHICH three go.",
+  "control_arms": {
+   "B_157": 0.5521,
+   "B_247": 0.5505,
+   "B_256": 0.5281,
+   "C_1": 0.5491,
+   "C_2": 0.5361
+  }
+ },
+ "ratio_arithmetic_checked": {
+  "nominal": "86.82 / (1 - 0.375) = 138.91x",
+  "claim_1_W_is_free_in_the_harness_ratio": {
+   "verified": true,
+   "how": "kvhack/harness.py:158 sets nbytes = buf.tell() of the blob returned by compress(); ratio = sum(orig)/sum(nbytes) at line 261. assets.pt is a file the codec reads, never part of the blob, so it does not enter the ratio.",
+   "bytes_needed_int8": {
+    "W": 5.9,
+    "train_means": 0.29,
+    "int8_row_scales": 0.04,
+    "total_MB": 6.23
+   },
+   "assets_budget": "cap 100 MiB, current pack ~14.7 MiB, so ~21 MiB total. Fits with 4.8x headroom."
+  },
+  "claim_2_the_37.5pct_is_really_gone": {
+   "verified": false,
+   "why": "v10 selects rows per (layer, head, token) with one global top-k, so per-head row counts are not equal and 3/8 is nominal. More important, the ratio 86.82 implies a keep fraction of only a few percent, so at a given position the 5 kept groups are mostly ABSENT. The measured R2 assumes all 5 are present at every position.",
+   "consequence": "0.5452 is an UPPER bound on what a row-sparse codec can do, and it is not a lower bound in the direction that matters. A codec that both drops groups and keeps ~5% of rows has to rebuild the dropped group from almost nothing at most positions, or from the position axis, which this test does not measure.",
+   "this_is_the_blocking_question": "not the R2 number"
+  },
+  "claim_3_no_per_row_metadata_for_dropped_groups": {
+   "verified": "partly",
+   "how": "harness.py accepts an optional bool mask per cache entry, shape (1, 8, n) - so the position axis is shared by all 8 heads and a dropped group's mask is all-True, which is implicit and costs 0 bits. Its rows cost 0 bytes because nothing is coded for them."
+  }
+ },
+ "worth_continuing": {
+  "gpu_request_written": false,
+  "why": "the aggregate clears the pre-registered 50% bar, but two things make a 12 SU n7g submit a poor bet tonight: (1) the uniform 3/8 drop is contradicted by 25 of 36 layers having a cell under R2 0.40, and (2) the predictor's inputs are absent at most positions once v10's row selection is on, which this test cannot price. The cheap next step is a CPU test of the joint design (drop groups AND keep a row subset, rebuild from the survivors), not a GPU submit.",
+  "what_would_change_that": "if the row-sparse variant still holds R2 >= 0.5 for the dropped groups, the 138.91x route is real and n7g is worth 12 SU. That test is another ~20 minutes of CPU."
+ },
+ "spend": {
+  "gpu_s": 0,
+  "su": 0,
+  "cpu_wall_s": 900,
+  "note": "CPU only on the 3060; two threads; no GPU, no Slurm."
+ },
+ "artefacts": {
+  "prereg": "notes/n7h.md (arms, split and decision line written before the run; the lambda question was added to the prereg's own sensitivity list before any number was seen)",
+  "driver": "notes/n7h/run.py (grams | analyse), notes/n7h/gapcheck.py",
+  "grams": "out/n7h/grams.pt (train/test/holdout Grams, 605 MB, not committed)",
+  "raw": "out/n7h/results.pt, out/n7h/gapcheck.pt",
+  "data": "generic16k.pt sha256 c099052b4c2b5603ae3d697e8045414367840466abfd5d3370d09491a05600af, public WikiText calibration text, 36 layers x (K,V) x 8 groups x 16384 x 128"
+ }
+}
