@@ -108,7 +108,9 @@ def selftest():
             assert not torch.equal(k[0, 3], kv[0][0][0, 3]), f"{mode} did nothing to group 3"
             assert mask is None, f"{mode} must not set a decode mask"
         if mode == "bits2":
-            assert len(torch.unique(k[0, 3])) <= 4, torch.unique(k[0, 3])
+            # Per-token absmax, so 4 levels are per row, not across the group.
+            per_row = torch.tensor([len(torch.unique(r)) for r in k[0, 3]])
+            assert int(per_row.max()) <= 4, f"bits2 left {int(per_row.max())} levels in a row"
         if mode == "lowrank8":
             assert torch.linalg.matrix_rank(k[0, 3]) <= 8
         if mode == "recon":
