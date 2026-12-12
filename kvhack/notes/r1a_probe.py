@@ -24,11 +24,15 @@ import glob
 import hashlib
 import json
 import os
+import sys
 import time
 
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+
+# The probe is run from kvhack/, but python puts the script's own directory (notes/) on sys.path, not the cwd.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import harness  # registers the "kvh" attention interface, whose observe() gets the real per-layer q/k
 
