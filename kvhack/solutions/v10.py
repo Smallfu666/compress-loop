@@ -1691,6 +1691,7 @@ class KVCompressor:
                         starts = torch.tensor([0, *counts[:-1]]).cumsum(0)
                         blocks[layer, kind] = dict(q=q.cpu(), group=group.cpu(), head=head.short(),
                                                    row=(row - starts[head]).int(), col=col.short(),
+                                                   pos=rec["rows"].cpu()[row].int(),
                                                    kept_rows=counts, width=dv)
                 # Match the harness serialization, including zip metadata and padding.
                 with io.BytesIO() as archive:
