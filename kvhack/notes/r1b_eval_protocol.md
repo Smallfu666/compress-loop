@@ -1,13 +1,13 @@
 # r1b complete-group initial gate: cap and fail-closed rules
 
-Criteria: One complete dev evaluation of r1b frozen `solutions/r1b574_k16v18/compress.py` against current k16v15 control and identical identity hashes, on all RULER 16k skip-2/per-task-2 items (26) plus MRCR dev (24), max 10 SU. Report aggregate only. Do not submit or evaluate hidden/test data as search.
+Criteria: One complete dev evaluation of r1b frozen `solutions/r1b574_k16v18/compress.py` against current k16v15 control and identical identity hashes, on complete RULER dev skip-2/per-task-2 across 4k/8k/16k (78) plus MRCR dev+validation (48), max 10 SU. Report aggregate only. Do not submit or evaluate hidden/test data as search.
 
 ## Why this group first
 
-P95, long-copy and actual bytes are the candidate's current unknowns, not generic 70x arithmetic. The first ordered
-checks spend budget on the long context where both the mask/data ratio and MRCR losses can disagree. RULER dev2
-16k and MRCR dev are existing development parts, not called freshly held-out data. Passing them is not the last gate:
-later all RULER length slices and the controller's fresh validation block are still required.
+Do not judge P95 by a 16k+biased subset. RULER needs all 13 tasks × 2 items × {4k,8k,16k} = 78 items with paired
+identity, while MRCR dev+validation supplies 48 long-copy items. RULER dev2 and MRCR dev/validation blocks
+have already appeared in prior research, so this is not fresh held-out evidence; the controller-only unused block
+is for a later frozen finalist, not for tuning. Report each RULER length separately and don't hide loss in aggregate QA.
 
 ## Frozen candidate and control
 
@@ -32,6 +32,14 @@ declare a candidate or falsify it for quality.
 - If P < 95 or the actual ratio doesn't beat 663 (or the high-R 574 baseline chosen for refinement), reject current candidate.
 - If key directions are physically restored but long-copy loses the previous baseline, do not call it a Pareto upgrade —
   even if coefficient MSE falls. A real own-byte positive case isn't meaningful when the long-retrieval route disintegrates.
+
+## Evaluation scope and risks
+
+The paired k16v15 control must use the same head-only assets lineage from this controller workspace. Official 663 is
+external reference only, not the paired comparison. Do not compare generic proxy ratios directly with parents' official ratios.
+
+V1.8 lacks earlier MRCR validation. Long-copy is therefore a required failure test, not an optional extra. Device/GPU type
+and partial group coverage must be included for timing claims. H200 results do not prove RTX5090 timing or hidden P.
 
 Evaluator outputs available to proposers: aggregate P, actual serialized ratio, group runtime and state/hashes only.
 No test answers, per-example metrics or raw predictions leave this controller workspace.

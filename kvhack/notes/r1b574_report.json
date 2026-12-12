@@ -104,7 +104,7 @@
     "proxy_only": true,
     "complete_proxy_artifact": true,
     "actual_ratio_16k_generic": 70.10146232310504,
-    "parent_scaled_diagnostic_16k": 65.53145413159938,
+    "proxy_only_parent_scaled_comparison_not_official_reproduction": 65.53145413159938,
     "official_663_ratio_to_beat": 62.49047239743746,
     "official_parent_574_ratio": 79.61445122122736,
     "official_ratio_claimed": false,
@@ -120,13 +120,13 @@
   },
   "checks": [
     {
-      "cmd": "/home/nick/offload/venvs/sglang-cpu/bin/python -m pytest -p no:cacheprovider -q kvhack/tests",
+      "cmd": "uv run --frozen python -m pytest -p no:cacheprovider -q kvhack/tests",
       "ok": true,
       "expected": "191 passed, 2 warnings",
       "actual": "191 passed, 2 warnings in 41.11s"
     },
     {
-      "cmd": "/home/nick/offload/venvs/sglang-cpu/bin/python -m pytest -p no:cacheprovider -q kvhack/tests/test_r1b574_candidate.py kvhack/tests/test_r1b574_probe.py",
+      "cmd": "uv run --frozen python -m pytest -p no:cacheprovider -q kvhack/tests/test_r1b574_candidate.py kvhack/tests/test_r1b574_probe.py",
       "ok": true,
       "expected": "3 passed",
       "actual": "3 passed in 0.97s"
@@ -163,7 +163,7 @@
       "protocol_sha256": "ab42b66ef1f29109e80598d75d44b00ebe30944c8014a9a4ae8a8c3da60ad113",
       "baselines": ["official 574", "official 663"],
       "su_cap": 10,
-      "reason": "Complete frozen CPU proxy reduces K directional error and retains measured ratio headroom, but only aggregate controller evaluation can establish P95 and MRCR/long-copy preservation."
+      "reason": "Only directional reconstruction error and same-artifact serialized bytes are measured here. No P95, official Pareto, or MRCR/long-copy claim is established without controller evaluation, and proxy ratios cannot be divided by parents' official ratios to claim a fair operating-point advantage."
     }
   ],
   "stop_reason": "Three preregistered proxy rounds and the packed round trip are complete. Continuing locally would add no decisive P evidence; the next causal test belongs to the controller eval bridge.",

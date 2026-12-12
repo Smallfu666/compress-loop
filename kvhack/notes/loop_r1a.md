@@ -3,7 +3,7 @@
 Independent refinement session, branch `search/r1a-refine-663`. Parent = official submission 663
 (`k16v15`: KVzap keep 0.20, per-head fixed KLT, K step 1.6 / V step 1.5, rANS, code commit `zd/loop@04ac21f`,
 P 97.824839843, ratio 62.490472397). Nothing here is an official number: all measurements are CPU proxies on the
-captured generic BF16 KV in `/home/nick/offload/autocache-search/captured/`, which the controller labels
+captured generic BF16 KV in the controller-provided generic calibration area, which the controller labels
 calibration-only, not held-out.
 
 ## Decision before the run (prereg)
@@ -148,21 +148,19 @@ python -m unittest kvhack.tests.test_v13 -v
 
 The mask part lands on the predicted `H(0.2)=0.72` bit/slot (107,148 B measured against 106,348 B ideal, i.e. the
 rANS is 0.75 % above the entropy). The rANS part moves less than the 32,768 B the halved state table should save
-because fewer streams flush a little more per stream (4k: states −32,768 B, words +8,182 B). Compress and decompress
-time did not grow (4k: 8.6 s → 9.6 s compress, both on this CPU).
+because fewer streams flush a little more per stream (4k: states −32,768 B, words +8,182 B). A single CPU proxy sample showed compress time 8.6 s → 9.6 seconds. No runtime or P95 conclusion is made here: production
+latency and P95 require deterministic controller evaluation. The reconstruction contract is intended to be
+bit-identical for this container-only change, not proof of official performance.
 
-Because decompress returns the same bytes for the same archive, the candidate's P is 663's P by construction; the
-claim is only about serialized bytes. What it does *not* yet have: a packed `compress.py`. `tools/pack_v10.py`
-hardcodes `solutions/v10.py`, so packing v13 is a shared-tool change and is left as a request below.
+The controller has now packed `v13` using the existing code inlining path. `kvhack/out/r1a/compress.py` has sha256
+`3cd496379b8b5fbb868c96a61b660c74d3dc5e4073d56d9b0d0127e68d131e6d`. No shared-tool modification was made.
 
 Candidate: `kvhack/solutions/v13.py` sha256 `a2ae051beae2bf89eba7df4d0be27151e8e5a00102e3a20a7246ca08067f2ca7`;
 assets unchanged from the parent lineage (`kvhack/out/r1a/assets.pt` sha256
 `3164217bd61745a264b4fbf2ec7f3154cc777c75942e2a3eb6fe7751845dca24`, 14,749,134 B, built from the captured
 `klt_v1.pt` + `assets_kvzap.pt` by `pack_v10.py`'s own `quantise`).
 
-### Request to the controller (no GPU used by this session; 0 SU, 0 of 3 dev evals)
-1. Allow `tools/pack_v10.py` to read a named solution (or pack `v13` the same way) so the artifact can be frozen;
-   then one Dev Eval confirms the packed candidate reproduces 663's P with ratio 62.49 → ~62.9 (4k) / ~62.9 (16k).
-2. Next rate step, in order of value per risk: mu as int8 + one fp16 scale per (layer, kind, head) (−0.70 % / −0.20 %,
-   moves reconstruction by ~1 % of the quantisation noise, needs an eval); then the 4 sink rows through the main rANS
-   path (−0.90 % / −0.20 %, needs an eval); then nothing else in this file.
+### Controller status (independent review finished; no developer-evaluation used)
+This candidate is frozen for a single group-matched deterministic controller eval, not for any special casing or projection.
+Any projected ratio is not yet an official score. Separate possible mu-int8 and sink changes are **not part of v13** and
+have no validation support here. Do not treat them as measured improvements or choose them without a new hypothesis and preregistration.

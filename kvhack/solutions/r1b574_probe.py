@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "solutions"))
 from solutions import v10  # noqa: E402
 
-CAPTURE = Path("/home/nick/offload/autocache-search/captured")
+CAPTURE = Path(os.environ.get("KVH_CAPTURE_ROOT", "captures"))
 SEED = 57420261212
 EXPECTED = {
     "generic4k.pt": "777f947bdb7cdb3745c79714ca14ec8edb2521e042ebd582bb1787993e6d00d0",
@@ -174,9 +174,14 @@ def main():
     parser.add_argument("--layers", default="0,11,23,35")
     parser.add_argument("--arms", nargs="+", choices=tuple(ARMS), default=list(ARMS))
     parser.add_argument("--asset", type=Path, required=True)
+    parser.add_argument("--capture-root", type=Path, default=CAPTURE,
+                        help="generic public calibration directory; required unless supplied by KVH_CAPTURE_ROOT")
     parser.add_argument("--packed", type=Path, help="frozen directory with compress.py and assets.pt")
-    parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    CAPTURE = args.capture_root
+    if not CAPTURE.is_absolute():
+        CAPTURE = ROOT / CAPTURE
+    parser.add_argument("--out", type=Path, required=True)
     torch.set_num_threads(min(16, os.cpu_count() or 1))
     torch.set_num_interop_threads(1)
     layer_ids = [int(x) for x in args.layers.split(",")]

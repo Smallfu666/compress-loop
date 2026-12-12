@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 
 from solutions.v10 import KVCompressor, _nbytes  # noqa: E402
 
-CAP = "/home/nick/offload/autocache-search/captured"  # controller-provided calibration capture, read only
+CAP = os.environ.get("KVH_CAPTURE_ROOT", "captures")  # generic controller-provided calibration root, read-only
 
 
 def cmd_build(a):
