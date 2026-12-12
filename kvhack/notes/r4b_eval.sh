@@ -10,7 +10,11 @@ set -u
 cd "$(dirname "$0")/.." || exit 3   # kvhack/
 export KVH_STORE=${KVH_STORE:-/work/$USER/.cache/kvh-lowrank}
 export KVH_REV=b968826d9c46dd6066d109eabc6255188de91218
-export KVH_DATA=${KVH_DATA:-/work/$USER/.cache/huggingface/hub/datasets--simonjegou--ruler/snapshots/24adceac8a0e6532936e8d721cd9e9084d2e4686}
+# The RULER slice is already in the HF cache on /work; find it instead of downloading on a compute node.
+if [ -z "${KVH_DATA:-}" ]; then
+  KVH_DATA=$(ls -d /work/$USER/.cache/huggingface/hub/datasets--simonjegou--ruler/snapshots/*/ 2>/dev/null | head -1)
+fi
+export KVH_DATA
 export KVH_AGNOSTIC=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4
 export HF_HUB_OFFLINE=1
 BASE=$KVH_STORE/base/${KVH_REV:0:8}/s16.jsonl
@@ -18,7 +22,9 @@ BASE=$KVH_STORE/base/${KVH_REV:0:8}/s16.jsonl
 echo "=== node $(hostname) $(date -Is)"
 PY=""
 SP=/opt/sglang/lib/python3.12/site-packages
-for cand in python python3 /opt/sglang/bin/python /opt/sglang/bin/python3 "$HOME/.conda/envs/gpu-byteplane-scan/bin/python" /usr/bin/python3.12 /usr/bin/python3; do
+# The compute image on this partition is bare (25a-hgpn001: python 3.9, no torch) and the sglang image the
+# earlier rounds used is gone, so the arm carries its own interpreter: a /work venv, torch 2.14.1+cu130.
+for cand in "/work/$USER/ds/r4b/venv/bin/python" python python3 /opt/sglang/bin/python /usr/bin/python3.12 /usr/bin/python3; do
   command -v "$cand" >/dev/null 2>&1 || continue
   if "$cand" -c 'import torch, pyarrow, transformers' >/dev/null 2>&1; then PY=$cand; break; fi
   if [ -d "$SP" ] && PYTHONPATH="$SP${PYTHONPATH:+:$PYTHONPATH}" \
