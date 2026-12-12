@@ -1,0 +1,455 @@
+{
+ "question": "with v10's row selection ON (keep 0.18, one global top-k), can the surviving rows of the kept groups rebuild a dropped head group?",
+ "round": "N7i - CPU only, 0 SU. train = positions 0..8191, test = 8192..16383 of generic16k.pt",
+ "verdict": {
+  "by_the_preregistered_rule_on_the_primary_mask": "UNCLEAR",
+  "why": "the rule reads the best variant. Under the primary mask the best variant is c0.5 at R2 0.3746, which lands in the 0.3-0.5 band. a is 0.0918 and b is -2.12, both DEAD on their own.",
+  "on_the_mechanism_asked_about": "DEAD",
+  "why_the_mechanism_is_dead": "the cross-group blocks contribute NOTHING. Variant c keeps the dropped group's own rows as anchors and predicts the rest from them; the same anchors with NO other groups at all (own0.5) score 0.6451, and adding the five kept-group blocks makes it WORSE (c0.5 0.3746). So every point of c's R2 comes from temporal interpolation inside the dropped group's own head, not from redundancy across groups. In the most favourable mask (indep) the blocks add +0.027. That is not a reconstruction, it is a different codec.",
+  "the_rule_does_clear_under_one_bracket": {
+   "indep_c0.5": 0.6715,
+   "but": "indep is the mask that maximises availability (62% of positions have an input, against 27% for the proxy), and even there the cross-group blocks add only +0.027 over the group's own anchors. Clearing 0.5 by construction of the mask, not by cross-group redundancy."
+  },
+  "no_gpu_request": "correct - and not because of a threshold, but because the mechanism the request would have paid for is not there."
+ },
+ "deviation_from_prereg": {
+  "1_the_score": {
+   "what": "v10's selection score is a linear read of the HIDDEN STATE (KVzap). generic16k.pt holds KV only, so the score used here is the KV slot norm sqrt(|K|^2+|V|^2).",
+   "why_it_matters": "the answer is governed by how much the 8 heads' kept sets OVERLAP, so a single proxy could mislead. The mask is therefore bracketed by construction.",
+   "brackets": {
+    "shared": {
+     "overlap_jaccard": 1.0,
+     "meaning": "all heads keep the same tokens: the most overlap possible, and the least availability"
+    },
+    "proxy": {
+     "overlap_jaccard": 0.7997,
+     "meaning": "the norm proxy; sits between"
+    },
+    "indep": {
+     "overlap_jaccard": 0.1175,
+     "meaning": "independent random per head: least overlap, most availability"
+    }
+   },
+   "honest_status": "the true KVzap overlap is UNMEASURED and is the one number that would settle which bracket applies. It needs the model, i.e. a GPU run - which is the thing this test was supposed to avoid needing."
+  },
+  "2_lambda": {
+   "what": "pass 1 reused lambda=1e-5, selected last round for a DENSE design where all five groups are present at every position. That design is well conditioned; these are not. With an overlapping mask the five blocks are near-collinear and most rows are all-zero, so 1e-5 left the solve unstable and the test R2 came back at -1e8. Pass 2 selects lambda per (mask, variant) on positions 6144..8191 of the TRAIN half.",
+   "both_numbers": {
+    "pass1_lambda_1e-5_proxy_a": -932028.4372,
+    "pass1_lambda_1e-5_proxy_b": -93517291.14,
+    "pass2_train_selected_proxy_a": 0.0918,
+    "pass2_train_selected_proxy_b": -2.1164
+   },
+   "reading": "the pass-1 numbers are a numerical failure, not a result, and are reported only so the correction is auditable. Nothing in pass 2 touches test for selection."
+  },
+  "3_variant_b_reading": "b is implemented as: for each kept group separately, the value at the nearest position where THAT group survived. The other reading - one shared nearest position where any kept group survived - is not measured here. b is negative under both masks where it was tested, so the alternative reading would need to be much better to change the verdict.",
+  "4_anchor_selection": "anchors are the dropped group's own top-f_a body rows by the same KV-norm score. The real encoder has the KVzap score, so this is the same class of choice, not an oracle."
+ },
+ "masks": {
+  "keep": 0.18,
+  "sink_forced": 4,
+  "tail_forced": 128,
+  "kept_rows_total": 849139,
+  "measured_row_share_of_heads_2_5_7": {
+   "proxy": 0.3656,
+   "shared": 0.375,
+   "indep": 0.3747
+  },
+  "note": "3/8 = 0.375 is only nominal. v10's single global top-k gives each head its own row count, and the measured share of the archive that heads {2,5,7} actually occupy is 0.3656 under the proxy (0.3750 shared, 0.3747 indep).",
+  "availability_of_a_kept_group_at_a_test_position": {
+   "proxy": 0.2736,
+   "shared": 0.1841,
+   "indep": 0.6205
+  },
+  "why_that_number_decides_variant_a": "at the other 72% of positions (proxy) there is no input at all, so the predictor can only return the mean and contributes exactly 0 to R2. Variant a is therefore bounded by roughly 0.27 x the conditional R2, and it came out at 0.09."
+ },
+ "variants": {
+  "a_same_position_surviving": {
+   "mean": 0.0918,
+   "p10": -0.0113,
+   "median": -0.0003,
+   "min": -2.2136,
+   "max": 0.9102,
+   "best_alpha": 0.1,
+   "holdout_r2": 0.1257,
+   "layers_with_a_cell_below_0_3": 33,
+   "per_layer_worst_median": -0.0025
+  },
+  "b_nearest_surviving_position": {
+   "mean": -2.1164,
+   "p10": -3.0389,
+   "median": -0.1511,
+   "min": -79.058,
+   "max": 0.7775,
+   "best_alpha": 1.0,
+   "holdout_r2": -0.3885,
+   "layers_with_a_cell_below_0_3": 34,
+   "per_layer_worst_median": -1.0817
+  },
+  "c_fa0.5_own_anchors_plus_kept_groups": {
+   "mean": 0.3746,
+   "p10": 0.282,
+   "median": 0.6004,
+   "min": -10.9275,
+   "max": 0.9423,
+   "best_alpha": 0.1,
+   "holdout_r2": 0.6278,
+   "layers_with_a_cell_below_0_3": 9,
+   "per_layer_worst_median": 0.4697
+  },
+  "c_fa0.25_own_anchors_plus_kept_groups": {
+   "mean": -0.3955,
+   "p10": -0.9754,
+   "median": 0.2696,
+   "min": -34.4713,
+   "max": 0.9117,
+   "best_alpha": 0.1,
+   "holdout_r2": 0.2756,
+   "layers_with_a_cell_below_0_3": 27,
+   "per_layer_worst_median": 0.0731
+  },
+  "diagnostic_own0.5_anchors_only_no_other_groups": {
+   "mean": 0.6451,
+   "p10": 0.5371,
+   "median": 0.6579,
+   "min": 0.3988,
+   "max": 0.7888,
+   "best_alpha": 1.0,
+   "holdout_r2": 0.6432,
+   "layers_with_a_cell_below_0_3": 0,
+   "per_layer_worst_median": 0.5989
+  },
+  "diagnostic_own0.25_anchors_only_no_other_groups": {
+   "mean": 0.4266,
+   "p10": 0.2635,
+   "median": 0.4261,
+   "min": 0.156,
+   "max": 0.6886,
+   "best_alpha": 0.1,
+   "holdout_r2": 0.4167,
+   "layers_with_a_cell_below_0_3": 16,
+   "per_layer_worst_median": 0.3196
+  },
+  "all_masks": {
+   "proxy": {
+    "a": {
+     "mean": 0.0918,
+     "p10": -0.0113,
+     "median": -0.0003,
+     "min": -2.2136,
+     "max": 0.9102,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.1257,
+     "layers_with_a_cell_below_0_3": 33,
+     "per_layer_worst_median": -0.0025
+    },
+    "b": {
+     "mean": -2.1164,
+     "p10": -3.0389,
+     "median": -0.1511,
+     "min": -79.058,
+     "max": 0.7775,
+     "best_alpha": 1.0,
+     "holdout_r2": -0.3885,
+     "layers_with_a_cell_below_0_3": 34,
+     "per_layer_worst_median": -1.0817
+    },
+    "c0.5": {
+     "mean": 0.3746,
+     "p10": 0.282,
+     "median": 0.6004,
+     "min": -10.9275,
+     "max": 0.9423,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.6278,
+     "layers_with_a_cell_below_0_3": 9,
+     "per_layer_worst_median": 0.4697
+    },
+    "c0.25": {
+     "mean": -0.3955,
+     "p10": -0.9754,
+     "median": 0.2696,
+     "min": -34.4713,
+     "max": 0.9117,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.2756,
+     "layers_with_a_cell_below_0_3": 27,
+     "per_layer_worst_median": 0.0731
+    },
+    "own0.5": {
+     "mean": 0.6451,
+     "p10": 0.5371,
+     "median": 0.6579,
+     "min": 0.3988,
+     "max": 0.7888,
+     "best_alpha": 1.0,
+     "holdout_r2": 0.6432,
+     "layers_with_a_cell_below_0_3": 0,
+     "per_layer_worst_median": 0.5989
+    },
+    "own0.25": {
+     "mean": 0.4266,
+     "p10": 0.2635,
+     "median": 0.4261,
+     "min": 0.156,
+     "max": 0.6886,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.4167,
+     "layers_with_a_cell_below_0_3": 16,
+     "per_layer_worst_median": 0.3196
+    }
+   },
+   "shared": {
+    "a": {
+     "mean": 0.0953,
+     "p10": -0.0076,
+     "median": -0.0003,
+     "min": -0.3034,
+     "max": 0.9061,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.0891,
+     "layers_with_a_cell_below_0_3": 33,
+     "per_layer_worst_median": -0.0021
+    },
+    "b": {
+     "mean": -3.911,
+     "p10": -1.8061,
+     "median": -0.1581,
+     "min": -251.8357,
+     "max": 0.8555,
+     "best_alpha": 0.1,
+     "holdout_r2": -0.4513,
+     "layers_with_a_cell_below_0_3": 34,
+     "per_layer_worst_median": -1.091
+    },
+    "c0.5": {
+     "mean": 0.345,
+     "p10": 0.404,
+     "median": 0.6065,
+     "min": -18.4083,
+     "max": 0.9423,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.6308,
+     "layers_with_a_cell_below_0_3": 4,
+     "per_layer_worst_median": 0.5152
+    },
+    "c0.25": {
+     "mean": -0.8584,
+     "p10": -0.1875,
+     "median": 0.2841,
+     "min": -97.3185,
+     "max": 0.8867,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.2882,
+     "layers_with_a_cell_below_0_3": 27,
+     "per_layer_worst_median": 0.11
+    },
+    "own0.5": {
+     "mean": 0.6451,
+     "p10": 0.5371,
+     "median": 0.6579,
+     "min": 0.3988,
+     "max": 0.7888,
+     "best_alpha": 1.0,
+     "holdout_r2": 0.6432,
+     "layers_with_a_cell_below_0_3": 0,
+     "per_layer_worst_median": 0.5989
+    },
+    "own0.25": {
+     "mean": 0.4266,
+     "p10": 0.2635,
+     "median": 0.4261,
+     "min": 0.156,
+     "max": 0.6886,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.4167,
+     "layers_with_a_cell_below_0_3": 16,
+     "per_layer_worst_median": 0.3196
+    }
+   },
+   "indep": {
+    "a": {
+     "mean": 0.1592,
+     "p10": 0.0854,
+     "median": 0.1612,
+     "min": -0.0039,
+     "max": 0.3042,
+     "best_alpha": 1.0,
+     "holdout_r2": 0.1355,
+     "layers_with_a_cell_below_0_3": 36,
+     "per_layer_worst_median": 0.0985
+    },
+    "b": {
+     "mean": 0.196,
+     "p10": 0.0498,
+     "median": 0.1801,
+     "min": 0.0067,
+     "max": 0.5113,
+     "best_alpha": 1.0,
+     "holdout_r2": 0.1698,
+     "layers_with_a_cell_below_0_3": 36,
+     "per_layer_worst_median": 0.0612
+    },
+    "c0.5": {
+     "mean": 0.6715,
+     "p10": 0.558,
+     "median": 0.6829,
+     "min": 0.4182,
+     "max": 0.8338,
+     "best_alpha": 1.0,
+     "holdout_r2": 0.6714,
+     "layers_with_a_cell_below_0_3": 0,
+     "per_layer_worst_median": 0.6195
+    },
+    "c0.25": {
+     "mean": 0.4659,
+     "p10": 0.3252,
+     "median": 0.4737,
+     "min": 0.2047,
+     "max": 0.7047,
+     "best_alpha": 1.0,
+     "holdout_r2": 0.4557,
+     "layers_with_a_cell_below_0_3": 6,
+     "per_layer_worst_median": 0.3822
+    },
+    "own0.5": {
+     "mean": 0.6451,
+     "p10": 0.5371,
+     "median": 0.6579,
+     "min": 0.3988,
+     "max": 0.7888,
+     "best_alpha": 1.0,
+     "holdout_r2": 0.6432,
+     "layers_with_a_cell_below_0_3": 0,
+     "per_layer_worst_median": 0.5989
+    },
+    "own0.25": {
+     "mean": 0.4266,
+     "p10": 0.2635,
+     "median": 0.4261,
+     "min": 0.156,
+     "max": 0.6886,
+     "best_alpha": 0.1,
+     "holdout_r2": 0.4167,
+     "layers_with_a_cell_below_0_3": 16,
+     "per_layer_worst_median": 0.3196
+    }
+   }
+  },
+  "per_group_primary": {
+   "a": {
+    "2": 0.1279,
+    "5": 0.0515,
+    "7": 0.0959
+   },
+   "b": {
+    "2": -2.1847,
+    "5": -2.1252,
+    "7": -2.0394
+   },
+   "c0.5": {
+    "2": 0.3643,
+    "5": 0.357,
+    "7": 0.4024
+   },
+   "c0.25": {
+    "2": -0.3961,
+    "5": -0.4124,
+    "7": -0.3781
+   },
+   "own0.5": {
+    "2": 0.6436,
+    "5": 0.6513,
+    "7": 0.6405
+   },
+   "own0.25": {
+    "2": 0.4311,
+    "5": 0.4286,
+    "7": 0.4202
+   }
+  },
+  "per_kind_primary": {
+   "a": {
+    "K": 0.0374,
+    "V": 0.1461
+   },
+   "b": {
+    "K": -4.1999,
+    "V": -0.033
+   },
+   "c0.5": {
+    "K": 0.1549,
+    "V": 0.5942
+   },
+   "c0.25": {
+    "K": -1.1353,
+    "V": 0.3443
+   },
+   "own0.5": {
+    "K": 0.6726,
+    "V": 0.6177
+   },
+   "own0.25": {
+    "K": 0.5119,
+    "V": 0.3414
+   }
+  }
+ },
+ "the_diagnostic_that_settles_it": {
+  "own0.5_minus_c0.5": 0.2706,
+  "own0.25_minus_c0.25": 0.8221,
+  "reading": "positive means the five kept-group blocks make the prediction WORSE than the dropped group's own anchors alone. They do, at f_a=0.5 by +0.27 and at f_a=0.25 by +0.82. Under the indep mask the same subtraction is -0.027, i.e. the blocks are worth almost nothing either way.",
+  "consequence": "no variant here demonstrates cross-group redundancy under row sparsity. The joint design is dead, and it is dead for the reason predicted before the run."
+ },
+ "net_ratio_per_variant": {
+  "base_ratio": 86.82,
+  "top_three_bar": 137.27,
+  "proxy_row_share": 0.3656,
+  "a_and_b_no_anchors": {
+   "saving_pct": 36.56,
+   "ratio": 136.85
+  },
+  "c_fa_0.5": {
+   "saving_pct": 18.28,
+   "ratio": 106.24
+  },
+  "c_fa_0.25": {
+   "saving_pct": 27.42,
+   "ratio": 119.62
+  },
+  "nominal_shared_mask_for_comparison": {
+   "a_and_b": {
+    "saving_pct": 37.5,
+    "ratio": 138.91
+   },
+   "c_fa_0.5": {
+    "saving_pct": 18.75,
+    "ratio": 106.86
+   },
+   "c_fa_0.25": {
+    "saving_pct": 28.12,
+    "ratio": 120.79
+   },
+   "note": "this reproduces the arithmetic in the brief exactly (138.91 / 106.86 / 120.79), so the cost model is agreed. The proxy mask gives 136.85 / 106.24 / 119.62 because its per-head row counts are not exactly equal."
+  },
+  "the_join_that_fails": "the variants that clear R2 0.5 are the ones that keep anchors, and keeping anchors is exactly what destroys the ratio. c0.5: R2 0.3746 at 106.24x, which is BELOW the 137.27x top-three bar, so even if its R2 were fine it would not win. a/b: 136.85x but R2 0.0918. No point on this curve is both."
+ },
+ "what_is_actually_worth_doing_next": {
+  "finding": "own0.5 = 0.6451 (median 0.6576, worst layer 0.399, 0 of 36 layers below 0.3) from temporal interpolation of a head's own surviving rows, and own0.25 = 0.4266. This is the only robust signal in the run.",
+  "why_it_is_interesting": "v10 already drops 82% of rows and fills them with nothing, using the mask to tell the model they are absent. Filling them by nearest surviving row of the same head costs ZERO extra bytes - the mask already says where the survivors are - and would give the model a value with R2 0.43-0.65 against the truth instead of an absence.",
+  "why_it_is_not_a_result_yet": "whether a filled cache beats a sparse one at the task level is unmeasured, and it may well be worse: v10's sparsity is a deliberate design, not an accident. It is also a different idea from the 3/8 group drop, applies to all 8 groups, and needs its own cost model.",
+  "cost": "0 SU to test the reconstruction side further; measuring the task side needs the GPU harness."
+ },
+ "spend": {
+  "gpu_s": 0,
+  "su": 0,
+  "cpu_wall_s": 900,
+  "note": "CPU only on the 3060, two threads, no GPU, no Slurm."
+ },
+ "artefacts": {
+  "prereg": "notes/n7i.md",
+  "driver": "notes/n7i/run.py (masks + pass 1), notes/n7i/run2.py (train-only lambda + full evaluation)",
+  "raw": "out/n7i/masks.pt, out/n7i/results.pt (pass 1), out/n7i/results2.pt (reported)",
+  "data": "generic16k.pt sha256 c099052b4c2b5603ae3d697e8045414367840466abfd5d3370d09491a05600af"
+ }
+}
