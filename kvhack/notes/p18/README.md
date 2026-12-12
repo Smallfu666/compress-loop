@@ -14,3 +14,11 @@ A generated source file is not a validated competition candidate. Check paired 8
 All three tests passed. The tiny Qwen3 fixture uses a 523-token synthetic prefix, two layers, three KV heads and two query heads per KV head. The explicit eager-attention reference checks the causal denominator and query grouping. Hook cleanup is checked after both normal return and a forced exception. The original decoder and a fresh derived decoder without a model produced equal tensors. A separate local bf16 check had maximum absolute score error 0.001403 or less. The local Transformers version warns of future deprecation of the cache keyword.
 
 The full-size research pack derived from #94 was 108,703 bytes plus the original 100,763,271-byte asset. Its constructor loaded and the decoder method was inherited unchanged. See [build hashes and scope](https://github.com/Smallfu666/compress-loop/issues/111). No 8B generation or GPU timing was run.
+
+## Matched controls without row reuse
+
+After official #943 missed P95, the original replay derivative remains a structural example. Use the following separate control set for a future paired comparison. The builder requires the exact P08 assets. It verifies the reconstructed KVzap global pack against the complete control digest from #101 before creating a new destination.
+
+    python kvhack/notes/p18/controls.py SOURCE_PACK_DIR NEW_CONTROLS_DIR
+
+Compare kvzap_global with kvzap_equal to isolate the budget allocation. Compare kvzap_equal with replay_equal to isolate scoring. No arm uses row reuse. All preserve .20 total keep, K1.6/V1.5, the original tail and the three-pass side coder. The two derived policies remain untested on the 8B GPU workload.
