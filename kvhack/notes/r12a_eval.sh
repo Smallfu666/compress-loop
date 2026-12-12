@@ -37,8 +37,9 @@ export SB_SETS="r16 mrcr" SB_CANDS="r12a_b=out/r12a_b r12a_a=out/r12a_a" SB_GPUS
 timeout ${R12A_TIMEOUT:-780} bash kvhack/tools/sbench.sh
 echo "sbench rc=$? $(date +%H:%M:%S)"
 
-# sbench moves a shard only when it exits 0; salvage a shard cut by the wall so its finished items still count
-for f in kvhack/out/*.jsonl.tmp.*; do
+# sbench writes its shards to $PWD/out (KVH_O is set before it cd's into kvhack/), and moves a shard only when it
+# exits 0; salvage a shard cut by the wall so its finished items still count
+for f in out/*.jsonl.tmp.*; do
   [ -s "$f" ] && mv "$f" "${f%.jsonl.tmp.*}.partial.jsonl" && echo "salvaged $f"
 done
 
@@ -52,7 +53,7 @@ for set_ in ("r16", "mrcr"):
     runs = {}
     for arm in ("r12a_a", "r12a_b"):
         for suffix in ("", ".partial"):
-            p = f"kvhack/out/{set_}_{arm}.jsonl{suffix}"
+            p = f"out/{set_}_{arm}.jsonl{suffix}"
             if os.path.exists(p):
                 runs[arm + suffix] = load(p)
                 break
