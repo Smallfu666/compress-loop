@@ -9,6 +9,7 @@ states, so the KVzap kept set cannot be reproduced: the probe feeds a seeded ran
 per-row rate statistics but is not the deployed subpopulation.
 """
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -47,6 +48,8 @@ def entropy_bits(counts, ctx, nctx, nsym):
 
 
 def load_capture(path, layers=None):
+    if not os.path.isabs(path):  # a bare name is resolved inside the controller's capture directory
+        path = os.path.join(CAP, path)
     cap = torch.load(path, map_location="cpu", weights_only=True)
     kv = [(k.clone(), v.clone()) for k, v in cap["layers"]]  # [1, heads, n, dim], as v10 expects
     if layers:
@@ -186,6 +189,44 @@ def cmd_rates(a):
                           archive_bytes=dump.get("archive_bytes"), rates=out), indent=1))
 
 
+def cmd_compare(a):
+    """v13 against v10 on the same captured cache: serialised bytes, and every decoded tensor compared bit for bit."""
+    from solutions import v10, v13
+
+    kv, cap = load_capture(a.captured, a.layers)
+    n = kv[0][0].shape[2]
+    L, H, d = len(kv), kv[0][0].shape[1], kv[0][0].shape[3]
+    assets = a.assets
+    if a.layers:
+        store = torch.load(a.assets, map_location="cpu", weights_only=True)
+        assets = a.assets + f".{a.layers}.pt"
+        torch.save({k: (v[:a.layers] if isinstance(v, torch.Tensor) and v.dim() and v.shape[0] ==
+                        store["q"].shape[0] else v) for k, v in store.items()}, assets)
+    os.environ.update(KVH_ASSETS=assets, KVH_KEEP=str(a.keep), KVH_STEP_K=str(a.step_k),
+                      KVH_STEP_V=str(a.step_v), KVH_LOG="")
+    res = {}
+    for name, cls in (("v10", v10.KVCompressor), ("v13", v13.KVCompressor)):
+        comp = cls(None, None)
+        g = torch.Generator().manual_seed(a.seed)
+        comp.seen = {l: torch.rand(H, n, generator=g) for l in range(L)}
+        t0 = time.time()
+        with torch.inference_mode():
+            obj = comp.compress(kv, None, {})
+            out = comp.decompress(obj)
+        with io.BytesIO() as buf:
+            torch.save(obj, buf)
+            nbytes = buf.tell()
+        res[name] = dict(archive_bytes=nbytes, parts={k: _nbytes(v) for k, v in obj.items()},
+                         seconds=round(time.time() - t0, 1),
+                         digest=[hashlib.sha256(t.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()[:16]
+                                 for layer in out for t in layer])
+        del obj, out, comp
+    same = res["v10"]["digest"] == res["v13"]["digest"]
+    res["bit_identical"] = same
+    res["saving_pct"] = round(100 * (1 - res["v13"]["archive_bytes"] / res["v10"]["archive_bytes"]), 3)
+    print(json.dumps(res))
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -209,6 +250,15 @@ def main():
     an = sub.add_parser("analyse")
     an.add_argument("--dump", required=True)
     an.set_defaults(func=cmd_analyse)
+    c = sub.add_parser("compare")
+    c.add_argument("--captured", default=CAP + "/generic4k.pt")
+    c.add_argument("--assets", required=True)
+    c.add_argument("--keep", type=float, default=0.20)
+    c.add_argument("--step-k", type=float, default=1.6)
+    c.add_argument("--step-v", type=float, default=1.5)
+    c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--layers", type=int, default=0)
+    c.set_defaults(func=cmd_compare)
     r = sub.add_parser("rates")
     r.add_argument("--dump", required=True)
     r.set_defaults(func=cmd_rates)

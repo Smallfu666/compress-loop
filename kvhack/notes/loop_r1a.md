@@ -125,3 +125,44 @@ Captured generic KV, random 20 % selection (not KVzap), no attention, no decode,
 nothing here is official. The 0.7 %-of-entropy statement is for the item's *empirical marginal* given the group id;
 it does not bound a conditional coder. The overhead shares are exact for the captured items and will differ on RULER
 /MRCR items only through `n` and the kept fraction.
+
+## Round 2 — v13: the bit-exact part of that ceiling, measured on the real capture
+
+`solutions/v13.py` is v10 with exactly two container changes and nothing else:
+1. the keep mask goes through the same interleaved rANS (one table, alphabet {0,1}) instead of one raw bit per slot;
+2. the rANS interleave width is `n/6000` instead of `n/3000`, halving the 4 B final state per stream.
+
+Both are decoder-side self-describing (the mask stream carries its own `rows`/`n`; `decode` derives the stream count
+from `states`), so no header field was added.
+
+```
+python kvhack/tests/probe_r1a_bits.py compare --assets kvhack/out/r1a/assets.pt                        # 4k
+python kvhack/tests/probe_r1a_bits.py compare --assets kvhack/out/r1a/assets.pt --captured generic16k.pt
+python -m unittest kvhack.tests.test_v13 -v
+```
+
+| item | v10 archive | v13 archive | saving | mask part | rANS part | decoded K/V |
+|---|---|---|---|---|---|---|
+| captured 4k, keep .20, K1.6/V1.5 | 10,170,635 | 10,107,137 | **0.624 %** | 147,456 → 107,148 | 9,686,948 → 9,662,362 | **bit-identical** (108/108 tensors) |
+| captured 16k, same | 37,110,475 | 36,852,417 | **0.695 %** | 589,824 → 428,794 | 36,184,250 → 36,085,834 | **bit-identical** |
+
+The mask part lands on the predicted `H(0.2)=0.72` bit/slot (107,148 B measured against 106,348 B ideal, i.e. the
+rANS is 0.75 % above the entropy). The rANS part moves less than the 32,768 B the halved state table should save
+because fewer streams flush a little more per stream (4k: states −32,768 B, words +8,182 B). Compress and decompress
+time did not grow (4k: 8.6 s → 9.6 s compress, both on this CPU).
+
+Because decompress returns the same bytes for the same archive, the candidate's P is 663's P by construction; the
+claim is only about serialized bytes. What it does *not* yet have: a packed `compress.py`. `tools/pack_v10.py`
+hardcodes `solutions/v10.py`, so packing v13 is a shared-tool change and is left as a request below.
+
+Candidate: `kvhack/solutions/v13.py` sha256 `a2ae051beae2bf89eba7df4d0be27151e8e5a00102e3a20a7246ca08067f2ca7`;
+assets unchanged from the parent lineage (`kvhack/out/r1a/assets.pt` sha256
+`3164217bd61745a264b4fbf2ec7f3154cc777c75942e2a3eb6fe7751845dca24`, 14,749,134 B, built from the captured
+`klt_v1.pt` + `assets_kvzap.pt` by `pack_v10.py`'s own `quantise`).
+
+### Request to the controller (no GPU used by this session; 0 SU, 0 of 3 dev evals)
+1. Allow `tools/pack_v10.py` to read a named solution (or pack `v13` the same way) so the artifact can be frozen;
+   then one Dev Eval confirms the packed candidate reproduces 663's P with ratio 62.49 → ~62.9 (4k) / ~62.9 (16k).
+2. Next rate step, in order of value per risk: mu as int8 + one fp16 scale per (layer, kind, head) (−0.70 % / −0.20 %,
+   moves reconstruction by ~1 % of the quantisation noise, needs an eval); then the 4 sink rows through the main rANS
+   path (−0.90 % / −0.20 %, needs an eval); then nothing else in this file.
