@@ -203,24 +203,29 @@ def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
         for i, (k, v) in enumerate(kv):
             cache.update(k.contiguous(), v.contiguous(), i)
         ids = torch.cat([tail, gold], dim=1)
+        T = tail.shape[1]
         pos = n
         logits_last, lps = None, []
-        for j in range(ids.shape[1]):
+        # Step j feeds ids[:, j]; its logits predict ids[:, j + 1]. So the first gold token (position T) comes
+        # from step T-1, which is also the step whose argmax is the first generated token.
+        for j in range(ids.shape[1] - 1):
             out = model(input_ids=ids[:, j:j + 1], position_ids=torch.tensor([[pos]], device="cuda"),
                         past_key_values=cache, use_cache=True)
             pos += 1
-            if j < tail.shape[1] - 1:
+            if j < T - 1:
                 continue
             lg = out.logits[:, -1].float()
-            if j == tail.shape[1] - 1:
+            if j == T - 1:
                 logits_last = lg
-            if j >= tail.shape[1]:
-                tgt = ids[:, j]
-                lps.append(float(torch.log_softmax(lg, -1).gather(-1, tgt[:, None])))
+            tgt = ids[:, j + 1]
+            lps.append(float(torch.log_softmax(lg, -1).gather(-1, tgt[:, None])))
         return logits_last, (sum(lps) / len(lps) if lps else float("nan"))
 
-    def cell_path(name):
-        return os.path.join(CELLS_DIR, f"{name}.jsonl")
+    def cell_key(name, h):
+        return name if h in (None, "ALL") else f"{name}_h{h}"
+
+    def cell_path(name, h):
+        return os.path.join(CELLS_DIR, f"{cell_key(name, h)}.jsonl")
 
     def cell_row(name, h, item, tail, gold, n, kv):
         if h == "ALL":
@@ -263,9 +268,9 @@ def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
     n_items = max(1, min(len(rows), int(left / max(1e-6, per_item_all_cells))))
     log(f"n_items per cell = {n_items} (budget {left:.0f}s left of {budget_s:.0f}s)")
 
-    per_cell = {name: 0.0 for name, _ in CELLS}
-    handles = {name: open(cell_path(name), "w") for name, _ in CELLS}
-    acc = {name: [] for name, _ in CELLS}
+    per_cell = {cell_key(n, h): 0.0 for n, h in CELLS}
+    handles = {cell_key(n, h): open(cell_path(n, h), "w") for n, h in CELLS}
+    acc = {cell_key(n, h): [] for n, h in CELLS}
     try:
         for item in rows[:n_items]:
             ctx, tail, gold = tail_and_gold(item)
@@ -274,21 +279,27 @@ def run_cells(rows, budget_s, gold_tokens=GOLD_TOKENS):
             n = ctx.shape[1]
             del ctx
             for name, h in CELLS:
+                key = cell_key(name, h)
                 tc = time.time()
-                r = probe_row if name == "identity" else cell_row(name, h, item, tail, gold, n, kv)
-                handles[name].write(json.dumps(r) + "\n")
-                handles[name].flush()
-                acc[name].append(r)
-                per_cell[name] += time.time() - tc
+                r = cell_row(name, h, item, tail, gold, n, kv)
+                handles[key].write(json.dumps(r) + "\n")
+                handles[key].flush()
+                acc[key].append(r)
+                per_cell[key] += time.time() - tc
             del kv
             torch.cuda.empty_cache()
-            log(f"{item['id'][:44]:44s} {n:6d}tok {time.time() - t_item:.1f}s")
+            done = len(acc["identity"])
+            log(f"{item['id'][:44]:44s} {n:6d}tok {time.time() - t_item:.1f}s "
+                f"({done}/{n_items} items, {time.time() - t_start:.0f}s used)")
+            if done >= n_items or time.time() - t_start > budget_s:
+                n_items = done  # every cell stays in lockstep: cells are the inner loop
+                break
     finally:
         for f in handles.values():
             f.close()
-    for name, _ in CELLS:
-        rows_c = acc[name]
-        log(f"{name:14s} items={len(rows_c)} {per_cell[name]:.0f}s "
+    for key in acc:
+        rows_c = acc[key]
+        log(f"{key:14s} items={len(rows_c)} {per_cell[key]:.0f}s "
             f"lp={sum(r['lp'] for r in rows_c) / max(1, len(rows_c)):.4f}")
 
     with open(os.path.join(OUT, "n7b_timing.json"), "w") as f:
@@ -306,11 +317,17 @@ def summary():
         p = os.path.join(CELLS_DIR, f"{name}.jsonl")
         if not os.path.exists(p):
             return None
-        return [json.loads(x) for x in open(p) if x.strip()]
+        rows = [json.loads(x) for x in open(p) if x.strip()]
+        ids_seen = {r["id"] for r in rows}
+        if len(ids_seen) != len(rows):
+            raise SystemExit(f"{p}: {len(rows)} rows but {len(ids_seen)} ids -- groups were mixed into one file")
+        return rows
 
     base = read("identity")
     if not base:
         raise SystemExit("no identity cell")
+    if len({r["id"] for r in base}) != len(base):
+        raise SystemExit("identity cell has duplicate ids: the paired comparison would be meaningless")
     bmap = {r["id"]: r for r in base}
     items = json.load(open(os.path.join(OUT, "n7b_items.json")))
     headroom = {r["id"]: r["headroom"] for r in items}
@@ -344,7 +361,7 @@ def summary():
             continue
         s = stats(rows)
         s.update(mode=name if h != "ALL" else "all8_bits2", group=h)
-        cells[name if h in (None, "ALL") else f"{name}_h{h}"] = s
+        cells[name if h in (None, "ALL") else f"{name}_h{h}"] = s  # one row per cell, never collapsed
         if isinstance(h, int):
             matrix.setdefault(name, {})[h] = s
             d.setdefault(name, {})[h] = s["d_lp"]
