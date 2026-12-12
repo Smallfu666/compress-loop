@@ -216,6 +216,7 @@ def main():
     log(f"kvzap: {how}")
     if w is None:
         raise SystemExit("KVzap weights unavailable; the overlap number needs them")
+    w, b = w.cuda(), b.cuda()
     tok = AutoTokenizer.from_pretrained(MODEL, revision=REV, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(MODEL, revision=REV, dtype=torch.bfloat16,
                                                 local_files_only=True, attn_implementation="kvh").cuda().eval()
