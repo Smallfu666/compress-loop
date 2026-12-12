@@ -6,6 +6,7 @@ injects deterministic content-independent scores, and measures genuine serialize
 import argparse
 import gc
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -79,7 +80,9 @@ def set_env(asset, arm):
     os.environ.pop("KVH_DUMP", None)
 
 
-def fresh_compressor(asset, arm):
+def fresh_compressor(asset, arm, packed=None):
+    if packed is not None:
+        return packed.KVCompressor(None, None)
     set_env(asset, arm)
     return v10.KVCompressor(None, None)
 
@@ -137,8 +140,8 @@ def measure(original, decoded, mask):
 
 
 @torch.inference_mode()
-def run_arm(original, layer_ids, asset, arm):
-    compressor = fresh_compressor(asset, arm)
+def run_arm(original, layer_ids, asset, arm, packed=None):
+    compressor = fresh_compressor(asset, arm, packed)
     L, H, n = len(original), original[0][0].shape[1], original[0][0].shape[2]
     for local, original_layer in enumerate(layer_ids):
         generator = torch.Generator().manual_seed(SEED + original_layer)
@@ -152,7 +155,7 @@ def run_arm(original, layer_ids, asset, arm):
     archive_sha256 = hashlib.sha256(stream.getbuffer()).hexdigest()
     stream.seek(0)
     serialized = torch.load(stream, map_location="cpu", weights_only=True)
-    decoded = fresh_compressor(asset, arm).decompress(serialized)
+    decoded = fresh_compressor(asset, arm, packed).decompress(serialized)
     metrics = measure(original, decoded, mask)
     raw_bytes = 2 * L * H * n * original[0][0].shape[3] * 2
     result = dict(arm=arm, steps=list(ARMS[arm][:2]), k_norm=ARMS[arm][2], complete_layers=L,
@@ -171,6 +174,7 @@ def main():
     parser.add_argument("--layers", default="0,11,23,35")
     parser.add_argument("--arms", nargs="+", choices=tuple(ARMS), default=list(ARMS))
     parser.add_argument("--asset", type=Path, required=True)
+    parser.add_argument("--packed", type=Path, help="frozen directory with compress.py and assets.pt")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     torch.set_num_threads(min(16, os.cpu_count() or 1))
@@ -187,11 +191,22 @@ def main():
     original = capture["layers"]
     if layer_ids != list(range(36)):
         original = [original[i] for i in layer_ids]
-    asset_info = make_asset(layer_ids, args.asset)
+    packed = None
+    if args.packed:
+        if args.arms != ["k16v18_krow"] or layer_ids != list(range(36)):
+            raise ValueError("the frozen primary requires exactly k16v18_krow and all 36 layers")
+        spec = importlib.util.spec_from_file_location("r1b574_frozen", args.packed / "compress.py")
+        packed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packed)
+        asset_info = dict(path=str(args.asset), bytes=args.asset.stat().st_size, sha256=sha256(args.asset),
+                          compress_path=str(args.packed / "compress.py"),
+                          compress_sha256=sha256(args.packed / "compress.py"), frozen=True)
+    else:
+        asset_info = make_asset(layer_ids, args.asset)
     results = []
     for arm in args.arms:
         print(f"START {arm}", flush=True)
-        result = run_arm(original, layer_ids, args.asset, arm)
+        result = run_arm(original, layer_ids, args.asset, arm, packed)
         results.append(result)
         print(json.dumps({k: result[k] for k in ("arm", "actual_artifact_bytes", "ratio")}), flush=True)
     masks = {r["mask_sha256"] for r in results}
