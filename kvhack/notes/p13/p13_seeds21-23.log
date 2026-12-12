@@ -1,0 +1,10 @@
+seed 21: P=2321 held lines 30 proxy tokens 128 (prefix+proxy forward 10.5 s), total 55 s
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.889 logZ 0.867  D15 out 0.964 logZ 0.970  R out 0.825 logZ 0.800
+seed 22: P=2439 held lines 30 proxy tokens 128 (prefix+proxy forward 9.2 s), total 57 s
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.907 logZ 0.880  D15 out 0.969 logZ 0.974  R out 0.890 logZ 0.774
+seed 23: P=2417 held lines 30 proxy tokens 128 (prefix+proxy forward 10.1 s), total 56 s
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.903 logZ 0.870  D15 out 0.965 logZ 0.965  R out 0.897 logZ 0.793
+pooled held: full out 0.0000 logZ 0.0000  A out 1.0000 logZ 1.0000  B out 0.9000 logZ 0.8728  D15 out 0.9660 logZ 0.9702  R out 0.8702 logZ 0.7885
+expansion gate (R <= 0.85 A, R < B, R < D15 on output SSE; R logZ <= A): FAIL
+      176.10 real       183.25 user        36.85 sys
+rc=0

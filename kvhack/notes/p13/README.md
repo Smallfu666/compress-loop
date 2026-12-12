@@ -43,3 +43,31 @@ Otherwise: no expansion. Attention-level diagnostic only, no P.
     pytest kvhack/notes/p13/test_p13.py
 
 The test needs `kvhack/notes/p11` next to it.
+
+## Result (local CPU, 2 threads; 176 s for 3 seeds, rc 0; `p13_seeds21-23.log`, per-seed `p13_seeds21-23.jsonl`)
+
+SSE relative to A on held lookup lines (30 per seed, none seen by the compressor):
+
+| seed | B out / logZ | D15 out / logZ | **R out / logZ** | prefix + proxy forward |
+|---|---|---|---|---|
+| 21 | 0.889 / 0.867 | 0.964 / 0.970 | 0.825 / 0.800 | 10.5 s |
+| 22 | 0.907 / 0.880 | 0.969 / 0.974 | 0.890 / 0.774 | 9.2 s |
+| 23 | 0.903 / 0.870 | 0.965 / 0.965 | 0.897 / 0.793 | 10.1 s |
+| pooled | 0.900 / 0.873 | 0.966 / 0.970 | **0.870 / 0.789** | |
+
+The uncompressed arm is exactly 0.
+
+**Pre-registered outcome: fails condition 1.** R's output SSE is 0.870 × A, against a bar of 0.85. It passes the
+other three: R < B (0.900), R < D15 (0.966), and logZ 0.789 ≤ 1. No expansion.
+
+**Observed:**
+- Replay proxies fix most of P11's mismatch: the window fit made output SSE ×1.28 worse, replay makes it 0.87.
+- The gain over the query-free mean is small (−3% output), larger on logZ (−9%).
+- The variance across seeds is about the size of that gain: seed 21 alone would pass, seeds 22–23 would not.
+
+**Cost:** 128 extra proxy tokens per item, each attending to the whole prefix. On 0.6B CPU, the prefix and proxies
+forward together in about 10 s; the proxies are about 5% of the prefix tokens. The compress overhead on 8B is not
+known.
+
+**Suspected limit** (not tested): 8 fixed segments sample the records only sparsely. The lookups ask about specific
+records, so the fit still misses how they weight the evicted rows.
