@@ -1,7 +1,7 @@
 """Pack v10 into the two files a submission may carry: compress.py and assets.pt.
 
 Usage: python tools/pack_v10.py --klt klt_v1.pt --kvzap assets_kvzap.pt --unit layer --fit all \
-           --out-dir out/v10 [--sens sens.pt] [KVH_KEEP=0.2 KVH_STEP_K=0.7 ...]
+           --out-dir out/v10 [--sens sens.pt] [--pred weights.pt [--pred-previous-layer]] [KVH_KEEP=0.2 ...]
 
 compress.py is solutions/v10.py with the rANS codec inlined and every KVH_* lookup replaced by the value given on
 the command line (the source default otherwise); the output may not read the environment, import a second module or
@@ -124,8 +124,47 @@ def parse_args(argv, *, sensitivity=False):
     p.add_argument("--out-dir", required=True)
     if sensitivity:
         p.add_argument("--sens", help="sens.py output with mult [layers, 2] in K, V order")
+        p.add_argument("--pred", help="fit_pred.py output to embed and enable")
+        p.add_argument("--pred-previous-layer", action="store_true", help="pack the fit that uses the previous layer")
     p.add_argument("overrides", nargs="*", metavar="KVH_NAME=value")
     return p.parse_args(argv)
+
+
+def load_pred(args, var):
+    sys.path.insert(0, os.path.join(HERE, ".."))
+    from solutions.v10 import pred_sources
+
+    if args.unit != "head" or args.fit != "all":
+        raise SystemExit("--pred requires the head_all basis used for calibration")
+    bundle = torch.load(args.pred, map_location="cpu", weights_only=True)
+    for asset in ("klt", "kvzap"):
+        if sha256(getattr(args, asset)) != bundle[asset + "_sha256"]:
+            raise SystemExit(f"predictor was fitted with a different {asset} asset")
+    mode = "previous" if args.pred_previous_layer else "independent"
+    pred = bundle["variants"].get(mode)
+    if pred is None or pred["previous"] != args.pred_previous_layer or pred["order"] not in ("VK", "KV"):
+        raise SystemExit(f"predictor file needs a fitted {mode} variant")
+    layers, _, heads, dim = var.shape
+    keys = {(l, j, h) for l in range(layers) for j in range(2) for h in range(heads)}
+    if set(pred["cols"]) != keys:
+        raise SystemExit("predictor column maps do not match the basis")
+    for key, cols in pred["cols"].items():
+        if (cols.ndim != 1 or cols.dtype != torch.long or (cols < 0).any() or (cols >= dim).any()
+                or (cols.diff() <= 0).any()):
+            raise SystemExit(f"invalid predictor columns for {key}")
+    expected = set()
+    for key in keys:
+        sources = pred_sources(key, pred["order"], pred["previous"])
+        if sources:
+            expected.add(key)
+            rows = 1 + sum(len(pred["cols"][s]) + 1 for s in sources)
+            w = pred["weights"].get(key)
+            if (w is None or w.shape != (rows, len(pred["cols"][key])) or w.dtype != torch.float16
+                    or not w.isfinite().all()):
+                raise SystemExit(f"invalid predictor weights for {key}")
+    if set(pred["weights"]) != expected:
+        raise SystemExit("unexpected predictor weight blocks")
+    return pred
 
 
 def main(argv=None):
@@ -139,6 +178,10 @@ def main(argv=None):
     if vals.pop("KVH_LOG", "") != "":
         print("KVH_LOG is fixed to the empty string in the packed file", file=sys.stderr)
     vals.pop("KVH_DUMP", None)
+    if vals.get("KVH_PRED", str(int(bool(a.pred)))) != str(int(bool(a.pred))):
+        raise SystemExit("KVH_PRED must agree with --pred")
+    if a.pred_previous_layer and not a.pred:
+        raise SystemExit("--pred-previous-layer requires --pred")
 
     key = f"{'head' if a.unit == 'head' else 'lay'}_{a.fit}"
     store = torch.load(a.klt, map_location="cpu", weights_only=True)
@@ -153,6 +196,9 @@ def main(argv=None):
     if kv["w"].shape[0] != q.shape[0]:
         raise SystemExit(f"{a.kvzap} scores {kv['w'].shape[0]} layers but {a.klt} has {q.shape[0]}")
     assets = dict(w=kv["w"], b=kv["b"], q=q, scale=scale, var=var.float(), unit=a.unit)
+    if a.pred:
+        assets["pred"] = load_pred(a, var)
+        vals["KVH_PRED"] = "1"
     if a.sens:
         mult = torch.load(a.sens, map_location="cpu", weights_only=True).get("mult")
         if not isinstance(mult, torch.Tensor) or mult.shape != (q.shape[0], 2) or mult.is_complex():

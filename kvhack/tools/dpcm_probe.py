@@ -1,6 +1,7 @@
 """Measure causal prediction on v10's kept WikiText coefficient stream."""
 import argparse
 import gc
+import hashlib
 import json
 import os
 import sys
@@ -298,6 +299,77 @@ def measure(segment, var, weights):
                 methods={name: {k: pair[j].report(j) for j, k in enumerate("KV")} for name, pair in totals.items()})
 
 
+def joint_name(order, previous):
+    return order + ("_previous" if previous else "_independent")
+
+
+def pred_digest(pred):
+    digest = hashlib.sha256()
+    for group in ("cols", "weights"):
+        for key, tensor in sorted(pred[group].items()):
+            digest.update(str((group, key, tuple(tensor.shape))).encode())
+            digest.update(tensor.cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def fit_joint(calibration, var, order, previous):
+    layers, _, heads, _ = var.shape
+    pred = dict(order=order, previous=previous, cols={}, weights={})
+    states = [v10.PredState(seg.length, pred) for seg in calibration]
+    sizes = [0, 0]
+    for l in range(layers):
+        for state in states:
+            state.layer(l)
+        for kind in order:
+            j = "KV".index(kind)
+            for h in range(heads):
+                key = (l, j, h)
+                cb, _, ct, _ = vq.UniformScalar().groups(var[key], STEPS[j], STEPS[j] / 2, 25 * j)
+                cols = (cb | ct).nonzero().flatten()
+                pred["cols"][key] = cols
+                rows = [seg.layers[l][h] for seg in calibration]
+                inputs = [state.features(key, row.pos) for row, state in zip(rows, states)]
+                if inputs[0] is not None:
+                    x = torch.cat(inputs)
+                    y = torch.cat([row.y[j].index_select(1, cols) for row in rows])
+                    gram, cross = x.T @ x, x.T @ y
+                    penalty = gram.diagonal().mean().clamp_min(1e-12) * RIDGE
+                    gram.diagonal().add_(penalty)
+                    w = torch.linalg.solve(gram, cross).half().contiguous()
+                    pred["weights"][key] = w
+                    sizes[j] += w.numel() * w.element_size()
+                for seg, state, row, x in zip(calibration, states, rows, inputs):
+                    grid = Grid(row.y[j], row.pos, seg.length, var[key], j, STEPS[j])
+                    _, decoded = grid.native(state.predict(key, x, grid.y))
+                    state.remember(key, row.pos, decoded)
+        print(f"fit {joint_name(order, previous)} layer {l + 1}/{layers}", flush=True)
+    return pred, sizes
+
+
+def measure_joint(segment, var, predictors):
+    totals = {name: [Totals(var.device), Totals(var.device)] for name in ("baseline", *predictors)}
+    for name, pair in totals.items():
+        pred = predictors.get(name)
+        state = v10.PredState(segment.length, pred) if pred else None
+        for l, layer in enumerate(segment.layers):
+            if state:
+                state.layer(l)
+            for kind in (pred["order"] if pred else "KV"):
+                j = "KV".index(kind)
+                for h, row in enumerate(layer):
+                    key = (l, j, h)
+                    grid = Grid(row.y[j], row.pos, segment.length, var[key], j, STEPS[j])
+                    if state:
+                        x = state.features(key, row.pos)
+                        q, decoded = grid.native(state.predict(key, x, grid.y))
+                        state.remember(key, row.pos, decoded)
+                    else:
+                        q, decoded = grid.q, grid.base
+                    pair[j].add(grid, q, decoded)
+    return dict(length=segment.length, selection=geometry(segment),
+                methods={name: {k: pair[j].report(j) for j, k in enumerate("KV")} for name, pair in totals.items()})
+
+
 def variance_ratios(segments_ss):
     sums = {arm: {kind: np.sum([s[arm][kind] for s in segments_ss], axis=0) for kind in "KV"}
             for arm in ("baseline", *ARMS)}
@@ -315,7 +387,7 @@ def compatible(k, v):
     return True
 
 
-def summarize(segments, sizes):
+def summarize(segments, sizes, *, joint=False):
     methods = {}
     for name in segments[0]["methods"]:
         arm = name.split("/")[0]
@@ -332,13 +404,16 @@ def summarize(segments, sizes):
     candidates = []
     for k, km in methods.items():
         for v, vm in methods.items():
-            if not compatible(k, v):
+            if joint and (k != v or k == "baseline"):
+                continue
+            if not joint and not compatible(k, v):
                 continue
             pair = (km["K"], vm["V"])
             bits = sum(p["bits"] for p in pair)
             saving = (start_bits - bits) / start_bits if start_bits else 0.
             size = sum(p["weight_bytes"] for p in pair)
-            matched = all(p["mse"] <= baseline[kind]["mse"] * (1 + 1e-6) for kind, p in zip("KV", pair))
+            allowance = 1.0 if joint else 1 + 1e-6
+            matched = all(p["mse"] <= baseline[kind]["mse"] * allowance for kind, p in zip("KV", pair))
             candidates.append(dict(K=k, V=v, bits=bits, saving=saving, weight_bytes=size, matched_mse=matched,
                                    qualifies=matched and saving >= 0.10 and size < CAP))
     candidates.sort(key=lambda row: row["saving"], reverse=True)
@@ -346,9 +421,10 @@ def summarize(segments, sizes):
     return dict(methods=methods, baseline_bits=start_bits, candidates=candidates, qualifying_pair=best)
 
 
-def results(reports, sizes):
-    summary = summarize(reports, sizes)
-    summary["open_variance_ratio"] = variance_ratios([s["open_band_ss"] for s in reports])
+def results(reports, sizes, *, joint=False):
+    summary = summarize(reports, sizes, joint=joint)
+    if not joint:
+        summary["open_variance_ratio"] = variance_ratios([s["open_band_ss"] for s in reports])
     for name, kinds in summary["methods"].items():
         for kind, metrics in kinds.items():
             base = summary["methods"]["baseline"][kind]
@@ -374,32 +450,25 @@ def results(reports, sizes):
     return summary
 
 
-@torch.inference_mode()
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--klt", type=Path, required=True)
-    parser.add_argument("--kvzap", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
+def collect_wikitext(klt, kvzap, count, include_long, start):
     if not torch.cuda.is_available() or v10.TAIL != 128:
-        parser.error("requires CUDA and v10 tail 128")
+        raise ValueError("requires CUDA and v10 tail 128")
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
     from transformers import AutoModelForCausalLM, AutoTokenizer, __version__ as hf_version
 
-    start = time.monotonic()
     torch.set_float32_matmul_precision("highest")
     torch.backends.cuda.enable_cudnn_sdp(False)
     tok = AutoTokenizer.from_pretrained(vq.MODEL, revision=vq.MREV, local_files_only=True)
-    short = vq.wikitext_segments(tok, 8, 4096)
+    short = vq.wikitext_segments(tok, count, 4096)
     # Two complete 16k bodies cover at least the eight short bodies, including prefix accounting.
-    long = vq.wikitext_segments(tok, 4, 16384)[2:]
+    long = vq.wikitext_segments(tok, 4, 16384)[2:] if include_long else []
     options = dict(revision=vq.MREV, device_map="cuda:0", attn_implementation="sdpa", local_files_only=True)
     try:
         model = AutoModelForCausalLM.from_pretrained(vq.MODEL, dtype=torch.bfloat16, **options).eval()
     except TypeError:
         model = AutoModelForCausalLM.from_pretrained(vq.MODEL, torch_dtype=torch.bfloat16, **options).eval()
-    basis, var = vq.basis_from_store(args.klt, "cuda:0")
-    selector = KVzapSelection(torch.load(args.kvzap, map_location="cpu", weights_only=True))
+    basis, var = vq.basis_from_store(klt, "cuda:0")
+    selector = KVzapSelection(torch.load(kvzap, map_location="cpu", weights_only=True))
     cfg = model.config
     shape = (cfg.num_hidden_layers, 2, cfg.num_key_value_heads, cfg.head_dim)
     if var.shape != shape or basis.shape != (*shape, cfg.head_dim) or cfg.head_dim != 128:
@@ -407,25 +476,49 @@ def main():
     segments = []
     for i, ids in enumerate(short):
         segments.append(collect(model, ids, selector, basis))
-        print(f"collected 4k {i + 1}/8 at {time.monotonic() - start:.1f}s", flush=True)
+        print(f"collected 4k {i + 1}/{count} at {time.monotonic() - start:.1f}s", flush=True)
     long_status = "both collected"
     try:
         for ids in long:
             segments.append(collect(model, ids, selector, basis))
     except torch.cuda.OutOfMemoryError:
-        del segments[8:]
+        del segments[count:]
         long_status = "both omitted after CUDA prefill or transform OOM"
-    print(f"16k collection: {long_status}", flush=True)
+    if include_long:
+        print(f"16k collection: {long_status}", flush=True)
     del model, selector, basis
     gc.collect()
     torch.cuda.empty_cache()
-    weights, sizes = fit(segments[:6])
+    return segments, var, long_status, hf_version
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--klt", type=Path, required=True)
+    parser.add_argument("--kvzap", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--joint", action="store_true", help="score c24's four complete joint decoding orders")
+    args = parser.parse_args()
+    if not torch.cuda.is_available() or v10.TAIL != 128:
+        parser.error("requires CUDA and v10 tail 128")
+    start = time.monotonic()
+    segments, var, long_status, hf_version = collect_wikitext(args.klt, args.kvzap, 8, True, start)
+    if args.joint:
+        weights, sizes = {}, {}
+        for order in ("VK", "KV"):
+            for previous in (False, True):
+                name = joint_name(order, previous)
+                weights[name], sizes[name] = fit_joint(segments[:6], var, order, previous)
+    else:
+        weights, sizes = fit(segments[:6])
     held = segments[6:]
     del segments
     reports = []
     for i, segment in enumerate(held):
         try:
-            reports.append(measure(segment, var, weights))
+            score = measure_joint if args.joint else measure
+            reports.append(score(segment, var, weights))
         except torch.cuda.OutOfMemoryError:
             if segment.length != 16384:
                 raise
@@ -435,8 +528,8 @@ def main():
         print(f"scored held-out segment {i + 1}/{len(held)} at {time.monotonic() - start:.1f}s", flush=True)
     if len(reports) == 4:
         long_status = "both measured"
-    pooled = results(reports, sizes)
-    strata = {str(n): results([s for s in reports if s["length"] == n], sizes)
+    pooled = results(reports, sizes, joint=args.joint)
+    strata = {str(n): results([s for s in reports if s["length"] == n], sizes, joint=args.joint)
               for n in sorted({s["length"] for s in reports})}
     repo, shard, _ = vq.FILES[0]
     report = dict(model=vq.MODEL, model_revision=vq.MREV, corpus=repo, corpus_revision=vq.REV[repo], shard=shard,
@@ -447,11 +540,22 @@ def main():
                   elapsed_seconds=time.monotonic() - start, gpu=torch.cuda.get_device_name(0),
                   torch_version=str(torch.__version__), transformers=hf_version,
                   segments=reports, by_length=strata, pooled=pooled, build=pooled["qualifying_pair"] is not None)
+    if args.joint:
+        del report["open_variance_band_width"]
+        report["joint"] = True
+        report["predictor_sha256"] = {name: pred_digest(p) for name, p in weights.items()}
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    print("method                 K bits       V bits       K MSE       V MSE")
+    print("method                 K bits       V bits       K MSE       V MSE"
+          + ("     K weight B   V weight B   K+V saved" if args.joint else ""))
     for name, m in pooled["methods"].items():
-        print(f"{name:22} {m['K']['bits']:12.0f} {m['V']['bits']:12.0f} {m['K']['mse']:11.6f} {m['V']['mse']:11.6f}")
-    print("The cross_kind columns measure V-to-K and K-to-V in separate decoding orders.")
+        detail = ""
+        if args.joint:
+            bits = m["K"]["bits"] + m["V"]["bits"]
+            saving = 1 - bits / pooled["baseline_bits"] if pooled["baseline_bits"] else 0
+            detail = f" {m['K']['weight_bytes']:12d} {m['V']['weight_bytes']:12d} {saving:11.2%}"
+        print(f"{name:22} {m['K']['bits']:12.0f} {m['V']['bits']:12.0f} {m['K']['mse']:11.6f} {m['V']['mse']:11.6f}{detail}")
+    if not args.joint:
+        print("The cross_kind columns measure V-to-K and K-to-V in separate decoding orders.")
     print("Qualifying pair:", pooled["qualifying_pair"], flush=True)
 
 
