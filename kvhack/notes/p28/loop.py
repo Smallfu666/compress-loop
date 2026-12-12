@@ -1,7 +1,6 @@
 """Screen a document-specific matrix representation and reconfirm survivors on independent folds."""
 import io
 import json
-import math
 from pathlib import Path
 import sys
 import time
@@ -10,8 +9,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/"solutions"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"p16"))
-from replicate import inventory, t
+import reference as t
 import v28
 
 REV = "c1899de289a04d12100db370d81485cdf75e47ca"
@@ -33,7 +31,7 @@ def scores(model, kv, n, prompts):
 
 def run(model,tok,kind,seed,arms):
     start=time.monotonic()
-    prefix,lines = t.p11.document(seed,records=112,lookups=30) if kind=="record" else inventory(seed)
+    prefix,lines = t.document(seed,records=112,lookups=30) if kind=="record" else t.inventory(seed)
     ids=tok(prefix,return_tensors="pt",add_special_tokens=False).input_ids
     n=ids.numel()
     cache=DynamicCache()
