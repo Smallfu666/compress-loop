@@ -197,7 +197,7 @@ class TestArms(unittest.TestCase):
             hm = g.hadamard(d)
             want_sink = (g.sink_dequant(cap["sink_v"][l], d, cap["mu"].device) @ hm.T) \
                 .view(ns, H, d).permute(1, 0, 2)
-            self.assertTrue(torch.equal(V[l][0, :, :ns].float(), want_sink.float()))
+            self.assertTrue(torch.equal(V[l][0, :, :ns], want_sink.bfloat16()))  # parent casts too
             off = 0
             for h in range(H):
                 R = int(cap["counts"][l][h])
