@@ -10,3 +10,17 @@ Use 112 synthetic records per prefix and seeds 31, 32, 33. For each prefix, only
     OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 python -u kvhack/notes/p14/transfer.py
 
 There is no contest P or archive measurement in this experiment. Greedy decoding, real KVzap masks and actual 8B quantization remain separate checks.
+
+## Result at 1ce9c7b
+
+All three tests passed. The three documents had 4,498, 4,485 and 4,536 prefix tokens. Across 18 independent lookup continuations, 384 next-token predictions were scored. Wall time was 174.08 s including load, with 62.58 s for the slowest document over all five arms. The [experiment record](https://github.com/Smallfu666/compress-loop/issues/107) includes the settings and interpretation.
+
+| Arm | KL (nats/token) | Top-1 agreement | NLL (nats/token) |
+|---|---:|---:|---:|
+| Full | 0 | 100% | 2.32297 |
+| Drop | 1.06719 | 62.50% | 3.42436 |
+| Extra 15 | 1.05523 | 61.98% | 3.42022 |
+| Mean | 1.08063 | 63.54% | 3.48126 |
+| Replay | 1.16349 | 50.26% | 3.55777 |
+
+Neither summary passed. Compared with drop, mean KL rose by 1.26% (worse on all three documents), and replay KL rose by 9.02% (worse on two of three). Both increased pooled NLL. Errors in later queries may accumulate when the model consumes the reconstructed cache. Differences in lengths and documents from the earlier attention diagnostic also matter. This experiment cannot separate those explanations.
