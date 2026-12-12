@@ -69,3 +69,41 @@ control rows on the same items.
 ## 5. Result
 
 See `claim` / `drop_if` in the report.
+
+## 5. Result — the axis is dead, and the budget half is the part that was right
+
+One job (`1019268`, 13 items × 2 arms, sacct 4:22), both arms in the same allocation on the same items:
+
+| keep .12, 13 s16 items | P | ratio | bytes | t/item | t_compress |
+|---|---|---|---|---|---|
+| kvzap control | **88.75** | 101.95× | 314.32 MB | 14.3 s | 3.5 s |
+| hybrid (kvzap budget, mass order) | **63.75** | 103.57× | 309.41 MB | 15.0 s | 3.5 s |
+
+Paired: **−25.0 P**, mean −1.92 per item, median 0, min −8.33, max 0; **0 items better, 6 worse, 7
+identical**. The hybrid codes 1.6 % *fewer* bytes than the control, so the loss is the ranking, not the
+representation. Losses are retrieval-shaped — `niah_single_2` and `niah_single_3` 1.00 → 0.00, `vt` 1.00 →
+0.60, `multiquery` 1.00 → 0.75, `multivalue` 0.75 → 0.50, `cwe` 0.90 → 0.80 — the same families the pure mass
+arm zeroed.
+
+**The half of the hypothesis that survives is the budget.** r3a's pure mass arm at the same keep is P 19.21.
+Holding KVzap's cell counts and swapping only the within-cell order recovers **+44…47 P of the ~69.5 P** that
+pure mass selection loses (this slice's control is 88.75 vs r3a's 92.14 on 26 items, so the slice is ~3.4 P
+harder). So KVzap's cross-head budget is load-bearing — and the intra-head order is not "weak but positive",
+it is **actively wrong**: inside a fixed budget it still costs 25 P, and on the shared proxy the within-cell
+Spearman is **−0.030**, not the +0.148 the round-2 note reported.
+
+`drop_if` FIRED (hybrid − control < +2.0 P). The CPU gate did *not* fire — it passed at 22.7 % — and the arm
+still lost 25 P. That gate scores the arm against the same prefill mass it selects on; it should not be used
+again. What is still open is the mirror: keep KVzap's order everywhere and reallocate only the **counts** (a
+floor on the 193 starved cells), which is the one form of "the budget is the good half" that has not been run.
+
+## 6. Environment note (cost three job starts)
+
+The 8gpus image changed mid-round: on `25a-hgpn001/008/020` `python` is 3.9.21 with no torch, `/opt/sglang`
+does not exist, and the `python 3.12.16 + torch 2.14.1+cu130` in r3a's `job.log` is gone from the login node
+too. The eval script now carries its own interpreter — a `/work` venv (uv, python 3.12.12, torch
+2.14.1+cu130, **transformers pinned 5.19.0**: 5.27.1 demands an online `kernels-community/rotary` the offline
+cache does not have, accelerate, pyarrow 26.0.1). Also: per-item cost on this image is ~14 s, and the first
+selector implementation added 10 s of `t_compress` on top (288 argsorts, each followed by a device sync);
+vectorising it to one sort plus one scatter brought `t_compress` to 3.5 s. 26 items × 2 arms cannot fit the
+15-minute per-job cap, which is why this is 13 items.
