@@ -31,3 +31,26 @@ equal rows v10's bytes would also be about equal.
 - **Screen** (seeds 201, 202; 40 questions): at keep .20, N hits ≥ M hits + 10 points **and** N ≥ 0.9 × full.
   Keep .10 is reported too.
 - **Verification** only if the screen passes: fresh seeds 203–205 (60 questions) with the same rule.
+
+## Result: screen (seeds 201/202, 40 questions, local CPU, 2 threads, rc 0, 666 s)
+
+| arm | rows per document | `torch.save` bytes (seed 201) | hits |
+|---|---|---|---|
+| full | 1545 / 1539 | 177,201,185 | **39/40** (the task is valid) |
+| M keep .20 | 309 / 308 | 35,441,889 | 4/40 |
+| N keep .20 | 309 / 308 | 35,441,889 | 2/40 |
+| M keep .10 | 154 | 17,664,609 | 4/40 |
+| N keep .10 | 154 | 17,664,609 | 2/40 |
+
+**The gate fails**, so there was no verification run.
+- **Observed:**
+  - Byte sizes are identical between arms at each keep.
+  - M and N share 139 of about 308 rows at .20.
+  - Both selectors collapse once all layers and heads must keep the same positions. N is lower still.
+- **Suspected cause:**
+  - The answer is copied through the frame ("… vault is") and the name, not through isolated new tokens. Dropping the
+    repeated frame removes the binding the copy needs.
+  - Even a perfect selector could keep only about 241 free rows for the roughly 320 key and code tokens.
+  - A selector shared across heads is also much weaker than per-head selection.
+
+Text novelty is not a usable source of relations here.
