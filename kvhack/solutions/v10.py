@@ -29,6 +29,9 @@ except ImportError:  # the judge loads this file by path, so its directory is no
 
 THETA = 1_000_000.0
 SINK = 4  # first tokens: v8's 4-bit row quantiser, outside the transform
+# KVH_SINK_EXACT=1: store the sink tokens' K/V as the original bf16 instead (KVTC App. B.3: compressing
+# attention sinks is what collapses accuracy at high ratio). The default "0" leaves every archive unchanged.
+SINK_EXACT = os.environ.get("KVH_SINK_EXACT", "0") == "1"
 TAIL = int(os.environ.get("KVH_TAIL", "128"))  # last tokens: always kept, coded with a smaller step
 NGRP = 50  # 25 groups per vector kind: clamp(bin, -4, 20) + 4, plus 25 for V
 CTX_U_BUCKETS = int(os.environ.get("KVH_CTX_BUCKETS", "8"))
@@ -1483,7 +1486,10 @@ class KVCompressor:
                 if state:
                     state.layer(l)
                 raw = [K[0].float().transpose(0, 1), V[0].float().transpose(0, 1)]  # [tokens, heads, dim], post-RoPE
-                if nsink:
+                if nsink and SINK_EXACT:
+                    sk.append(K[0, :, :nsink].transpose(0, 1).contiguous())  # bf16 [nsink, heads, dim], post-RoPE
+                    sv.append(V[0, :, :nsink].transpose(0, 1).contiguous())
+                elif nsink:
                     sk.append(sink_quant(raw[0][:nsink].reshape(-1, d) @ hm, raw=SIDE))
                     sv.append(sink_quant(raw[1][:nsink].reshape(-1, d) @ hm, raw=SIDE))
                 raw[0] = rope(raw[0], cos, sin, inverse=True)
@@ -1644,6 +1650,8 @@ class KVCompressor:
             if any(norm_parts):
                 obj["norm"] = tuple(torch.cat(parts) if parts else None for parts in norm_parts)
             if SIDE:
+                if SINK_EXACT:
+                    raise ValueError("KVH_SINK_EXACT=1 is not wired into KVH_SIDE=1 packing")
                 obj = _pack_side(obj)
             if self.log:
                 rel = (err / den.clamp_min(1e-12)).tolist()
@@ -1783,7 +1791,10 @@ class KVCompressor:
                 state.layer(l)
             K = torch.zeros(H, n, d, device=dev)
             V = torch.zeros(H, n, d, device=dev)
-            if nsink:
+            if nsink and isinstance(c["sink"]["k"][l], torch.Tensor):
+                K[:, :nsink] = c["sink"]["k"][l].to(dev).float().permute(1, 0, 2)  # exact bf16 sinks
+                V[:, :nsink] = c["sink"]["v"][l].to(dev).float().permute(1, 0, 2)
+            elif nsink:
                 K[:, :nsink] = (sink_dequant(c["sink"]["k"][l], d, dev) @ hm.T).view(nsink, H, d).permute(1, 0, 2)
                 V[:, :nsink] = (sink_dequant(c["sink"]["v"][l], d, dev) @ hm.T).view(nsink, H, d).permute(1, 0, 2)
             rms = [None, None]
