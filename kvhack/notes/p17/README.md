@@ -6,3 +6,9 @@ The primary comparison uses T. Require at least 10% lower whole-model teacher KL
 
     OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 python -m pytest -q kvhack/notes/p17
     OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 python -u kvhack/notes/p17/paired.py
+
+## First result and additional control
+
+Run ae2e959 replicated all 12 P16 archive sizes and the per-line scores. The T mean offset cut KL by 71.09% but increased bytes by 7.38%, above the 5% limit. The competition codec already uses centering over all non-sinks. To avoid mistaking the benefit over an uncentered control for a competition improvement, run a scope comparison on the same four synthetic documents. Only the mean estimation population changes. Keep the existing post-selection RMS and packed representation. Report all three selectors, without choosing a configuration on these samples.
+
+    OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 python -u kvhack/notes/p17/scope.py
