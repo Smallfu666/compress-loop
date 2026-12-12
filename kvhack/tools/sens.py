@@ -84,7 +84,8 @@ def main():
     ap.add_argument("--out", required=True, help="tensor file: sens [layers, 2] and mult [layers, 2]")
     ap.add_argument("--dump", default="")
     ap.add_argument("--segments", type=int, default=9)
-    ap.add_argument("--corpus", choices=("mixed", "wikitext"), default="mixed")
+    ap.add_argument("--corpus", choices=("mixed", "wikitext", "file"), default="mixed")
+    ap.add_argument("--text", default="", help="plain-text file for --corpus file (no network, no chat prefix)")
     ap.add_argument("--cont", type=int, default=256)
     ap.add_argument("--max-len", type=int, default=6000)
     ap.add_argument("--eps", default="0.02,0.08")
@@ -99,12 +100,21 @@ def main():
         ap.error("need positive segments and continuation length, with room for non-sink prefix tokens")
     if a.corpus == "mixed" and a.segments % len(FILES):
         ap.error("mixed segments must divide evenly across the three corpora")
+    if (a.corpus == "file") != bool(a.text):
+        ap.error("--text is required with --corpus file and ignored otherwise")
 
     from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
     tok = AutoTokenizer.from_pretrained(MODEL, revision=MREV)
     if a.corpus == "wikitext":
         segs = wikitext_segments(tok, a.segments, a.max_len)
+    elif a.corpus == "file":
+        # Public running text from a local file: the GPU node has no dataset cache, and a sensitivity ordering
+        # only needs natural English, not a particular corpus.
+        ids = tok(Path(a.text).read_text(), add_special_tokens=False).input_ids
+        if len(ids) < a.segments * a.max_len:
+            ap.error(f"{a.text} holds {len(ids)} tokens, fewer than {a.segments} x {a.max_len}")
+        segs = [ids[i * a.max_len:(i + 1) * a.max_len] for i in range(a.segments)]
     else:
         segs = [ids[:a.max_len] for ids, _ in plan(tok, a.segments, 1, a.seed)]
     if len(segs) != a.segments or min(map(len, segs)) <= a.cont + HEAD + 1:

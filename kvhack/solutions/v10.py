@@ -179,6 +179,14 @@ class KVCompressor:
 
     def __init__(self, model, tokenizer):
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
+        # Per-layer keep (ds-r1c): one fraction per layer, in layer order, instead of one global fraction.
+        keepv = os.environ.get("KVH_KEEPV", "")
+        self.keepv = None
+        if keepv not in ("", "off", "0"):
+            vals = [float(x) for x in keepv.split(",")]
+            if not all(math.isfinite(v) and 0 < v <= 1 for v in vals):
+                raise ValueError("KVH_KEEPV needs comma-separated fractions in (0, 1]")
+            self.keepv = torch.tensor(vals, dtype=torch.float64)
         self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
         tiers = os.environ.get("KVH_TIERS", "")
@@ -277,6 +285,17 @@ class KVCompressor:
         body = S[:, :, nsink:].clone()
         if ntail:
             body[:, :, nbody - ntail:] = float("inf")
+        if self.keepv is not None:
+            if self.keepv.numel() != L:
+                raise ValueError(f"KVH_KEEPV holds {self.keepv.numel()} fractions for {L} layers")
+            nvec = H if self.unit == "head" else 1
+            shape = (L, H, nbody) if self.unit == "head" else (L, nbody)
+            out = torch.zeros(shape, dtype=torch.bool, device=dev)
+            for l in range(L):
+                f = body[l].reshape(-1) if self.unit == "head" else body[l].amax(0)
+                ml = min(f.numel(), max(int(round(float(self.keepv[l]) * f.numel())), nvec * ntail))
+                out[l].reshape(-1)[f.argsort(descending=True)[:ml]] = True
+            return out
         # head: one budget for the whole model, so heads and layers compete and the forced tail keeps each alive.
         # layer: one budget for (layer, token), the score being the strongest head's, so a whole layer keeps a token.
         flat = body.reshape(-1) if self.unit == "head" else body.amax(1).reshape(-1)
