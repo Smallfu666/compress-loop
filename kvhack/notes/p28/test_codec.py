@@ -8,7 +8,7 @@ from loop import serialize, v28
 
 def test_cold_interpolation(tmp_path):
     torch.manual_seed(11)
-    kv=[tuple(torch.randn(1,2,768,128).bfloat16() for _ in range(2)) for _ in range(2)]
+    kv=[tuple(torch.randn(1,2,2048,128).bfloat16() for _ in range(2)) for _ in range(2)]
     outputs=v28.encode(kv,["drop","affine","local"])
     assert torch.equal(outputs["affine"]["packed"],outputs["local"]["packed"])
     for arm,data in outputs.items():
