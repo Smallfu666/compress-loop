@@ -7,7 +7,8 @@ ds-N9b, 2026-12-13. Worktree `ds-latent`, branch `research/ds-latent`. nano4, 1 
 `notes/n9/n9_falsify.py` judged the ±1 repair by next-token argmax agreement of a 12 %-keep, step-2.1
 cache against a full cache. Both damages were present at once, so nothing in that number says whether
 the repair failed or whether the eviction had already destroyed the signal it was trying to protect.
-It also never produced a result file, so no number from it was ever used.
+It has since been run by ds-N9 (`reports/n9_falsify.json`, also DEAD at keep 0.12 / step 2.1); that
+result and this one agree, but only this run can say *why*, which is the point of the five arms.
 
 ## Design: five arms, one mask
 
