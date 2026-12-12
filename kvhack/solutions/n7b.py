@@ -81,6 +81,45 @@ def _recon(kv, h):
     return out
 
 
+def _recon_groups(kv, groups):
+    """Replace each group in `groups` by its ridge least-squares prediction from all the OTHER groups.
+
+    With two groups dropped the source is 6x128 dims, so the two predictions are fitted jointly against the same
+    source. Per item the predictors cost 1.5x the bytes of the two groups themselves, which is why this is a
+    probe and not a codec unless the matrix is global.
+    """
+    groups = sorted(set(groups))
+    drop = set(groups)
+    keep = [j for j in range(kv[0][0].shape[1]) if j not in drop]
+    out = []
+    for k, v in kv:
+        pair = []
+        for t in (k, v):
+            n = t.shape[2]
+            xo = t[0, keep].permute(1, 0, 2).reshape(n, -1).float()
+            g = xo.T @ xo
+            g += RIDGE * g.diagonal().mean().clamp_min(1e-8) * torch.eye(g.shape[0], device=g.device, dtype=g.dtype)
+            xt = torch.stack([t[0, h].float() for h in groups])          # (k, n, 128)
+            # permute before the reshape: the layout is [group, token, dim], so a straight (n, -1) reshape would
+            # interleave tokens and groups and the solve would fit garbage.
+            xt = xt.permute(1, 0, 2).reshape(n, -1)                      # (n, k*128)
+            w = torch.linalg.solve(g, xo.T @ xt)                         # (6*128, k*128)
+            pred = (xo @ w).reshape(n, len(groups), 128)
+            nt = t.clone()
+            for i, h in enumerate(groups):
+                nt[0, h] = pred[:, i].to(t.dtype)
+            pair.append(nt)
+        out.append((pair[0], pair[1]))
+    return out
+
+
+def intervene_groups(kv, groups, mode="recon"):
+    """Drop several groups at once. Only `recon` is defined for a set: the others are single-group probes."""
+    if mode != "recon":
+        raise ValueError("only recon is defined for a set of groups")
+    return _recon_groups(kv, groups), None
+
+
 def intervene(kv, group, mode):
     """Return (kv, mask). kv is a list of (k, v) per layer, each (1, 8, n, 128).
 
