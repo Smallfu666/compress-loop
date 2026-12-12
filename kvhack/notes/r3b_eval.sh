@@ -12,7 +12,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 3   # kvhack/
 export KVH_STORE=${KVH_STORE:-/work/$USER/.cache/kvh-lowrank}
 export KVH_REV=b968826d9c46dd6066d109eabc6255188de91218
-export KVH_DATA=${KVH_DATA:-/work/$USER/.cache/huggingface/hub/datasets--simonjegou--ruler/snapshots/24adceac8a0e6532936e8d721cd9e9084d2e4686/16384}
+export KVH_DATA=${KVH_DATA:-/work/$USER/.cache/huggingface/hub/datasets--simonjegou--ruler/snapshots/24adceac8a0e6532936e8d721cd9e9084d2e4686}
 export KVH_AGNOSTIC=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4
 export HF_HUB_OFFLINE=1
 BASE=$KVH_STORE/base/${KVH_REV:0:8}/s16.jsonl
