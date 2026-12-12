@@ -9,7 +9,7 @@ Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap 
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
 KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
-KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_PACK2, KVH_ASSETS, KVH_LOG.
+KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_PACK2, KVH_ASSETS, KVH_LOG.
 """
 import json
 import math
@@ -30,8 +30,11 @@ THETA = 1_000_000.0
 SINK = 4  # first tokens: v8's 4-bit row quantiser, outside the transform
 TAIL = int(os.environ.get("KVH_TAIL", "128"))  # last tokens: always kept, coded with a smaller step
 NGRP = 50  # 25 groups per vector kind: clamp(bin, -4, 20) + 4, plus 25 for V
-CTX_BUCKETS = 8  # none, then half-step centers from -1.5 to 1.5
+CTX_U_BUCKETS = int(os.environ.get("KVH_CTX_BUCKETS", "8"))
+CTX_SCALE_BUCKETS = int(os.environ.get("KVH_CTX_SCALE_BUCKETS", "1"))
+CTX_BUCKETS = CTX_U_BUCKETS * CTX_SCALE_BUCKETS
 CTX_GROUPS = NGRP * CTX_BUCKETS
+CTX_726 = (False, 8, 1)  # previous layer, prediction buckets, scale buckets
 CTX_ALPHA = 31  # 63 signed symbols and one int16 escape
 CTX_SYMBOLS = 2 * CTX_ALPHA + 2
 PACK2_LAYOUT = "tables"  # the packer can freeze the layout selected by the real-item byte probe
@@ -305,10 +308,12 @@ def _unpack2_blob(blob):
         raw = zlib.decompress(rans.pop("tables").cpu().numpy().tobytes())
         tables = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(blob.device)
         if obj.get("pred") == "ctx":
-            end = CTX_GROUPS * 4
+            _, u_buckets, scale_buckets = obj.get("ctx_spec", CTX_726)
+            groups = NGRP * u_buckets * scale_buckets
+            end = groups * 4
             rans["sizes"] = tables[:end].view(torch.int32)
             if tables.numel() > end:
-                rans["freq"] = tables[end:].view(torch.int16).view(CTX_GROUPS, CTX_SYMBOLS)
+                rans["freq"] = tables[end:].view(torch.int16).view(groups, CTX_SYMBOLS)
         else:
             rans["alpha"] = tables[:NGRP]
             rans["used"] = tables[NGRP:2 * NGRP]
@@ -356,8 +361,15 @@ def load_assets(path):
         if mult.shape != (w.shape[0], 2) or not (mult.isfinite() & (mult > 0)).all():
             raise ValueError(f"{path}: mult must hold one finite positive K and V multiplier per layer")
         mult = mult.tolist() if (mult != 1).any() else None
+    pred = a.get("pred")
+    if pred is not None and "deflated_weights" in pred:
+        payload = bytearray(zlib.decompress(pred.pop("deflated_weights").numpy().tobytes()))
+        flat = torch.frombuffer(payload, dtype=torch.float16) if payload else torch.empty(0, dtype=torch.float16)
+        shapes = pred.pop("weight_shapes")
+        blocks = flat.split([math.prod(shape) for shape in shapes.values()])
+        pred["weights"] = {key: block.view(shapes[key]) for key, block in zip(shapes, blocks)}
     return dict(w=w, b=b, q=q, scale=scale.float(), var=var.float(), unit=unit, mult=mult,
-                pred=a.get("pred"), ctx_freq=a.get("ctx_freq"))
+                pred=pred, ctx_freq=a.get("ctx_freq"))
 
 
 def pred_sources(key, order, previous):
@@ -367,6 +379,11 @@ def pred_sources(key, order, previous):
     if previous and l:
         sources.append((l - 1, j, h))
     return sources
+
+
+def _ctx_strength(x):
+    # The last feature is the constant in the mean predictor.
+    return x[:, :-1].abs().mean(1, keepdim=True)
 
 
 def _ctx_symbol(s):
@@ -394,7 +411,7 @@ def _ctx_freq(counts, fixed):
 
 def valid_ctx_freq(freq):
     return (isinstance(freq, torch.Tensor) and freq.dtype == torch.int16
-            and freq.shape == (CTX_GROUPS, CTX_SYMBOLS) and bool((freq > 0).all())
+            and freq.shape == (NGRP * 8, CTX_SYMBOLS) and bool((freq > 0).all())
             and bool((freq.sum(1) == 4096).all()))
 
 
@@ -536,8 +553,18 @@ class PredState:
         ctx = torch.zeros((len(pos), width), dtype=torch.int16, device=pos.device)
         x, present = self.features(key, pos, with_presence=True)
         if x is not None:
-            u = (x.double() @ self.pred["weights"][key]) / step[:, None]
-            buckets = (2 * u).round().clamp_(-3, 3).short() + 4
+            x = x.double()
+            u = (x @ self.pred["weights"][key]) / step[:, None]
+            center = CTX_U_BUCKETS // 2
+            resolution = 2 if CTX_U_BUCKETS == 8 else 4
+            buckets = (resolution * u).round().clamp_(1 - center, center - 1).short() + center
+            if CTX_SCALE_BUCKETS > 1:
+                intercept, slope = self.pred["ctx_scale"][key]
+                mad = (intercept + slope * _ctx_strength(x)) / step[:, None]
+                scale = (mad >= 0.5).short()
+                if CTX_SCALE_BUCKETS == 4:
+                    scale += (mad >= 0.25).short() + (mad >= 1).short()
+                buckets = buckets * CTX_SCALE_BUCKETS + scale
             ctx.index_copy_(1, self.pred["cols"][key], buckets.masked_fill_(~present[:, None], 0))
         return ctx
 
@@ -712,12 +739,20 @@ class KVCompressor:
             if self.pred is None or self.unit != "head":
                 raise ValueError("KVH_PRED requires a head basis and fitted predictor weights")
             variant = (self.pred["order"], self.pred["previous"])
-            if self.lossless_pred and variant != ("VK", False):
+            if self.int_pred and variant != ("VK", False):
                 raise ValueError(f"KVH_PRED={pred_mode} requires VK independent predictor weights")
             self.pred_tag = pred_mode if self.lossless_pred else variant
             if self.ctx_pred:
                 policy = os.environ.get("KVH_CTX_TABLES", "archive")
+                self.ctx_spec = (self.pred["previous"], CTX_U_BUCKETS, CTX_SCALE_BUCKETS)
+                if (self.pred["order"] != "VK" or CTX_U_BUCKETS not in (8, 16, 32)
+                        or CTX_SCALE_BUCKETS not in (1, 2, 4)):
+                    raise ValueError("invalid ctx predictor order or bucket count")
+                if CTX_SCALE_BUCKETS > 1 and "ctx_scale" not in self.pred:
+                    raise ValueError("scale buckets require fitted ctx_scale weights")
                 if policy == "fixed":
+                    if self.ctx_spec != CTX_726:
+                        raise ValueError("fixed ctx tables require independent layers and the original eight buckets")
                     self.ctx_freq = a["ctx_freq"]
                     if not valid_ctx_freq(self.ctx_freq):
                         raise ValueError("fixed ctx tables need positive frequencies summing to 4096 in every row")
@@ -744,6 +779,8 @@ class KVCompressor:
                 self._pred["cols"] = {k: t.to(dev) for k, t in self.pred["cols"].items()}
                 dtype = torch.float64 if self.lossless_pred else torch.float32
                 self._pred["weights"] = {k: w.to(dev, dtype) for k, w in self.pred["weights"].items()}
+                if self.ctx_pred and CTX_SCALE_BUCKETS > 1:
+                    self._pred["ctx_scale"] = {k: w.to(dev, dtype) for k, w in self.pred["ctx_scale"].items()}
             self._ctx_freq = self.ctx_freq.to(dev) if self.ctx_freq is not None else None
             self._on = dev
         return self._B, self._V
@@ -1296,6 +1333,8 @@ class KVCompressor:
                        steps=header)
             if state:
                 obj["pred"] = self.pred_tag
+                if self.ctx_pred and self.ctx_spec != CTX_726:
+                    obj["ctx_spec"] = self.ctx_spec
                 if any(part.numel() for part in wide_parts):
                     obj["pred_wide"] = torch.cat(wide_parts)
             if self.tiers:
@@ -1381,6 +1420,8 @@ class KVCompressor:
         if "pred" in c:
             if not self.pred or c["pred"] != self.pred_tag:
                 raise ValueError("archive requires matching predictor assets")
+            if self.ctx_pred and c.get("ctx_spec", CTX_726) != self.ctx_spec:
+                raise ValueError("archive requires matching ctx layer and bucket settings")
             state = PredState(nbody, self._pred)
             order = tuple("KV".index(k) for k in self.pred["order"])
         dv = H * d if self.unit == "layer" else d

@@ -17,11 +17,14 @@ import json
 import os
 import re
 import sys
+import tempfile
+import zlib
 
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIMIT = 100 << 20  # the judge's assets.pt limit
+CTX_LIMIT = LIMIT - (1 << 20)
 ALLOWED = {"json", "math", "os", "sys", "zlib", "torch", "torch.nn.functional"}
 ENV = re.compile(r'os\.environ\.get\("(KVH_\w+)", "([^"]*)"\)')
 
@@ -187,6 +190,16 @@ def load_pred(args, var, bundle):
     return pred
 
 
+def deflate_weights(pred):
+    weights = pred["weights"]
+    shapes = {k: tuple(w.shape) for k, w in weights.items()}
+    raw = b"".join(w.contiguous().numpy().tobytes() for w in weights.values())
+    packed = {k: v for k, v in pred.items() if k != "weights"}
+    packed["weight_shapes"] = shapes
+    packed["deflated_weights"] = torch.frombuffer(bytearray(zlib.compress(raw)), dtype=torch.uint8)
+    return packed
+
+
 def main(argv=None):
     a = parse_args(sys.argv[1:] if argv is None else argv, sensitivity=True)
     vals = {}
@@ -206,6 +219,16 @@ def main(argv=None):
         raise SystemExit("fixed tables require KVH_PRED=ctx and KVH_CTX_TABLES=fixed")
     if a.pred_previous_layer and not a.pred:
         raise SystemExit("--pred-previous-layer requires --pred")
+    u_bins = vals.get("KVH_CTX_BUCKETS", "8")
+    scale_bins = vals.get("KVH_CTX_SCALE_BUCKETS", "1")
+    if u_bins not in ("8", "16", "32") or scale_bins not in ("1", "2", "4"):
+        raise SystemExit("ctx expects 8/16/32 prediction buckets and 1/2/4 scale buckets")
+    richer = (u_bins, scale_bins) != ("8", "1")
+    if richer and pred_mode != "ctx":
+        raise SystemExit("context buckets require KVH_PRED=ctx")
+    new_ctx = pred_mode == "ctx" and (a.pred_previous_layer or richer)
+    if new_ctx and policy != "archive":
+        raise SystemExit("previous-layer and richer contexts require archive tables")
     layout = None
     if a.bytes_probe:
         if vals.get("KVH_PACK2") != "1" or pred_mode not in ("int", "0", "ctx"):
@@ -228,9 +251,22 @@ def main(argv=None):
     assets = dict(w=kv["w"], b=kv["b"], q=q, scale=scale, var=var.float(), unit=a.unit)
     if a.pred:
         bundle = torch.load(a.pred, map_location="cpu", weights_only=True)
-        assets["pred"] = load_pred(a, var, bundle)
-        if pred_mode in ("int", "ctx") and (assets["pred"]["order"] != "VK" or assets["pred"]["previous"]):
-            raise SystemExit(f"KVH_PRED={pred_mode} requires VK independent predictor weights")
+        pred = dict(load_pred(a, var, bundle))
+        assets["pred"] = pred
+        if pred_mode in ("int", "ctx") and pred["order"] != "VK":
+            raise SystemExit(f"KVH_PRED={pred_mode} requires VK predictor weights")
+        if pred_mode == "int" and pred["previous"]:
+            raise SystemExit("KVH_PRED=int requires VK independent predictor weights")
+        if scale_bins == "1":
+            pred.pop("ctx_scale", None)
+        else:
+            scales = pred.get("ctx_scale")
+            if not isinstance(scales, dict) or scales.keys() != pred["weights"].keys() or any(
+                not isinstance(w, torch.Tensor) or w.shape != (2, len(pred["cols"][k]))
+                or w.dtype != torch.float16 or not w.isfinite().all()
+                for k, w in scales.items()
+            ):
+                raise SystemExit("scale buckets require residual-scale weights from fit_pred.py --ctx-scale")
         if policy == "fixed":
             from solutions.v10 import valid_ctx_freq
             freq = bundle.get("ctx_freq")
@@ -249,14 +285,23 @@ def main(argv=None):
 
     os.makedirs(a.out_dir, exist_ok=True)
     dst = os.path.join(a.out_dir, "assets.pt")
-    torch.save(assets, dst)
-    size = os.path.getsize(dst)
+    limit = CTX_LIMIT if new_ctx else LIMIT
+    with tempfile.TemporaryDirectory(dir=a.out_dir) as scratch:
+        staged = os.path.join(scratch, "assets.pt")
+        torch.save(assets, staged)
+        size = os.path.getsize(staged)
+        if new_ctx and size > limit:
+            assets["pred"] = deflate_weights(assets["pred"])
+            torch.save(assets, staged)
+            print(f"lossless fp16 weight packing: {size} -> {os.path.getsize(staged)} asset bytes")
+            size = os.path.getsize(staged)
+        if size > limit:
+            raise SystemExit(f"{dst} is {size} bytes, over the {limit}-byte limit")
+        os.replace(staged, dst)
     err = float(((q.float() * scale.unsqueeze(-2)).double() - basis.double()).abs().max())
     print(f"wrote {dst} sha256={sha256(dst)} size={size} "
-          f"({size / (1 << 20):.1f} MiB, limit {LIMIT / (1 << 20):.0f} MiB) unit={a.unit} fit={a.fit} "
+          f"({size / (1 << 20):.1f} MiB, limit {limit / (1 << 20):.0f} MiB) unit={a.unit} fit={a.fit} "
           f"q={tuple(q.shape)} max_abs_error={err:.2e}")
-    if size > LIMIT:
-        raise SystemExit(f"{dst} is {size} bytes, over the {LIMIT}-byte limit")
 
     src = open(os.path.join(HERE, "..", "solutions", "v10.py")).read()
     if layout is not None:
