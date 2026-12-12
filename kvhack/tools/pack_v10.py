@@ -121,6 +121,8 @@ def parse_args(argv, *, sensitivity=False):
     p.add_argument("--unit", required=True, choices=("layer", "head"))
     p.add_argument("--fit", required=True, choices=("all", "kept"))
     p.add_argument("--out-dir", required=True)
+    p.add_argument("--source", default=os.path.join(HERE, "..", "solutions", "v10.py"),
+                   help="solution file to pack; v13 adds KVH_SEL, so the packer must not assume v10")
     if sensitivity:
         p.add_argument("--sens", help="sens.py output with mult [layers, 2] in K, V order")
     p.add_argument("overrides", nargs="*", metavar="KVH_NAME=value")
@@ -172,7 +174,7 @@ def main(argv=None):
     if size > LIMIT:
         raise SystemExit(f"{dst} is {size} bytes, over the {LIMIT}-byte limit")
 
-    src = open(os.path.join(HERE, "..", "solutions", "v10.py")).read()
+    src = open(a.source).read()
     before, local = src.split("            # Begin local symbol dump\n")
     _, after = local.split("            # End local symbol dump\n")
     src = before + after
