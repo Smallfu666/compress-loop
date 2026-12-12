@@ -169,6 +169,14 @@ def _side_read(data, coded, count, dtype):
     return x.to(dtype).to(data.device)
 
 
+def _pack_norm(codes):
+    if codes is None or codes.dtype != torch.int8:
+        return codes
+    # Raw row codes are signed. A uint8 tensor marks a compressed stream.
+    packed = _zip(codes)
+    return packed.to(codes.device) if packed.numel() < codes.numel() else codes
+
+
 def _pack_side(obj):
     stats = [obj["mu"].flatten(), obj.pop("s").flatten()]
     sinks = [block for kind in ("k", "v") for block in obj["sink"][kind]]
@@ -182,6 +190,8 @@ def _pack_side(obj):
     else:
         obj["sink"] = None
     obj["side"] = (floats, sink_coded)
+    if "norm" in obj:
+        obj["norm"] = tuple(_pack_norm(t) for t in obj["norm"])
     rans = obj["rans"]
     if rans is not None:
         states = rans["states"]
@@ -208,6 +218,9 @@ def _unpack_side(wire):
         for i, (q, scale) in enumerate(zip(raw.split(stride), rms.split(n * h))):
             sinks["kv"[i // l]].append(dict(raw=q, rms=scale.view(-1, 1), m=n * h))
     obj["sink"] = sinks
+    if "norm" in obj:
+        obj["norm"] = tuple(_unzip(t, t.device).view(torch.int8) if t is not None and t.dtype == torch.uint8 else t
+                            for t in obj["norm"])
     rans = obj["rans"]
     if rans is not None and "lanes" in rans:
         obj["rans"] = dict(rans, states=_side_read(rans["states"], True, rans["lanes"], torch.int32))
