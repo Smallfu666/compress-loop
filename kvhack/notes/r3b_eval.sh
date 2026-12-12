@@ -17,7 +17,7 @@ export KVH_AGNOSTIC=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4
 export HF_HUB_OFFLINE=1
 BASE=$KVH_STORE/base/${KVH_REV:0:8}/s16.jsonl
 [ -f "$BASE" ] || { echo "missing identity baseline $BASE"; exit 4; }
-[ -f "$KVH_DATA/test-00000-of-00001.parquet" ] || { echo "KVH_DATA wrong: $KVH_DATA"; exit 4; }
+[ -f "$KVH_DATA/16384/test-00000-of-00001.parquet" ] || { echo "KVH_DATA wrong: $KVH_DATA"; exit 4; }
 mkdir -p out
 DEADLINE=$(( $(date +%s) + ${R3B_BUDGET_S:-600} ))
 for arm in kvzap attn mix; do
