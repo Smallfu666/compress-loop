@@ -97,13 +97,19 @@ proof for q_norm + rotation + GQA ordering in one shot: a missing rotation, a mi
 reproduce the model's own probabilities. It raises above `atol=5e-2` (bf16 probabilities carry 2-3 significant
 digits) and the main path calls it **before** any Sigma is accumulated, so a wrong convention writes no artifact.
 
-This gate is unexecuted. It is the one thing a first cluster run must prove, and if it fires the run is a
-`measurement_failure`, not a metric.
+The gate's own plumbing is tested on a fake causal LM that returns its attentions: a matching convention passes and
+restores the backend, an injected pre-RoPE attention (the "forgot the rotation" case) is rejected, and a model that
+returns no attention matrices is refused instead of compared against nothing. On this fixture the skipped-rotation
+case moves the probabilities by ~0.69, an order of magnitude above the 5e-2 gate, so the threshold is not the weak
+point. That is a statement about the fixture; how far a real 8B model moves is the thing the first run measures.
+
+This gate is unexecuted against a real model. It is the one thing a first cluster run must prove, and if it fires the
+run is a `measurement_failure`, not a metric.
 
 ## Test evidence (CPU, no model, no dataset, no GPU)
 
 ```
-uv run --frozen python -m pytest kvhack/tests/test_r1c_metric_probe.py -q   # 40 passed, ~42 s
+uv run --frozen python -m pytest kvhack/tests/test_r1c_metric_probe.py -q   # 43 passed, ~37 s
 ```
 
 Red first: the test file was committed before the module existed and failed at import
@@ -118,7 +124,8 @@ now. Two mutation checks confirm the contract bites:
   `test_sigma_q_heads_do_not_crosstalk` fail;
 - RoPE skipped in `post_rope` → three `post_rope` tests fail.
 
-Covered: shape `[36, 8, 128, 128]` at the real geometry without a download; non-square `o_proj`; heads not
+Covered: the verification gate end to end on a fake model (pass, reject, no-attentions); shape `[36, 8, 128, 128]`
+at the real geometry without a download; non-square `o_proj`; heads not
 crosstalking; within-group permutation invariance; chunked accumulation equal to one shot; segments averaged rather
 than overwritten; NaN/±Inf refused in `q`, `o_proj`, `Sigma_q`, `M_v` and the attention comparison; wrong geometry
 refused; detach and device preserved on CPU and CUDA when present; inference-mode tensors surviving `torch.stack` /

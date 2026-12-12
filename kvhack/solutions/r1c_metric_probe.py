@@ -339,6 +339,11 @@ def verify_attention(model, ids, heads_per_group, atol=ATTN_ATOL):
             hook.remove()
         _restore_attention(model, prev)
     worst = 0.0
+    if not out.attentions:
+        raise ValueError("the model returned no attention matrices; the eager switch did not take effect, so the "
+                         "post-RoPE equivalence cannot be checked")
+    if len(out.attentions) != len(model.model.layers):
+        raise ValueError(f"{len(out.attentions)} attention matrices for {len(model.model.layers)} layers")
     for layer, attn in enumerate(out.attentions):
         ours = attention_probs(got[(layer, "q")][0], got[(layer, "k")][0], heads_per_group)
         worst = max(worst, check_attention(ours, attn[0], atol))

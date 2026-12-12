@@ -7,6 +7,7 @@ q_norm or a transposed o_proj slice shows up as a number mismatch rather than as
 import json
 import math
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -66,12 +67,12 @@ def ref_rope(x, cos, sin):
     return out
 
 
-def ref_post_rope(mod, hidden, d, cos, sin, norm=True, rotate=True):
-    """q_proj -> (optional RMSNorm over head_dim) -> rotate_half, with the duplicated-frequency cos/sin."""
-    x = mod.q_proj(hidden).view(*hidden.shape[:-1], -1, d)
+def ref_post_rope(mod, hidden, d, cos, sin, norm=True, rotate=True, proj="q_proj", normname="q_norm"):
+    """proj -> (optional RMSNorm over head_dim) -> rotate_half, with the duplicated-frequency cos/sin."""
+    x = getattr(mod, proj)(hidden).view(*hidden.shape[:-1], -1, d)
     if norm:
         rms = x.pow(2).mean(-1, keepdim=True).add(1e-6).sqrt()
-        x = x / rms * mod.q_norm.weight
+        x = x / rms * getattr(mod, normname).weight
     x = x.transpose(1, 2)  # [1, heads, m, d]
     return ref_rope(x, cos[:, None], sin[:, None]) if rotate else x
 
@@ -84,16 +85,35 @@ def positions(m, d, theta=10_000.0):
     return torch.cos(emb)[None], torch.sin(emb)[None]
 
 
+def ref_attention(q, k, heads_per_group):
+    """Loop reference: causal softmax per (query head, position), float64, independent of the module's einsum."""
+    q, k = q.detach().double(), k.detach().double()
+    kv_heads, n, d = k.shape
+    m = q.shape[1]
+    out = torch.zeros(kv_heads * heads_per_group, m, n, dtype=torch.float64)
+    for head in range(kv_heads * heads_per_group):
+        for t in range(m):
+            logit = [(q[head, t] * k[head // heads_per_group, s]).sum() / math.sqrt(d) for s in range(n)]
+            keep = [x if s <= t else torch.tensor(-math.inf, dtype=torch.float64)
+                    for s, x in enumerate(logit)]
+            ex = torch.tensor([x.exp() if torch.isfinite(x) else 0.0 for x in keep], dtype=torch.float64)
+            out[head, t] = ex / ex.sum()
+    return out.float()
+
+
 class TinyAttn(torch.nn.Module):
     """The three attributes post_rope reads, plus a forward that takes the model's kwargs."""
 
-    def __init__(self, hidden, heads, d, layer_idx, with_embeddings=True):
+    def __init__(self, hidden, heads, d, layer_idx, with_embeddings=True, kv_heads=None):
         super().__init__()
         self.head_dim = d
         self.layer_idx = layer_idx
         self.with_embeddings = with_embeddings
+        self.heads, self.kv_heads = heads, kv_heads or heads
         self.q_proj = torch.nn.Linear(hidden, heads * d, bias=True)
         self.q_norm = torch.nn.RMSNorm(d, eps=1e-6)
+        self.k_proj = torch.nn.Linear(hidden, self.kv_heads * d, bias=True)
+        self.k_norm = torch.nn.RMSNorm(d, eps=1e-6)
         self.o_proj = torch.nn.Linear(heads * d, hidden, bias=False)
 
     def forward(self, hidden_states=None, position_embeddings=None):
@@ -367,17 +387,7 @@ def test_attention_probs_matches_direct_reference():
     q, k = torch.randn(4, 5, 3), torch.randn(2, 5, 3)
     got = probe.attention_probs(q, k, heads_per_group=2)
     assert tuple(got.shape) == (4, 5, 5)
-    for h in range(2):
-        for j in range(2):
-            head = h * 2 + j
-            for t in range(5):
-                logit = [float((q[head, t].double() * k[h, s].double()).sum() / math.sqrt(3))
-                         for s in range(5)]
-                keep = [x if s <= t else -math.inf for s, x in enumerate(logit)]
-                top = max(keep)
-                ex = [math.exp(x - top) if x > -math.inf else 0.0 for x in keep]
-                want = torch.tensor([x / sum(ex) for x in ex])
-                assert torch.allclose(got[head, t], want, atol=1e-6), (head, t)
+    assert torch.allclose(got, ref_attention(q, k, heads_per_group=2), atol=1e-6)
     assert torch.allclose(got.sum(-1), torch.ones(4, 5), atol=1e-6)
     assert torch.allclose(torch.triu(got, diagonal=1), torch.zeros(4, 5, 5), atol=1e-7)
 
@@ -397,6 +407,75 @@ def test_check_attention_fails_closed():
     nan[1, 2, 3] = float("nan")
     with pytest.raises(ValueError, match="finite"):
         probe.check_attention(ours, nan)
+
+
+class FakeCausalLM(torch.nn.Module):
+    """Enough of a causal LM for verify_attention: layers with the real hook kwargs, and its own attentions."""
+
+    def __init__(self, layers, hidden, attentions="own"):
+        super().__init__()
+        self.config = types.SimpleNamespace(_attn_implementation="sdpa")
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleList(layers)
+        self._hidden, self._emb, self._own = hidden, None, attentions
+
+    def set_attn_implementation(self, name):
+        self.config._attn_implementation = name
+
+    def forward(self, input_ids=None, output_attentions=False, use_cache=False):
+        if self._own is None:
+            return types.SimpleNamespace(attentions=None)
+        if isinstance(self._own, tuple):  # an injected matrix: still run the layers so the hooks fire
+            for layer in self.model.layers:
+                layer.self_attn(hidden_states=self._hidden, position_embeddings=self._emb)
+            return types.SimpleNamespace(attentions=self._own)
+        cos, sin = self._emb
+        attns = []
+        for layer in self.model.layers:
+            mod = layer.self_attn
+            mod(hidden_states=self._hidden, position_embeddings=(cos, sin))
+            d = mod.head_dim
+            q = ref_post_rope(mod, self._hidden, d, cos, sin)[0]
+            k = ref_post_rope(mod, self._hidden, d, cos, sin, proj="k_proj", normname="k_norm")[0]
+            attns.append(ref_attention(q, k, mod.heads // mod.kv_heads)[None])
+        return types.SimpleNamespace(attentions=tuple(attns))
+
+
+def test_verify_attention_passes_on_matching_attention_and_restores_the_backend():
+    torch.manual_seed(9)
+    cos, sin = positions(5, 4)
+    layers = [TinyLayer(TinyAttn(10, 4, 4, i, kv_heads=2)) for i in range(2)]
+    model = FakeCausalLM(layers, hidden=torch.randn(1, 5, 10))
+    model._emb = (cos, sin)
+    got = probe.verify_attention(model, torch.zeros(1, 5, dtype=torch.long), heads_per_group=2)
+    assert got["layers"] == 2 and got["tokens"] == 5
+    assert got["max_abs_diff"] < probe.ATTN_ATOL
+    assert model.config._attn_implementation == "sdpa", "the backend must be restored"
+    assert all(len(layer.self_attn._forward_pre_hooks) == 0 for layer in model.model.layers)
+
+
+def test_verify_attention_fails_closed_on_a_wrong_convention():
+    """If the probe's q were pre-RoPE, the comparison must raise rather than report a number."""
+    torch.manual_seed(10)
+    cos, sin = positions(5, 4)
+    layers = [TinyLayer(TinyAttn(10, 4, 4, 0, kv_heads=2))]
+    model = FakeCausalLM(layers, hidden=torch.randn(1, 5, 10))
+    model._emb = (cos, sin)
+    mod = layers[0].self_attn
+    d = mod.head_dim
+    q = ref_post_rope(mod, model._hidden, d, cos, sin, rotate=False)[0]  # MUTANT: no RoPE
+    k = ref_post_rope(mod, model._hidden, d, cos, sin, proj="k_proj", normname="k_norm")[0]
+    model._own = (ref_attention(q, k, 2)[None],)
+    with pytest.raises(ValueError, match="attention"):
+        probe.verify_attention(model, torch.zeros(1, 5, dtype=torch.long), heads_per_group=2)
+
+
+def test_verify_attention_refuses_a_model_that_returns_no_attentions():
+    model = FakeCausalLM([TinyLayer(TinyAttn(10, 4, 4, 0, kv_heads=2))], hidden=torch.randn(1, 4, 10),
+                         attentions=None)
+    with pytest.raises(ValueError, match="attention matrices"):
+        probe.verify_attention(model, torch.zeros(1, 4, dtype=torch.long), heads_per_group=2)
+    assert model.config._attn_implementation == "sdpa"
 
 
 # ---------------------------------------------------------------- store, manifest, provenance
