@@ -40,8 +40,9 @@ def byte_cost(mode, n, group_bytes=None):
     if mode == "bits2":
         return (n * 128 * BITS / 8) / g, 0
     if mode == "recon":
-        # per item: 7 matrices of 128x128 bf16 per layer per kind, against the group's own bytes
-        per_item = 7 * 128 * 128 * 2 * 32 * 2
+        # one 7x1 block of 128x128 bf16 matrices per layer per kind, shared across layers, so it is amortised
+        # over the layers to stay in the same unit as `g`
+        per_item = recon_bytes((group,)) / 36
         return per_item / g, 0.0
     raise ValueError(mode)
 
@@ -81,36 +82,76 @@ def _recon(kv, h):
     return out
 
 
-def _recon_groups(kv, groups):
-    """Replace each group in `groups` by its ridge least-squares prediction from all the OTHER groups.
+def _source(t, groups):
+    """(n, m*128) float32 source matrix: every group not in `groups`, token-major.
 
-    With two groups dropped the source is 6x128 dims, so the two predictions are fitted jointly against the same
-    source. Per item the predictors cost 1.5x the bytes of the two groups themselves, which is why this is a
-    probe and not a codec unless the matrix is global.
+    permute before the reshape: the layout is [group, token, dim], so a straight (n, -1) reshape would
+    interleave tokens and groups and the solve would fit garbage.
+    """
+    drop = set(groups)
+    keep = [j for j in range(t.shape[1]) if j not in drop]
+    return t[0, keep].permute(1, 0, 2).reshape(t.shape[2], -1).float()
+
+
+def fit_groups(kv, groups, rank=None):
+    """Ridge predictors for `groups` from the other groups: one (m*128, k*128) float32 matrix per layer, per kind.
+
+    Returned as a list per layer of (W_k, W_v), so the same matrix can be applied to another item's KV, and so
+    `rank` can truncate it: a rank-64 matrix is 9.44 MB for k=3 against 35.39 MB at bf16 full rank, which is
+    the difference between a matrix that fits in assets.pt and one that does not.
     """
     groups = sorted(set(groups))
-    drop = set(groups)
-    keep = [j for j in range(kv[0][0].shape[1]) if j not in drop]
     out = []
     for k, v in kv:
         pair = []
         for t in (k, v):
-            n = t.shape[2]
-            xo = t[0, keep].permute(1, 0, 2).reshape(n, -1).float()
+            xo = _source(t, groups)
+            xt = torch.stack([t[0, h].float() for h in groups]).permute(1, 0, 2).reshape(t.shape[2], -1)
             g = xo.T @ xo
             g += RIDGE * g.diagonal().mean().clamp_min(1e-8) * torch.eye(g.shape[0], device=g.device, dtype=g.dtype)
-            xt = torch.stack([t[0, h].float() for h in groups])          # (k, n, 128)
-            # permute before the reshape: the layout is [group, token, dim], so a straight (n, -1) reshape would
-            # interleave tokens and groups and the solve would fit garbage.
-            xt = xt.permute(1, 0, 2).reshape(n, -1)                      # (n, k*128)
-            w = torch.linalg.solve(g, xo.T @ xt)                         # (6*128, k*128)
-            pred = (xo @ w).reshape(n, len(groups), 128)
+            w = torch.linalg.solve(g, xo.T @ xt)
+            if rank is not None and rank < min(w.shape):
+                u, s, vh = torch.linalg.svd(w, full_matrices=False)
+                w = (u[:, :rank] * s[:rank]) @ vh[:rank]
+            pair.append(w)
+        out.append((pair[0], pair[1]))
+    return out
+
+
+def apply_groups(kv, groups, ws):
+    """Replace each group in `groups` by `ws[layer]` applied to the remaining groups. Every other group is copied."""
+    groups = sorted(set(groups))
+    out = []
+    for (k, v), (wk, wv) in zip(kv, ws):
+        pair = []
+        for t, w in ((k, wk), (v, wv)):
+            pred = (_source(t, groups) @ w).reshape(t.shape[2], len(groups), 128)
             nt = t.clone()
             for i, h in enumerate(groups):
                 nt[0, h] = pred[:, i].to(t.dtype)
             pair.append(nt)
         out.append((pair[0], pair[1]))
     return out
+
+
+def recon_bytes(groups, rank=None, bytes_per=2):
+    """Bytes one predictor set costs: per layer per kind, (m*128)x(k*128) at `bytes_per` bytes per value.
+
+    A rank-r matrix is stored as its two factors, (m*128, r) and (r, k*128), which is what `fit_groups(rank=r)`
+    produces. Layers are the model's 36 (the harness's `orig` is n*8*128*2*36*2), not 32.
+    """
+    groups = sorted(set(groups))
+    m, k, layers = 8 - len(groups), len(groups), 36
+    if rank is None:
+        per = m * 128 * k * 128 * bytes_per
+    else:
+        per = (m * 128 * rank + rank * k * 128) * bytes_per
+    return per * layers * 2
+
+
+def _recon_groups(kv, groups):
+    """Replace each group in `groups` by its ridge least-squares prediction from all the OTHER groups."""
+    return apply_groups(kv, groups, fit_groups(kv, groups))
 
 
 def intervene_groups(kv, groups, mode="recon"):
