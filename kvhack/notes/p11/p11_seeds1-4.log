@@ -1,0 +1,22 @@
+seed 1: P=2365 lines=60 keep=0.0998 summary bytes 115,136 = 6.12% of kept-row bytes, 88 s
+  fit: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.910 logZ 0.881  C out 1.258 logZ 1.995  Cf out 0.690 logZ 0.054  D1 out 0.999 logZ 0.997  D15 out 0.963 logZ 0.970
+  gate: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.902 logZ 0.873  C out 1.276 logZ 2.090  Cf out 0.684 logZ 0.069  D1 out 0.999 logZ 0.997  D15 out 0.961 logZ 0.969
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.904 logZ 0.875  C out 1.263 logZ 1.964  Cf out 0.688 logZ 0.071  D1 out 0.998 logZ 0.996  D15 out 0.964 logZ 0.970
+seed 2: P=2382 lines=60 keep=0.0999 summary bytes 115,136 = 6.07% of kept-row bytes, 90 s
+  fit: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.903 logZ 0.879  C out 1.304 logZ 1.647  Cf out 0.685 logZ 0.048  D1 out 0.998 logZ 0.997  D15 out 0.963 logZ 0.958
+  gate: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.898 logZ 0.871  C out 1.319 logZ 1.683  Cf out 0.696 logZ 0.075  D1 out 0.998 logZ 0.997  D15 out 0.960 logZ 0.955
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.900 logZ 0.875  C out 1.338 logZ 1.692  Cf out 0.683 logZ 0.069  D1 out 0.998 logZ 0.997  D15 out 0.961 logZ 0.954
+seed 3: P=2396 lines=60 keep=0.1002 summary bytes 115,136 = 6.02% of kept-row bytes, 154 s
+  fit: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.901 logZ 0.880  C out 1.313 logZ 1.594  Cf out 0.700 logZ 0.047  D1 out 0.998 logZ 0.999  D15 out 0.967 logZ 0.972
+  gate: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.899 logZ 0.877  C out 1.362 logZ 1.678  Cf out 0.721 logZ 0.077  D1 out 0.998 logZ 0.998  D15 out 0.966 logZ 0.971
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.904 logZ 0.884  C out 1.269 logZ 1.513  Cf out 0.701 logZ 0.064  D1 out 0.997 logZ 0.999  D15 out 0.968 logZ 0.974
+seed 4: P=2393 lines=60 keep=0.0999 summary bytes 115,136 = 6.04% of kept-row bytes, 88 s
+  fit: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.898 logZ 0.870  C out 1.225 logZ 2.107  Cf out 0.706 logZ 0.052  D1 out 0.996 logZ 0.995  D15 out 0.963 logZ 0.965
+  gate: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.897 logZ 0.873  C out 1.258 logZ 2.113  Cf out 0.725 logZ 0.069  D1 out 0.996 logZ 0.995  D15 out 0.963 logZ 0.963
+  held: full out 0.000 logZ 0.000  A out 1.000 logZ 1.000  B out 0.898 logZ 0.872  C out 1.227 logZ 2.073  Cf out 0.709 logZ 0.082  D1 out 0.996 logZ 0.995  D15 out 0.964 logZ 0.967
+pooled fit: full out 0.0000 logZ 0.0000  A out 1.0000 logZ 1.0000  B out 0.9033 logZ 0.8776  C out 1.2755 logZ 1.8272  Cf out 0.6949 logZ 0.0500  D1 out 0.9977 logZ 0.9970  D15 out 0.9639 logZ 0.9663
+pooled gate: full out 0.0000 logZ 0.0000  A out 1.0000 logZ 1.0000  B out 0.8990 logZ 0.8734  C out 1.3042 logZ 1.8871  Cf out 0.7060 logZ 0.0726  D1 out 0.9977 logZ 0.9968  D15 out 0.9624 logZ 0.9645
+pooled held: full out 0.0000 logZ 0.0000  A out 1.0000 logZ 1.0000  B out 0.9014 logZ 0.8765  C out 1.2753 logZ 1.7992  Cf out 0.6951 logZ 0.0708  D1 out 0.9974 logZ 0.9968  D15 out 0.9644 logZ 0.9664
+expansion gate (C <= 0.9 A on held output SSE, C logZ <= A, C < D1): FAIL; C vs D15 (equal fp16 bytes): 1.322
+      430.36 real       393.86 user        88.71 sys
+rc=0
