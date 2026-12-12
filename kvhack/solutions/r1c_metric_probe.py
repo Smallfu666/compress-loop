@@ -5,14 +5,18 @@ What this measures, and nothing else
 For every decoder layer `l` and KV head `g` of a GQA model:
 
     Sigma_q[l, g] = mean over the group's query heads and all tokens of  q q^T / d^2     [d, d], float32
-    M_v[l, g]     = W_o[:, g*d:(g+1)*d]^T @ W_o[:, g*d:(g+1)*d]                          [d, d], float32
+    M_v[l, g]     = sum over the group's query heads h of W_o_h^T W_o_h                    [d, d], float32
 
 `q` is the post-RoPE query the layer itself used (q_proj, then q_norm, then rotate_half with the model's own
 cos/sin), and the group is the model's contiguous GQA grouping: KV head g owns query heads g*k .. g*k+k-1.
-`W_o` is `o_proj.weight`, whose columns are indexed by *query* head, so the block `g*d:(g+1)*d` is query head g.
-Tr(Sigma_q @ M_v) is stored as `trace_mv_sigma`: for a perturbation `delta` of that group's values, it is the
-expected squared logit change per unit `|delta|^2`.  It is a sensitivity bookkeeping number, not a quality
-metric, and it is not comparable across models.
+`W_o` is `o_proj.weight`, whose columns are indexed by *query* head.  All k query heads of a group read the same
+values, so `M_v[g]` aggregates the group's k output blocks into one `[d, d]` matrix - the diagonal `[d, d]` blocks
+of the group's `[k*d, k*d]` Gram, summed.  It is one matrix per KV head, not one per query head.
+
+`trace_mv_sigma[l, g] = Tr(Sigma_q @ M_v)` is stored as `trace_mv_sigma`.  By the cyclic property of the trace it
+equals `E_{delta ~ N(0, Sigma_q)}[delta^T M_v delta] = sum_h E[|W_o_h delta|^2]`, i.e. the expected squared
+output-space norm of a value error whose covariance is the group's normalised query second moment.  That identity
+is the only thing the number is; it is not a measured quality or sensitivity of the model.
 
 What this is not
 ----------------
@@ -69,9 +73,12 @@ STARTUP_S = 45.0  # interpreter + torch/transformers import + 8B bf16 from a war
 TOKENS_PER_S = 20_000.0  # bf16 prefill of an 8B model on one H200 (assumption, conservative)
 SIGMA_S = 0.05  # 36 layers of d=128 float64 einsum (assumption, generous)
 
-MANIFEST_KEYS = frozenset({"artifact", "official_asset", "sha256", "dtypes", "shapes", "input", "domain",
-                           "resources", "notes"})
+MANIFEST_KEYS = frozenset({"artifact", "output_dir", "official_asset", "sha256", "dtypes", "shapes", "input",
+                           "domain", "resources", "notes"})
 REQUIRED_RESOURCES = ("gpu_type", "gpus", "wall_seconds", "su")
+EXPECTED_GEOMETRY = dict(layers=36, q_heads=32, kv_heads=8, head_dim=128)
+M_V_SEMANTICS = ("sum over the group's query heads h of W_o[:, h*d:(h+1)*d]^T W_o[:, h*d:(h+1)*d]: one [d, d] "
+                 "matrix per KV head, not one per query head")
 _T0 = time.monotonic()  # so wall_seconds covers the torch import too
 
 
@@ -127,19 +134,34 @@ def post_rope(mod, hidden, proj, norm, cos, sin):
     return (x * cos[:, None] + rot * sin[:, None]).detach()
 
 
-def out_gram(wo, head, head_dim):
-    """M_v = W_o[:, h*d:(h+1)*d]^T @ W_o[:, h*d:(h+1)*d] -> [d, d] float32, accumulated in float64."""
+def out_gram(wo, group, head_dim, heads_per_group):
+    """M_v for KV head `group`: the sum over its query heads of W_o_h^T W_o_h, accumulated in float64.
+
+    `group` selects the KV head, whose query heads are `group*k .. group*k+k-1`.  The k heads share the group's
+    values, so a value error `delta` reaches the output through all of them and the group's squared output change
+    is `delta^T M_v delta = sum_h |W_o_h delta|^2`.  Summing the k diagonal [d, d] blocks of the group's
+    [k*d, k*d] Gram is exactly that, and it keeps one [d, d] matrix per KV head.
+    """
     wo = wo.detach()
     if wo.dim() != 2:
         raise ValueError(f"o_proj weight must be [out, in], not {tuple(wo.shape)}")
+    if heads_per_group < 1:
+        raise ValueError(f"heads_per_group must be positive, not {heads_per_group}")
+    if head_dim < 1:
+        raise ValueError(f"head_dim must be positive, not {head_dim}")
     if wo.shape[1] % head_dim:
         raise ValueError(f"o_proj has {wo.shape[1]} input features, not a multiple of head_dim {head_dim}")
     heads = wo.shape[1] // head_dim
-    if not 0 <= head < heads:
-        raise ValueError(f"head {head} is outside the {heads} heads o_proj carries")
+    if heads % heads_per_group:
+        raise ValueError(f"{heads} o_proj heads do not group into {heads_per_group} per kv head")
+    groups = heads // heads_per_group
+    if not 0 <= group < groups:
+        raise ValueError(f"group {group} is outside the {groups} kv-head groups o_proj carries")
     check_finite("o_proj weight", wo)
-    blk = wo[:, head * head_dim:(head + 1) * head_dim].double()
-    gram = blk.transpose(0, 1) @ blk
+    first = group * heads_per_group * head_dim
+    blk = wo[:, first:first + heads_per_group * head_dim].double()
+    per = blk.view(blk.shape[0], heads_per_group, head_dim)  # [out, k, d]
+    gram = torch.einsum("ohi,ohj->ij", per, per)  # sums over the output width and over the group's k heads
     if not torch.isfinite(gram).all():
         raise ValueError("o_proj block produced a non-finite Gram")
     return gram.float().detach()
@@ -353,84 +375,163 @@ def verify_attention(model, ids, heads_per_group, atol=ATTN_ATOL):
 # ------------------------------------------------------------------ artifact
 
 
+def to_cpu_float32(x):
+    """Everything this module emits: detached, CPU, float32 - whatever it was given."""
+    return torch.as_tensor(x).detach().to(device="cpu", dtype=torch.float32)
+
+
 def metric_store(sigmas, mvs, provenance, kv_heads, head_dim, q_heads, accumulate):
     """The tensors plus the coordinates they live on.  Everything else belongs in output.json."""
     if q_heads % kv_heads:
         raise ValueError(f"{q_heads} query heads over {kv_heads} kv heads is not a GQA grouping")
     groups = q_heads // kv_heads
-    sigma = torch.stack([torch.as_tensor(s, dtype=torch.float32).detach() for s in sigmas])
-    m_v = torch.stack([torch.as_tensor(m, dtype=torch.float32).detach() for m in mvs])
+    sigma = torch.stack([to_cpu_float32(s) for s in sigmas])
+    m_v = torch.stack([to_cpu_float32(m) for m in mvs])
     want = (len(sigmas), kv_heads, head_dim, head_dim)
     if tuple(sigma.shape) != want or tuple(m_v.shape) != want:
         raise ValueError(f"Sigma_q {tuple(sigma.shape)} and M_v {tuple(m_v.shape)} must both be {want}")
     check_finite("Sigma_q", sigma)
     check_finite("M_v", m_v)
-    trace = (sigma.double() @ m_v.double()).diagonal(dim1=-2, dim2=-1).sum(-1).float()
+    # Tr(Sigma_q @ M_v) = E_{delta ~ N(0, Sigma_q)}[delta^T M_v delta] = sum_h E[|W_o_h delta|^2], by the cyclic
+    # property of the trace. That identity is all this number is; see the module docstring.
+    trace = to_cpu_float32((sigma.double() @ m_v.double()).diagonal(dim1=-2, dim2=-1).sum(-1))
     coords = [dict(layer=layer, kv_head=head, query_heads=[head * groups + j for j in range(groups)],
-                   wo_columns=[head * head_dim, (head + 1) * head_dim])
+                   o_proj_group=head, o_proj_columns=[head * groups * head_dim, (head + 1) * groups * head_dim],
+                   heads_in_block=groups)
               for layer in range(want[0]) for head in range(kv_heads)]
     dtypes = {"sigma_q": str(sigma.dtype), "m_v": str(m_v.dtype), "trace_mv_sigma": str(trace.dtype)}
     shapes = {"sigma_q": list(sigma.shape), "m_v": list(m_v.shape), "trace_mv_sigma": list(trace.shape)}
     store = dict(sigma_q=sigma, m_v=m_v, trace_mv_sigma=trace.detach(), coords=coords,
                  layers=want[0], kv_heads=kv_heads, head_dim=head_dim, q_heads=q_heads, q_per_group=groups,
-                 dtypes=dtypes, shapes=shapes, accumulate=dict(accumulate), official_asset=False,
-                 provenance=dict(provenance))
+                 m_v_semantics=M_V_SEMANTICS, dtypes=dtypes, shapes=shapes, accumulate=dict(accumulate),
+                 official_asset=False, provenance=dict(provenance))
     store["sha256"] = {key: tensor_sha256(store[key]) for key in ("sigma_q", "m_v", "trace_mv_sigma")}
     return store
 
 
-def write_artifacts(store, outdir, resources):
-    """Write metric.pt and output.json into a controller cache directory; never into an assets path."""
+def _check_out_path(outdir):
+    """The literal path the controller typed, refused when it cannot be what the controller reads back."""
+    raw = str(outdir)
+    if not raw.strip():
+        raise ValueError("--out is empty: pass the controller cache directory explicitly")
+    if "$" in raw or "~" in raw:
+        raise ValueError(f"refusing --out {raw!r}: it still holds an unexpanded shell variable or ~, so it would "
+                         "create a literal directory instead of the cache directory the controller reads back")
+    for part in Path(raw).parts:
+        if "assets" in part.lower():
+            raise ValueError(f"refusing --out {raw!r}: part {part!r} names an assets path. This is a controller "
+                             "cache probe, not an official asset")
+    return Path(raw)
+
+
+def _write_json(path, obj):
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def verify_artifacts(outdir):
+    """Reload metric.pt from its literal path on CPU and check it against output.json; raise if the pair is off.
+
+    This is the check the controller can run on a pulled directory before it believes any number.  A stale manifest,
+    a missing metric, an empty file or a hash mismatch is an error, never a silent pass.
+    """
     outdir = Path(outdir)
-    if "assets" in outdir.name.lower():
-        raise ValueError(f"refusing to write the metric under {outdir}: this is a controller cache probe, "
-                         "not an official asset")
+    metric, manifest_path = outdir / "metric.pt", outdir / "output.json"
+    if not metric.is_file() or metric.stat().st_size == 0:
+        raise ValueError(f"{metric} is missing or empty; there is no artifact to report")
+    if not manifest_path.is_file():
+        raise ValueError(f"{manifest_path} is missing, so {metric} has no manifest and cannot be reported")
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get("official_asset") is not False:
+        raise ValueError(f"{manifest_path} does not say official_asset: false")
+    store = torch.load(metric, map_location="cpu", weights_only=True)
+    for key in ("sigma_q", "m_v", "trace_mv_sigma"):
+        if key not in store:
+            raise ValueError(f"{metric} has no {key}")
+        tensor = store[key]
+        if tensor.device.type != "cpu" or tensor.dtype != torch.float32:
+            raise ValueError(f"{key} loaded as {tensor.dtype} on {tensor.device}, not float32 on cpu")
+        digest = tensor_sha256(tensor)
+        if store["sha256"].get(key) != digest or manifest["sha256"].get(key) != digest:
+            raise ValueError(f"{key} in {metric} does not match the recorded sha256: the pair is stale")
+        if list(tensor.shape) != manifest["shapes"].get(key):
+            raise ValueError(f"{key} shape {list(tensor.shape)} does not match the manifest")
+    digest = file_sha256(metric)
+    if manifest["sha256"].get("metric_pt") != digest:
+        raise ValueError(f"{metric} is {digest}, the manifest records {manifest['sha256'].get('metric_pt')}: "
+                         "stale pair")
+    return dict(metric_pt=str(metric), output_json=str(manifest_path), metric_pt_sha256=digest,
+                shapes=manifest["shapes"], layers=store["layers"], official_asset=False)
+
+
+def write_artifacts(store, outdir, resources):
+    """Write metric.pt and output.json all-or-nothing, then prove the pair can be reloaded from the literal path.
+
+    Any failure after the first byte lands removes both files, so a failed run cannot leave a metric without a
+    manifest, a manifest describing a metric that is gone, or a fresh metric next to a stale manifest.  The metric
+    is read back from its own path, on CPU, and its tensor hashes are compared against the store before the
+    manifest is written.
+    """
+    raw = str(outdir)
+    outdir = _check_out_path(outdir)
     if not isinstance(resources, dict) or set(resources) != set(REQUIRED_RESOURCES):
         raise ValueError(f"resources must carry exactly {REQUIRED_RESOURCES}, not {resources!r}")
     outdir.mkdir(parents=True, exist_ok=True)
-    metric = outdir / "metric.pt"
+    metric, manifest_path = outdir / "metric.pt", outdir / "output.json"
     tmp = outdir / ".metric.pt.tmp"
     try:
         torch.save(store, tmp)
         os.replace(tmp, metric)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-    digest = file_sha256(metric)
-    tokens = int(store["provenance"].get("tokens", 0)) * int(store["provenance"].get("segments", 0))
-    manifest = dict(
-        artifact="metric.pt",
-        official_asset=False,
-        sha256=dict(store["sha256"], metric_pt=digest),
-        dtypes=dict(store["dtypes"]),
-        shapes=dict(store["shapes"]),
-        input=dict(store["provenance"]),
-        domain=dict(kind="public_generic_text", dataset=DATASET, config=DATA_CONFIG, split=DATA_SPLIT,
-                    text_column=TEXT_COLUMN, tokens_total=tokens, per_sample_content=False),
-        resources=dict(resources),
-        notes="Aggregate second moments only: per-layer, per-KV-head query covariance and the output-projection "
-              "Gram of one public generic-text shard. No items, prompts, targets, generations or per-sample "
-              "outputs are stored. These tensors are not a quality metric and not an official asset.")
-    out = outdir / "output.json"
-    tmp_json = outdir / ".output.json.tmp"
-    try:
-        tmp_json.write_text(json.dumps(manifest, indent=2, sort_keys=True))
-        os.replace(tmp_json, out)
-    finally:
-        if tmp_json.exists():
-            tmp_json.unlink()
-    return dict(metric_pt=str(metric), output_json=str(out), metric_pt_sha256=digest, manifest=manifest)
+        reloaded = torch.load(metric, map_location="cpu", weights_only=True)
+        for key in ("sigma_q", "m_v", "trace_mv_sigma"):
+            if tensor_sha256(reloaded[key]) != store["sha256"][key]:
+                raise ValueError(f"{key} did not survive the round trip to {metric}")
+        digest = file_sha256(metric)
+        tokens = int(store["provenance"].get("tokens", 0)) * int(store["provenance"].get("segments", 0))
+        manifest = dict(
+            artifact="metric.pt",
+            output_dir=raw,
+            official_asset=False,
+            sha256=dict(store["sha256"], metric_pt=digest),
+            dtypes=dict(store["dtypes"]),
+            shapes=dict(store["shapes"]),
+            input=dict(store["provenance"]),
+            domain=dict(kind="public_generic_text", dataset=DATASET, config=DATA_CONFIG, split=DATA_SPLIT,
+                        text_column=TEXT_COLUMN, tokens_total=tokens, per_sample_content=False),
+            resources=dict(resources),
+            notes="Aggregate second moments only: per-layer, per-KV-head query covariance and the output-projection "
+                  "Gram of one public generic-text shard. No items, prompts, targets, generations or per-sample "
+                  "outputs are stored. These tensors are not a quality metric and not an official asset.")
+        _write_json(manifest_path, manifest)
+        return dict(metric_pt=str(metric), output_json=str(manifest_path), metric_pt_sha256=digest,
+                    manifest=manifest, verified=verify_artifacts(outdir))
+    except BaseException:
+        for path in (metric, manifest_path, tmp, outdir / ".output.json.tmp"):
+            if path.exists():
+                path.unlink()
+        raise
 
 
 # ------------------------------------------------------------------ inputs and cost
 
 
-def check_source(revision, dataset, dataset_revision, config, split, data_file, column):
-    """Refuse anything but the pinned public WikiText train shard: a branch, tag or dev split is not a source."""
+def check_source(model, revision, dataset, dataset_revision, config, split, data_file, column):
+    """Refuse anything but the pinned model and the pinned public WikiText train shard.
+
+    A 40-hex string is not enough: a fork, a fine-tune or another provider would produce q statistics that are not
+    this model's, so the name and the commit must both match exactly, and so must the shard.
+    """
     problems = []
+    if model != MODEL:
+        problems.append(f"model must be {MODEL}, not {model!r}: another checkpoint or provider is another protocol")
     for name, value in (("model revision", revision), ("dataset revision", dataset_revision)):
         if not (isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value)):
             problems.append(f"{name} must be a full 40-character commit, not {value!r}")
+    if revision != MODEL_REVISION:
+        problems.append(f"model revision must be the pinned {MODEL_REVISION}, not {revision!r}")
+    if dataset_revision != DATASET_REVISION:
+        problems.append(f"dataset revision must be the pinned {DATASET_REVISION}, not {dataset_revision!r}")
     if dataset != DATASET:
         problems.append(f"dataset must be {DATASET}, not {dataset!r}: this probe reads public generic text only")
     if config != DATA_CONFIG:
@@ -448,6 +549,16 @@ def check_source(revision, dataset, dataset_revision, config, split, data_file, 
         raise SystemExit("refusing this source:\n  " + "\n  ".join(problems))
 
 
+def check_geometry(geo):
+    """The pinned model's shape, exactly: 36 layers, 32 query heads, 8 kv heads, head_dim 128."""
+    wrong = {key: (geo.get(key), want) for key, want in EXPECTED_GEOMETRY.items() if geo.get(key) != want}
+    if wrong:
+        raise SystemExit("refusing this model: " + ", ".join(f"{key}={got} (expected {want})"
+                                                            for key, (got, want) in wrong.items()) +
+                         ". A different shape is a different protocol, not a variant of this probe")
+    return geo
+
+
 def plan(tokens=DEFAULT_TOKENS, segments=DEFAULT_SEGMENTS, gpus=1, model_revision=MODEL_REVISION, cap=SU_CAP):
     """Price the run against the 1 SU proposal bound from stated assumptions; refuse rather than ask for more."""
     if tokens < 1 or segments < 1 or gpus < 1:
@@ -461,6 +572,7 @@ def plan(tokens=DEFAULT_TOKENS, segments=DEFAULT_SEGMENTS, gpus=1, model_revisio
                config=DATA_CONFIG, split=DATA_SPLIT, data_file=DATA_FILE, segments=segments, tokens=tokens,
                tokens_total=total, gpus=gpus, wall_bound_s=round(wall, 2), su_bound=round(su, 4),
                time_limit_minutes=minutes, allocation_su=round(allocation, 4), su_cap=cap,
+               expected_geometry=dict(EXPECTED_GEOMETRY),
                assumptions=dict(startup_s=STARTUP_S, prefill_tokens_per_s=TOKENS_PER_S, sigma_s=SIGMA_S,
                                 su_per_gpu_hour=SU_PER_GPU_HOUR))
     if su > cap or allocation > cap:
@@ -520,9 +632,16 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the cost bound, write nothing")
+    ap.add_argument("--verify-only", action="store_true",
+                    help="reload metric.pt and output.json from --out on CPU and check the pair, then exit")
     a = ap.parse_args(argv)
+    _check_out_path(a.out)  # a literal $VAR path is refused at plan time, not after a GPU run
 
-    check_source(a.revision, a.dataset, a.dataset_revision, a.config, a.split, a.data_file, a.column)
+    if a.verify_only:
+        print(json.dumps(verify_artifacts(a.out)))
+        return 0
+
+    check_source(a.model, a.revision, a.dataset, a.dataset_revision, a.config, a.split, a.data_file, a.column)
     priced = plan(tokens=a.tokens, segments=a.segments, model_revision=a.revision)
     if a.dry_run:
         print(json.dumps(priced))
@@ -536,7 +655,7 @@ def main(argv=None):
     tok = AutoTokenizer.from_pretrained(a.model, revision=a.revision)
     segments, seg_hashes = wikitext_segments(path, tok, a.segments, a.tokens, a.seed, column=a.column)
     model = load_model(a.model, a.revision, a.device)
-    geo = geometry(model)
+    geo = check_geometry(geometry(model))
     dev = next(model.parameters()).device
 
     # Fail closed before any statistic exists: our post-RoPE q/k must reproduce the model's own attention.
@@ -546,8 +665,9 @@ def main(argv=None):
     with torch.inference_mode():
         sigmas, counts = collect(model, lambda ids: model(input_ids=ids.to(dev), use_cache=False),
                                  segments, geo["kv_heads"], geo["head_dim"])
-        mvs = [torch.stack([out_gram(layer.self_attn.o_proj.weight, h, geo["head_dim"])
-                            for h in range(geo["kv_heads"])]) for layer in model.model.layers]
+        mvs = [torch.stack([out_gram(layer.self_attn.o_proj.weight, g, geo["head_dim"],
+                                      geo["q_heads"] // geo["kv_heads"])
+                            for g in range(geo["kv_heads"])]) for layer in model.model.layers]
     compute_s = time.monotonic() - t0
 
     index = hf_hub_download(a.model, "model.safetensors.index.json", revision=a.revision)
@@ -555,6 +675,7 @@ def main(argv=None):
     weight_files = [dict(name=p.name, bytes=p.stat().st_size) for p in sorted(snapshot.glob("*.safetensors"))]
     provenance = dict(model=a.model, model_revision=a.revision, dataset=a.dataset,
                       dataset_revision=a.dataset_revision, config=a.config, split=a.split, data_file=a.data_file,
+                      output_dir=str(a.out), m_v_semantics=M_V_SEMANTICS,
                       data_file_sha256=file_sha256(path), text_column=a.column, seed=a.seed,
                       segments=a.segments, tokens=a.tokens, segment_sha256=seg_hashes,
                       config_sha256=file_sha256(snapshot / "config.json"), weight_files=weight_files,

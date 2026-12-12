@@ -50,8 +50,18 @@ def ref_sigma_interleaved(q, kv_heads):
 
 
 def ref_out_gram(wo, head, d):
+    """One query head's Gram, kept as the building block the group matrix must NOT be equal to."""
     blk = wo.detach().double()[:, head * d:(head + 1) * d]
     return (blk.transpose(0, 1) @ blk).float()
+
+
+def ref_group_gram(wo, group, d, heads_per_group):
+    """Direct reference for M_v: sum over the group's query heads of that head's [d, d] Gram."""
+    out = torch.zeros(d, d, dtype=torch.float64)
+    for head in range(group * heads_per_group, (group + 1) * heads_per_group):
+        blk = wo.detach().double()[:, head * d:(head + 1) * d]
+        out += blk.transpose(0, 1) @ blk
+    return out.float()
 
 
 def ref_rope(x, cos, sin):
@@ -287,35 +297,44 @@ def test_sigma_q_detaches_on_input_device(device):
 # ---------------------------------------------------------------- M_v
 
 
-def test_out_gram_matches_direct_reference_non_square():
+def test_out_gram_aggregates_the_group_not_one_query_head():
+    """M_v[g] is the group's four-head block summed: one [d, d] per KV head, not a per-query-head matrix."""
     torch.manual_seed(4)
-    wo = torch.randn(10, 12)  # hidden 10 != query heads 4 * head_dim 3
-    got = probe.out_gram(wo, head=2, head_dim=3)
-    assert tuple(got.shape) == (3, 3)
+    wo = torch.randn(10, 32)  # hidden 10 != 8 query heads * head_dim 4; 2 kv heads x 4 heads
+    got = probe.out_gram(wo, group=1, head_dim=4, heads_per_group=4)
+    assert tuple(got.shape) == (4, 4), "one [d, d] per KV head, never [heads*d, heads*d]"
     assert got.dtype == torch.float32
-    assert torch.allclose(got, ref_out_gram(wo, 2, 3), atol=1e-6)
+    assert torch.allclose(got, ref_group_gram(wo, 1, 4, 4), atol=1e-6)
+    # it is the sum over the group's heads, so it is strictly larger than any single head's Gram
+    for head in (4, 5, 6, 7):
+        single = ref_out_gram(wo, head, 4)
+        assert not torch.allclose(got, single, atol=1e-5), f"group 1 collapsed onto query head {head}"
+    # ... and it equals the sum of exactly those four
+    assert torch.allclose(got, sum(ref_out_gram(wo, h, 4) for h in (4, 5, 6, 7)), atol=1e-6)
     assert torch.allclose(got, got.transpose(-1, -2), atol=1e-7)
     assert torch.linalg.eigvalsh(got.double()).min() > -1e-6
-    # a different head gives a different Gram
-    assert not torch.allclose(got, probe.out_gram(wo, head=0, head_dim=3), atol=1e-4)
+    # groups do not bleed into each other
+    assert not torch.allclose(got, probe.out_gram(wo, group=0, head_dim=4, heads_per_group=4), atol=1e-4)
 
 
 def test_out_gram_rejects_bad_shapes():
     with pytest.raises(ValueError, match="multiple"):
-        probe.out_gram(torch.randn(10, 11), head=0, head_dim=3)
-    with pytest.raises(ValueError, match="head"):
-        probe.out_gram(torch.randn(10, 12), head=4, head_dim=3)
+        probe.out_gram(torch.randn(10, 11), group=0, head_dim=3, heads_per_group=1)
+    with pytest.raises(ValueError, match="group"):
+        probe.out_gram(torch.randn(10, 12), group=4, head_dim=3, heads_per_group=2)
+    with pytest.raises(ValueError, match="group"):
+        probe.out_gram(torch.randn(10, 12), group=0, head_dim=3, heads_per_group=5)
     with pytest.raises(ValueError):
-        probe.out_gram(torch.randn(12), head=0, head_dim=3)
+        probe.out_gram(torch.randn(12), group=0, head_dim=3, heads_per_group=1)
     bad = torch.randn(10, 12)
     bad[3, 5] = float("nan")
     with pytest.raises(ValueError, match="finite"):
-        probe.out_gram(bad, head=0, head_dim=3)
+        probe.out_gram(bad, group=0, head_dim=3, heads_per_group=2)
 
 
 def test_out_gram_detaches():
     wo = torch.randn(10, 12, requires_grad=True)
-    got = probe.out_gram(wo, head=0, head_dim=3)
+    got = probe.out_gram(wo, group=0, head_dim=3, heads_per_group=2)
     assert got.grad_fn is None and not got.requires_grad
 
 
@@ -371,8 +390,8 @@ def test_real_geometry_shapes_without_a_model():
     sig, tokens = probe.collect(model, tiny_forward(model, cos, sin),
                                 [torch.zeros(1, 2, dtype=torch.long)], kv_heads=8, head_dim=128)
     sigma = torch.stack(sig)
-    mv = torch.stack([probe.out_gram(layer.self_attn.o_proj.weight, head, 128)
-                      for layer in model.model.layers for head in range(8)]).view(36, 8, 128, 128)
+    mv = torch.stack([probe.out_gram(layer.self_attn.o_proj.weight, g, 128, 4)
+                      for layer in model.model.layers for g in range(8)]).view(36, 8, 128, 128)
     assert tuple(sigma.shape) == (36, 8, 128, 128)
     assert tuple(mv.shape) == (36, 8, 128, 128)
     assert sigma.dtype == torch.float32 and mv.dtype == torch.float32
@@ -502,7 +521,8 @@ def test_metric_store_shapes_hashes_and_coordinates():
     assert store["sigma_q"].dtype == torch.float32 and store["m_v"].dtype == torch.float32
     assert store["q_per_group"] == 2 and store["q_heads"] == 4 and store["kv_heads"] == 2
     assert len(store["coords"]) == 4
-    assert store["coords"][3] == dict(layer=1, kv_head=1, query_heads=[2, 3], wo_columns=[3, 6])
+    assert store["coords"][3] == dict(layer=1, kv_head=1, query_heads=[2, 3], o_proj_group=1,
+                                      o_proj_columns=[6, 12], heads_in_block=2)
     for key in ("sigma_q", "m_v", "trace_mv_sigma"):
         assert len(store["sha256"][key]) == 64
     assert store["official_asset"] is False
@@ -517,13 +537,72 @@ def test_inference_mode_tensors_survive_the_artifact_path(tmp_path):
     with torch.inference_mode():
         sigmas, _ = probe.collect(model, tiny_forward(model, *positions(3, 4)),
                                   [torch.zeros(1, 3, dtype=torch.long)], kv_heads=2, head_dim=4)
-        mvs = [torch.stack([probe.out_gram(layer.self_attn.o_proj.weight, h, 4)
-                            for h in range(2)]) for layer in model.model.layers]
+        mvs = [torch.stack([probe.out_gram(layer.self_attn.o_proj.weight, g, 4, 2)
+                            for g in range(2)]) for layer in model.model.layers]
         assert sigmas[0].is_inference()
     store = probe.metric_store(sigmas, mvs, provenance=fake_store()["provenance"], kv_heads=2, head_dim=4,
                                q_heads=4, accumulate=dict(dtype="float64", chunk_tokens=2048))
     probe.write_artifacts(store, tmp_path, resources=dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0))
     assert (tmp_path / "metric.pt").is_file()
+
+
+def test_coords_state_the_group_relationship():
+    """coords must say which query heads and which o_proj block a KV head owns, for every [layer, kv_head]."""
+    torch.manual_seed(11)
+    wo = torch.randn(10, 32)  # 8 query heads of d 4 over 2 kv heads
+    sig = [torch.rand(2, 4, 4) for _ in range(2)]
+    mv = [torch.stack([probe.out_gram(wo, g, 4, 4) for g in range(2)]) for _ in range(2)]
+    store = probe.metric_store(sig, mv, provenance=fake_store()["provenance"], kv_heads=2, head_dim=4,
+                               q_heads=8, accumulate={})
+    by_key = {(c["layer"], c["kv_head"]): c for c in store["coords"]}
+    assert by_key[(0, 1)] == dict(layer=0, kv_head=1, query_heads=[4, 5, 6, 7], o_proj_group=1,
+                                  o_proj_columns=[16, 32], heads_in_block=4)
+    assert by_key[(1, 0)]["query_heads"] == [0, 1, 2, 3]
+    # the o_proj block a coord names is the block the stored M_v was built from
+    for (layer, g), c in by_key.items():
+        start, stop = c["o_proj_columns"]
+        blk = wo[:, start:stop].double()
+        want = torch.einsum("ohi,ohj->ij", blk.view(blk.shape[0], 4, 4), blk.view(blk.shape[0], 4, 4)).float()
+        assert torch.allclose(store["m_v"][layer, g], want, atol=1e-6)
+    assert "per KV head" in store["m_v_semantics"] and "not one per query head" in store["m_v_semantics"]
+
+
+def test_metric_store_forces_cpu_float32():
+    """Whatever dtype/device the collector produced, the artifact carries CPU float32."""
+    torch.manual_seed(12)
+    sig = [torch.rand(2, 3, 3, dtype=torch.float64) for _ in range(2)]
+    mv = [torch.eye(3, dtype=torch.float64).repeat(2, 1, 1) for _ in range(2)]
+    store = probe.metric_store(sig, mv, provenance=fake_store()["provenance"], kv_heads=2, head_dim=3,
+                               q_heads=4, accumulate={})
+    for key in ("sigma_q", "m_v", "trace_mv_sigma"):
+        assert store[key].device.type == "cpu", key
+        assert store[key].dtype == torch.float32, key
+    assert store["dtypes"] == {"sigma_q": "torch.float32", "m_v": "torch.float32",
+                              "trace_mv_sigma": "torch.float32"}
+
+
+def test_trace_is_the_expected_output_norm_of_a_query_covariant_error():
+    """Tr(Sigma_q @ M_v) must equal E_{delta ~ N(0, Sigma_q)}[delta^T M_v delta]; that is all it claims."""
+    torch.manual_seed(13)
+    d = 4
+    a = torch.randn(d, d, dtype=torch.float64)
+    sigma = (a @ a.T + d * torch.eye(d, dtype=torch.float64)) / (d * d)  # a valid Sigma_q-shaped covariance
+    wo = torch.randn(12, 32, dtype=torch.float64)  # hidden 12, 2 kv heads x 4 heads of d 4
+    m_v = torch.stack([probe.out_gram(wo.float(), g, d, 4).double() for g in range(2)])  # [2, d, d]
+    sig = sigma.repeat(2, 1, 1)  # [2, d, d]: the same covariance for both KV heads of a layer
+    store = probe.metric_store([sig.float()] * 2, [m_v.float()] * 2, provenance=fake_store()["provenance"],
+                               kv_heads=2, head_dim=d, q_heads=8, accumulate={})
+    gen = torch.Generator().manual_seed(0)
+    chol = torch.linalg.cholesky(sigma)
+    draws = torch.randn(40000, d, generator=gen, dtype=torch.float64) @ chol.T
+    for g in range(2):
+        # delta^T M_v delta, and separately the sum over the group's heads of |W_o_h delta|^2
+        quad = torch.einsum("nd,de,ne->n", draws, m_v[g], draws).mean()
+        heads = [wo[:, h * d:(h + 1) * d] @ draws.T for h in range(g * 4, (g + 1) * 4)]
+        total = sum((x * x).sum(0) for x in heads).mean()
+        # M_v is float32 by contract, so the identity is exact only to float32 round-off
+        assert torch.allclose(quad, total, rtol=1e-5), "M_v is not the group's summed block Gram"
+        assert abs(float(quad) - float(store["trace_mv_sigma"][0, g])) < 0.05 * abs(float(quad))
 
 
 def test_metric_store_refuses_non_finite():
@@ -554,11 +633,28 @@ def test_write_artifacts_manifest_is_metadata_only(tmp_path):
     assert set(manifest) <= set(probe.MANIFEST_KEYS)
 
 
-def test_write_artifacts_refuses_an_assets_path(tmp_path):
-    with pytest.raises(ValueError, match="assets"):
-        probe.write_artifacts(fake_store(), tmp_path / "assets", resources={})
+def test_write_artifacts_refuses_assets_anywhere_in_the_path(tmp_path, tmp_path_factory):
+    """Not just a basename: any component of the literal path, at any depth."""
+    for path in (tmp_path / "assets", tmp_path / "official" / "assets" / "run", tmp_path / "Assets" / "x"):
+        with pytest.raises(ValueError, match="assets"):
+            probe.write_artifacts(fake_store(), path, resources={})
+    clean = tmp_path_factory.mktemp("clean")
     with pytest.raises(ValueError, match="resources"):
-        probe.write_artifacts(fake_store(), tmp_path / "ok", resources={})
+        probe.write_artifacts(fake_store(), clean / "ok", resources={})
+
+
+def test_write_artifacts_refuses_an_unexpanded_variable_path(tmp_path):
+    """The controller's literal '$XDG_CACHE_HOME/...' must be an error, not a literal directory on disk."""
+    resources = dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0)
+    for literal in (f"{tmp_path}/$XDG_CACHE_HOME/kimi-metric-r1c", f"{tmp_path}/${{XDG_CACHE_HOME}}/x",
+                    f"{tmp_path}/~/r1c_metric"):
+        with pytest.raises(ValueError, match="unexpanded"):
+            probe.write_artifacts(fake_store(), literal, resources=resources)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [], "a refused path must create nothing"
+    # the exact string from the failed controller attempt
+    with pytest.raises(ValueError, match="unexpanded"):
+        probe.write_artifacts(fake_store(), "$XDG_CACHE_HOME/kimi-metric-r1c", resources=resources)
+    assert not Path("$XDG_CACHE_HOME").exists(), "the literal directory the incident created must not reappear"
 
 
 def test_write_artifacts_leaves_nothing_behind_on_failure(tmp_path, monkeypatch):
@@ -571,32 +667,121 @@ def test_write_artifacts_leaves_nothing_behind_on_failure(tmp_path, monkeypatch)
     assert sorted(p.name for p in tmp_path.iterdir()) == []
 
 
+def test_manifest_failure_removes_the_fresh_metric(tmp_path, monkeypatch):
+    """If the manifest cannot be written, the metric it would describe must not survive on its own."""
+    def boom(*a, **k):
+        raise OSError("no space for output.json")
+    monkeypatch.setattr(probe, "_write_json", boom)
+    with pytest.raises(OSError):
+        probe.write_artifacts(fake_store(), tmp_path, resources=dict(gpu_type="none", gpus=0,
+                                                                    wall_seconds=0.0, su=0.0))
+    assert sorted(p.name for p in tmp_path.iterdir()) == [], "a metric without its manifest must be removed"
+    with pytest.raises(ValueError, match="missing"):
+        probe.verify_artifacts(tmp_path)
+
+
+def test_write_artifacts_round_trips_from_the_literal_path(tmp_path):
+    """What the controller does after a pull: load metric.pt from the literal path, on CPU, and check the pair."""
+    out = probe.write_artifacts(fake_store(), tmp_path, resources=dict(gpu_type="none", gpus=0,
+                                                                     wall_seconds=0.0, su=0.0))
+    store = torch.load(tmp_path / "metric.pt", map_location="cpu", weights_only=True)
+    assert store["sigma_q"].device.type == "cpu" and store["sigma_q"].dtype == torch.float32
+    assert out["verified"]["metric_pt_sha256"] == out["metric_pt_sha256"]
+    assert out["verified"]["official_asset"] is False
+    assert probe.verify_artifacts(tmp_path)["layers"] == 2
+
+
+def test_verify_artifacts_fails_closed_on_a_stale_or_absent_pair(tmp_path, tmp_path_factory):
+    """A manifest with no metric, a metric with no manifest, or a hash mismatch is an error, never a pass."""
+    with pytest.raises(ValueError, match="missing or empty"):
+        probe.verify_artifacts(tmp_path)  # neither file
+    good = tmp_path_factory.mktemp("good")
+    probe.write_artifacts(fake_store(), good, resources=dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0))
+    (good / "metric.pt").unlink()
+    with pytest.raises(ValueError, match="missing or empty"):
+        probe.verify_artifacts(good)  # stale manifest, no metric
+    stale = tmp_path_factory.mktemp("stale")
+    probe.write_artifacts(fake_store(), stale, resources=dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0))
+    (stale / "output.json").unlink()
+    with pytest.raises(ValueError, match="no manifest"):
+        probe.verify_artifacts(stale)  # metric without a manifest
+    tampered = tmp_path_factory.mktemp("tampered")
+    probe.write_artifacts(fake_store(), tampered, resources=dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0))
+    store = torch.load(tampered / "metric.pt", map_location="cpu", weights_only=True)
+    store["sigma_q"][0, 0, 0, 0] += 1.0  # same file, different numbers: the recorded sha no longer holds
+    torch.save(store, tampered / "metric.pt")
+    # keep the file hash consistent so only the per-tensor hash can catch this
+    manifest = json.loads((tampered / "output.json").read_text())
+    manifest["sha256"]["metric_pt"] = probe.file_sha256(tampered / "metric.pt")
+    (tampered / "output.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="stale"):
+        probe.verify_artifacts(tampered)
+
+
+def test_verify_only_cli_reloads_on_cpu(tmp_path, capsys):
+    probe.write_artifacts(fake_store(), tmp_path, resources=dict(gpu_type="none", gpus=0, wall_seconds=0.0, su=0.0))
+    assert probe.main(["--out", str(tmp_path), "--verify-only"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["layers"] == 2 and report["official_asset"] is False
+    assert len(report["metric_pt_sha256"]) == 64
+
+
+def test_manifest_records_the_literal_output_dir(tmp_path):
+    out = probe.write_artifacts(fake_store(), tmp_path, resources=dict(gpu_type="none", gpus=0,
+                                                                     wall_seconds=0.0, su=0.0))
+    manifest = json.loads((tmp_path / "output.json").read_text())
+    assert manifest["output_dir"] == str(tmp_path), "the path must be what the caller typed, not a normalised one"
+    assert out["metric_pt"] == str(tmp_path / "metric.pt")
+
+
 # ---------------------------------------------------------------- input gate
 
 
 def test_check_source_accepts_the_pinned_inputs():
-    probe.check_source(probe.MODEL_REVISION, probe.DATASET, probe.DATASET_REVISION,
+    probe.check_source(probe.MODEL, probe.MODEL_REVISION, probe.DATASET, probe.DATASET_REVISION,
                        probe.DATA_CONFIG, probe.DATA_SPLIT, probe.DATA_FILE, probe.TEXT_COLUMN)
 
 
 @pytest.mark.parametrize("kwargs", [
+    dict(model="unknown/model"),
+    dict(model="Qwen/Qwen3-8B-instruct"),
+    dict(model="meta-llama/Llama-3.1-8B"),
+    dict(revision="0" * 40),  # a well-formed commit that is not the pinned one
+    dict(revision="main"),
+    dict(revision="b968826d9c46"),
     dict(dataset="simonjegou/ruler"),
+    dict(dataset_revision="0" * 40),
     dict(split="validation"),
     dict(split="test"),
     dict(data_file="wikitext-103-raw-v1/validation-00000-of-00001.parquet"),
     dict(data_file="wikitext-103-raw-v1/test-00000-of-00001.parquet"),
-    dict(revision="main"),
-    dict(revision="b968826d9c46"),
     dict(column="answers"),
 ])
-def test_check_source_refuses_anything_but_public_wikitext_train(kwargs):
-    call = dict(revision=probe.MODEL_REVISION, dataset=probe.DATASET, dataset_revision=probe.DATASET_REVISION,
-                config=probe.DATA_CONFIG, split=probe.DATA_SPLIT, data_file=probe.DATA_FILE,
-                column=probe.TEXT_COLUMN)
+def test_check_source_refuses_anything_but_the_pinned_inputs(kwargs):
+    call = dict(model=probe.MODEL, revision=probe.MODEL_REVISION, dataset=probe.DATASET,
+                dataset_revision=probe.DATASET_REVISION, config=probe.DATA_CONFIG, split=probe.DATA_SPLIT,
+                data_file=probe.DATA_FILE, column=probe.TEXT_COLUMN)
     call.update(kwargs)
     with pytest.raises(SystemExit):
-        probe.check_source(call["revision"], call["dataset"], call["dataset_revision"], call["config"],
-                           call["split"], call["data_file"], call["column"])
+        probe.check_source(call["model"], call["revision"], call["dataset"], call["dataset_revision"],
+                           call["config"], call["split"], call["data_file"], call["column"])
+
+
+def test_check_geometry_requires_the_pinned_shape():
+    geo = dict(layers=36, q_heads=32, kv_heads=8, head_dim=128, hidden=4096)
+    assert probe.check_geometry(geo) == geo
+    for key, wrong in (("layers", 32), ("q_heads", 16), ("kv_heads", 4), ("head_dim", 64)):
+        bad = dict(geo, **{key: wrong})
+        with pytest.raises(SystemExit, match=key):
+            probe.check_geometry(bad)
+
+
+def test_main_dry_run_refuses_an_unknown_model(tmp_path, capsys):
+    with pytest.raises(SystemExit, match="model must be"):
+        probe.main(["--out", str(tmp_path / "run"), "--model", "unknown/model", "--dry-run"])
+    with pytest.raises(SystemExit, match="pinned"):
+        probe.main(["--out", str(tmp_path / "run"), "--revision", "0" * 40, "--dry-run"])
+    assert capsys.readouterr().out == "" and not list(tmp_path.iterdir())
 
 
 # ---------------------------------------------------------------- plan / cost bound
@@ -612,6 +797,16 @@ def test_dry_run_writes_nothing_and_prints_a_bounded_plan(tmp_path, capsys):
     assert plan["segments"] >= 1 and plan["tokens"] >= 1
     assert plan["model_revision"] == probe.MODEL_REVISION
     assert not list(tmp_path.iterdir())
+
+
+def test_dry_run_refuses_an_unexpanded_out_path(tmp_path):
+    """The path mistake must be caught by the plan, before a job is queued."""
+    with pytest.raises(ValueError, match="unexpanded"):
+        probe.main(["--out", "$XDG_CACHE_HOME/kimi-metric-r1c", "--dry-run"])
+    with pytest.raises(ValueError, match="assets"):
+        probe.main(["--out", str(tmp_path / "official" / "assets" / "run"), "--dry-run"])
+    assert not list(tmp_path.iterdir())
+    assert not Path("$XDG_CACHE_HOME").exists()
 
 
 def test_plan_cost_grows_with_tokens():
