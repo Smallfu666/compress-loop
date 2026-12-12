@@ -1,0 +1,8 @@
+family  n  identity  control (P)        tight (P)          +/-   ratio ctl -> tight   saved   max t
+mrcr     6   1.000    1.000 (100.00)    1.000 (100.00)  +0/-0   70.807 ->  73.599   3.79%   17.6s  [c30_side,job]
+mval     6   1.000    0.000 (  0.00)    0.000 (  0.00)  +0/-0   70.809 ->  73.603   3.80%   22.8s  [job]
+r4       6   6.000    5.900 ( 98.33)    5.900 ( 98.33)  +0/-0   65.397 ->  67.452   3.05%    7.0s  [c30_side]
+lb       6   0.000    1.000 (   n/a)    1.000 (   n/a)  +0/-0   74.474 ->  77.628   4.06%    9.7s  [job]
+pooled  24   8.000    7.900 ( 98.75)    7.900 ( 98.75)  +0/-0   71.160 ->  73.951   3.77%   22.8s  [c30_side,job]
+pooled bytes: control 407,299,992 tight 391,927,768
+cache check mrcr_2needle-4096-a2080d34b9: same prediction True, bytes cached 11,748,137 job 11,748,137
