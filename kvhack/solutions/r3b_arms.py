@@ -41,10 +41,21 @@ except ImportError:  # same fallback as v10 itself
 import v10  # solutions/v10.py at the base commit: rope, rope_cos_sin, hadamard, sinks, masks, decompress
 from r3_k_allocation_probe import column_entropy_bits, group_index  # tested == v10._groups for scalars
 
-SCHEMA = 1
+SCHEMA = 2
 NGRP_PER_KIND = 25  # v10's K table ids are 0..24 (base 0); V adds 25
 QCLAMP = 32767
 STEP_SCALE = 1e4  # v10's steps header: int64 round(x * 1e4)
+
+# Schema 2 field contract (unambiguous, enforced by validate_capture):
+#   X_sel / X_sel_v : the parent-ENCODER normalized coefficients BEFORE the KLT, float32,
+#                     computed with v10's own ops (float32 mu/s over all non-sink rows) on
+#                     the compression device.  The ONLY fields the arm encoder reads.
+#   mu / s          : the fp16 ARCHIVAL constants from the parent's obj - DECODER-side only;
+#                     reconstruction upcasts them exactly like v10.decompress.  They are NOT
+#                     the encoder's normalization constants and are never used to build y.
+#   K_raw_diag      : raw RoPE-removed selected K rows, bf16, diagnostics only.
+#   V_dec           : the parent-DECODED V rows (from comp.decompress(obj)), bf16.
+#   reconstructed K lives only in decode_arm's output, never in the capture.
 
 # Re-exports the tests and the driver use.
 sink_quant, sink_dequant = v10.sink_quant, v10.sink_dequant
@@ -62,10 +73,10 @@ def _assets_of(capture, assets):
 
 
 def validate_capture(cap):
-    """Fail closed unless the dict is the frozen schema-1 capture the gate protocol defines."""
+    """Fail closed unless the dict is the frozen schema-2 capture the gate protocol defines."""
     if cap.get("schema") != SCHEMA or cap.get("kind") != "r3b-capture":
-        raise ValueError("not an r3b schema-1 capture")
-    L = len(cap["K_sel"])
+        raise ValueError("not an r3b schema-2 capture")
+    L = len(cap["X_sel"])
     n, nsink, ntail = cap["n"], cap["nsink"], cap["ntail"]
     if not (0 < nsink < n and 0 < ntail <= n - nsink):
         raise ValueError("bad n/nsink/ntail")
@@ -75,10 +86,16 @@ def validate_capture(cap):
                       ("sigma_q", (L, cap["heads"], cap["dim"], cap["dim"]))):
         if tuple(cap[key].shape) != want:
             raise ValueError(f"{key} shape {tuple(cap[key].shape)} != {want}")
+    if cap["mu"].dtype != torch.float16 or cap["s"].dtype != torch.float16:
+        raise ValueError("mu/s must be the parent's fp16 archival constants")
     for l in range(L):
         R = int(cap["counts"][l].sum())
-        if cap["K_sel"][l].shape[0] != R or cap["V_dec"][l].shape[0] != R \
-                or cap["rows"][l].shape[0] != R or cap["head"][l].shape[0] != R:
+        for key in ("X_sel", "X_sel_v", "V_dec", "K_raw_diag"):
+            if cap[key][l].shape[0] != R:
+                raise ValueError(f"layer {l}: {key} disagrees with counts")
+        if cap["X_sel"][l].dtype != torch.float32 or cap["X_sel_v"][l].dtype != torch.float32:
+            raise ValueError("X_sel/X_sel_v must hold the parent's float32 normalized rows")
+        if cap["rows"][l].shape[0] != R or cap["head"][l].shape[0] != R:
             raise ValueError(f"layer {l}: row blocks disagree with counts")
         if int(cap["counts"][l].sum()) != int(cap["mask"][l].sum()):
             raise ValueError(f"layer {l}: counts disagree with the mask")
@@ -98,7 +115,7 @@ def arm_steps(kind, capture, fitted=None):
     `matrix` float32 for rounding) and both derive from the serialized form: A's int64 1e4
     header, H/B's fp16 tables.  Encode and decode consume exactly these, never a surrogate.
     """
-    L, H, d = len(capture["K_sel"]), capture["heads"], capture["dim"]
+    L, H, d = len(capture["X_sel"]), capture["heads"], capture["dim"]
     header = torch.tensor([round(capture["step_k"] * STEP_SCALE), round(capture["step_v"] * STEP_SCALE),
                            round(capture["tailstep"] * STEP_SCALE)], dtype=torch.int64)
     ratio = float(header[2]) / STEP_SCALE
@@ -129,7 +146,7 @@ def arm_steps(kind, capture, fitted=None):
 
 def steps_from_archive(archive, capture):
     """Decode-side twin of arm_steps: rebuild both step forms from the serialized fields."""
-    L, H, d = len(capture["K_sel"]), capture["heads"], capture["dim"]
+    L, H, d = len(capture["X_sel"]), capture["heads"], capture["dim"]
     header = archive["steps"]
     ratio = float(header[2]) / STEP_SCALE
     if "b_steps" in archive:
@@ -156,19 +173,21 @@ def steps_from_archive(archive, capture):
 def _layer_stream(capture, assets, l, j, steps, want="encode"):
     """Per (layer, kind): coded-domain matrices + per-row-class coded masks and table ids.
 
-    Returns per head h: dict(y [R, d] float32, q int16, cmask [R, d] bool, grp [R, d] uint8,
-    step_mat [R, d] float32, pos [R] long).  `want='decode'` leaves q as None and y as zeros:
-    the caller scatters decoded symbols into q before reconstruction.  The symbol order is
-    v10's own: cmask.nonzero() row-major inside a head, heads in span order.
+    The coded domain starts from the capture's X fields - the parent-encoder normalized
+    float32 coefficients BEFORE the KLT - so `y = X @ basis` is the mother's own `y`, not a
+    re-normalization through the archival fp16 constants.  Returns per head h: dict(y [R, d]
+    float32, q int16, cmask [R, d] bool, grp [R, d] uint8, step_mat [R, d] float32, pos [R]
+    long).  `want='decode'` leaves q as None: the caller scatters decoded symbols into q
+    before reconstruction.  The symbol order is v10's own: cmask.nonzero() row-major inside
+    a head, heads in span order.
     """
-    L = len(capture["K_sel"])
+    L = len(capture["X_sel"])
     body, tail = (steps["matrix"], steps["matrix_tail"]) if j == 0 else \
         (steps["v_matrix"], steps["v_matrix_tail"])
     body_v, tail_v = (steps["values"], steps["values_tail"]) if j == 0 else \
         (steps["v_values"], steps["v_values_tail"])
-    mu, s = capture["mu"][l, j].float(), capture["s"][l, j].float()
     basis, var = assets["basis"][l, j], assets["var"][l, j]
-    raw = (capture["K_sel"] if j == 0 else capture["V_dec"])[l].float()
+    X = (capture["X_sel"] if j == 0 else capture["X_sel_v"])[l]
     rows, head = capture["rows"][l], capture["head"][l]
     out = []
     off = 0
@@ -181,8 +200,7 @@ def _layer_stream(capture, assets, l, j, steps, want="encode"):
                             grp=torch.zeros(0, capture["dim"], dtype=torch.uint8),
                             step_mat=torch.zeros(0, capture["dim"]), pos=rows[a:b].long()))
             continue
-        x = (raw[a:b] - mu[h]) / s[h]
-        y = x @ basis[h]
+        y = X[a:b] @ basis[h]
         spread = var[h].double().clamp_min(1e-24).sqrt()  # v10's _groups takes variances, ours spreads
         coded_b, grp_b = group_index(spread, body_v[l, h])
         coded_t, grp_t = group_index(spread, tail_v[l, h])
@@ -211,7 +229,7 @@ def encode_arm(capture, steps, kinds=("k",), assets=None):
     validate_capture(capture)
     assets = _assets_of(capture, assets)
     syms, grps = [], []
-    for l in range(len(capture["K_sel"])):  # v10's stream order: layer-major, K then V per layer
+    for l in range(len(capture["X_sel"])):  # v10's stream order: layer-major, K then V per layer
         for j, kindname in enumerate(kinds):
             base = NGRP_PER_KIND * j
             for hb in _layer_stream(capture, assets, l, j, steps, want="encode"):
@@ -222,7 +240,7 @@ def encode_arm(capture, steps, kinds=("k",), assets=None):
     rans = tcoder.encode(torch.cat(syms) if syms else torch.zeros(0, dtype=torch.int16),
                          torch.cat(grps) if grps else torch.zeros(0, dtype=torch.uint8),
                          NGRP_PER_KIND * len(kinds)) if syms else None
-    L, H, d, n = len(capture["K_sel"]), capture["heads"], capture["dim"], capture["n"]
+    L, H, d, n = len(capture["X_sel"]), capture["heads"], capture["dim"], capture["n"]
     common = dict(gate_schema=SCHEMA, arm=steps["kind"], rans=rans, steps=steps["header"],
                   mask=pack_mask(capture["mask"].reshape(L * H, n - capture["nsink"])),
                   layers=L, heads=H, dim=d, n=n, nsink=capture["nsink"], ntail=capture["ntail"],
@@ -253,11 +271,11 @@ def decode_arm(archive, capture, assets=None, check=False):
     kinds = (0, 1) if "sink" in archive else (0,)
     streams = {}
     total_syms = 0
-    for l in range(len(capture["K_sel"])):
+    for l in range(len(capture["X_sel"])):
         for j in kinds:
             streams[j, l] = _layer_stream(capture, assets, l, j, steps, want="decode")
             total_syms += int(sum(int(hb["cmask"].sum()) for hb in streams[j, l]))
-    grps = [hb["grp"][hb["cmask"]] + NGRP_PER_KIND * j for l in range(len(capture["K_sel"]))
+    grps = [hb["grp"][hb["cmask"]] + NGRP_PER_KIND * j for l in range(len(capture["X_sel"]))
             for j in kinds for hb in streams[j, l]]
     grps = torch.cat(grps) if grps else torch.zeros(0, dtype=torch.uint8)
     if archive["rans"] is None:
@@ -272,11 +290,16 @@ def decode_arm(archive, capture, assets=None, check=False):
     hm = hadamard(d).to(dev)
     nsink = capture["nsink"]
     out = dict(K=[], V=[] if len(kinds) == 2 else None, valid=[])
-    for l in range(len(capture["K_sel"])):
+    for l in range(len(capture["X_sel"])):
         KV = {0: torch.zeros(capture["heads"], n, d), 1: torch.zeros(capture["heads"], n, d)}
         for j in kinds:
             if len(kinds) == 2:
                 sink = archive["sink"]["k" if j == 0 else "v"][l]
+            elif j == 0 and "sink_k" in archive:
+                sink = archive["sink_k"][l]  # the gate's K-only archive carries its own sink stream
+            else:
+                sink = None
+            if sink is not None:
                 KV[j][:, :nsink] = (sink_dequant(sink, d, dev) @ hm.T).view(nsink, capture["heads"], d) \
                     .permute(1, 0, 2)
             mu, s = capture["mu"][l, j].float(), capture["s"][l, j].float()
@@ -316,7 +339,7 @@ def rebuild_v(capture, assets=None):
     nsink = capture["nsink"]
     hm = hadamard(d).to(dev)
     out = []
-    for l in range(len(capture["K_sel"])):
+    for l in range(len(capture["X_sel"])):
         V = torch.zeros(capture["heads"], n, d)
         V[:, :nsink] = (sink_dequant(capture["sink_v"][l], d, dev) @ hm.T) \
             .view(nsink, capture["heads"], d).permute(1, 0, 2)
@@ -351,6 +374,58 @@ def extract_parent_v(decompressed, counts, nsink):
     return out
 
 
+def freeze_capture_from_parent(kv, obj, decompressed, sigma_q, ids, digest, index, split,
+                               cont=128, step_k=1.6, step_v=1.5, tailstep=0.5,
+                               keep=0.20):
+    """Build the schema-2 capture from the parent's real compress/decompress outputs.
+
+    The normalized X fields are computed with v10's OWN ops, in the same order and dtype,
+    on the same device as the mother's compression: `raw = K[0].float().transpose(0, 1)`,
+    inverse rope with `rope_cos_sin(n, d, dev)`, then float32 `mu = raw[nsink:].mean(0)` and
+    `s = (raw[nsink:] - mu).pow(2).mean((0, 2)).sqrt().clamp_min(1e-6)` over ALL non-sink
+    rows - the encoder's full-precision constants, NOT the archival fp16 pair.  Because these
+    are deterministic pure functions of the same tensors on the same device, X is bit-equal
+    to the parent's internal normalized rows; the end-to-end regression test proves it by
+    reproducing the real compress->decompress cache bit-exactly through the capture.
+    `mu`/`s` stored here are the obj's fp16 ARCHIVAL constants (decoder-side only).
+    `K_raw_diag` keeps the raw RoPE-removed selected rows, bf16, for diagnostics only.
+    """
+    import v10
+    L, H = obj["layers"], obj["heads"]
+    d, n, nsink, ntail = obj["dim"], obj["n"], obj["nsink"], obj["ntail"]
+    nbody = n - nsink
+    dev = kv[0][0].device
+    mask = v10._decode_mask2(obj["mask"], L * H, nbody, ntail).view(L, H, nbody)
+    counts = [mask[l].sum(1).long() for l in range(L)]
+    V_dec = extract_parent_v(decompressed, counts, nsink)
+    cos, sin = v10.rope_cos_sin(n, d, dev)
+    X_sel, X_sel_v, K_raw_diag, rows_l, head_l = [], [], [], [], []
+    for l in range(L):
+        raw = [kv[l][0][0].float().transpose(0, 1), kv[l][1][0].float().transpose(0, 1)]
+        raw[0] = v10.rope(raw[0], cos, sin, inverse=True)  # the mother's own de-rotation
+        head, rows = mask[l].nonzero(as_tuple=True)  # nonzero of [H, nbody]: (head, position)
+        Xl = []
+        for j in (0, 1):
+            mu = raw[j][nsink:].mean(0)  # float32, over ALL non-sink rows - encoder side
+            s = (raw[j][nsink:] - mu).pow(2).mean((0, 2)).sqrt().clamp_min(1e-6)
+            Xl.append(((raw[j][nsink:] - mu) / s[None, :, None]).cpu())
+        X_sel.append(Xl[0][rows.long(), head.long()].contiguous())
+        X_sel_v.append(Xl[1][rows.long(), head.long()].contiguous())
+        K_raw_diag.append(raw[0][nsink:][rows.long(), head.long()].cpu().bfloat16())
+        rows_l.append(rows.int().cpu())
+        head_l.append(head.short().cpu())
+    return dict(schema=SCHEMA, kind="r3b-capture", split=split, index=index,
+                heads=H, dim=d, n=n, nsink=nsink, ntail=ntail, keep=keep,
+                step_k=step_k, step_v=step_v, tailstep=tailstep,
+                X_sel=X_sel, X_sel_v=X_sel_v, K_raw_diag=K_raw_diag, V_dec=V_dec,
+                rows=rows_l, head=head_l, counts=[c.cpu() for c in counts],
+                mask=mask.cpu(), mu=obj["mu"], s=obj["s"],
+                sink_k=list(obj["sink"]["k"]), sink_v=list(obj["sink"]["v"]),
+                sigma_q=sigma_q, ids=torch.tensor(list(ids), dtype=torch.long),
+                cont=cont, ids_sha256=digest,
+                source="built by freeze_capture_from_parent (parent compress/decompress outputs)")
+
+
 def kl_per_position(lp_ref, lp_comp):
     """KL(reference || compressed) at each continuation position (pure, reusable, tested)."""
     p = lp_ref.softmax(-1)
@@ -380,7 +455,7 @@ def _fit_tables(fits, assets, grid):
     """
     tables = []
     for cap in fits:
-        L, H, d = len(cap["K_sel"]), cap["heads"], cap["dim"]
+        L, H, d = len(cap["X_sel"]), cap["heads"], cap["dim"]
         dist = torch.zeros(L, H, d, len(grid))
         rate = torch.zeros(L, H, d, len(grid))
         for l in range(L):
@@ -392,8 +467,7 @@ def _fit_tables(fits, assets, grid):
                     continue
                 t = min(cap["ntail"], Rh)
                 body_n = Rh - t
-                x = (cap["K_sel"][l][sel].float() - cap["mu"][l, 0, h]) / cap["s"][l, 0, h]
-                y = x @ assets["basis"][l, 0, h]
+                y = cap["X_sel"][l][sel] @ assets["basis"][l, 0, h]
                 v = assets["var"][l, 0, h].double().clamp_min(1e-24).sqrt()
                 # position-rotated proxy weight, exactly r3's construction on these rows;
                 # rows are body-relative, RoPE angles need the absolute position
@@ -532,7 +606,7 @@ def v10_decompress_equivalence(archive, capture, assets=None):
     bare.rownorm = False
     bare.log = None
     bare.seen = {}
-    bare.q = torch.zeros(len(capture["K_sel"]), 2, capture["heads"], capture["dim"], capture["dim"],
+    bare.q = torch.zeros(len(capture["X_sel"]), 2, capture["heads"], capture["dim"], capture["dim"],
                          dtype=torch.int8)
     bare.var = assets["var"]
     bare._on = dev

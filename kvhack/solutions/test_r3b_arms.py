@@ -35,11 +35,25 @@ def synth_assets(seed=0):
     return dict(basis=basis, var=var)
 
 
+def write_synthetic_assets(path, layers=L, heads=H, dim=D, hidden=16, seed=0):
+    """A minimal VALID parent assets.pt (v10.load_assets contract) for model-free tests."""
+    gen = torch.Generator().manual_seed(seed)
+    l, h, d = layers, heads, dim
+    a = dict(
+        w=torch.randn(l, h, hidden, generator=gen).float(), b=torch.randn(l, h, generator=gen).float(),
+        unit="head", mult=None, pred=None,
+        q=torch.randint(-127, 127, (l, 2, h, d, d), generator=gen, dtype=torch.int8),
+        scale=torch.rand(l, 2, h, d, generator=gen).float() + 0.5,
+        var=torch.rand(l, 2, h, d, generator=gen).float() + 0.5)
+    torch.save(a, path)
+    return a
+
+
 def synth_capture(seed=0, n=60, l=L, assets=None, ragged=None):
     gen = torch.Generator().manual_seed(seed)
     assets = assets or synth_assets(seed + 100)
     ragged = ragged or (0,) * H
-    K_sel, V_dec, rows_l, head_l, counts_l, mask_l = [], [], [], [], [], []
+    X_sel, X_sel_v, K_raw_diag, V_dec, rows_l, head_l, counts_l, mask_l = [], [], [], [], [], [], [], []
     mu, s, sink_k, sink_v, sig = [], [], [], [], []
     nbody = n - NSINK
     for li in range(l):
@@ -52,25 +66,34 @@ def synth_capture(seed=0, n=60, l=L, assets=None, ragged=None):
         head, rows = mask.nonzero(as_tuple=True)  # nonzero of [H, nbody]: (head, position)
         counts = mask.sum(1)
         R = int(counts.sum())
-        K_sel.append((torch.randn(R, D, generator=gen) * 2).bfloat16())
+        # synthetic raw caches; the parent-encoder normalization is v10's own float32 formula
+        rawK = torch.randn(n, H, D, generator=gen) * 2
+        rawV = torch.randn(n, H, D, generator=gen) * 2
+        muk, sk = rawK[NSINK:].mean(0), (rawK[NSINK:] - rawK[NSINK:].mean(0)).pow(2).mean((0, 2)).sqrt().clamp_min(1e-6)
+        xk = (rawK[NSINK:] - muk) / sk[None, :, None]
+        muv, sv = rawV[NSINK:].mean(0), (rawV[NSINK:] - rawV[NSINK:].mean(0)).pow(2).mean((0, 2)).sqrt().clamp_min(1e-6)
+        xv = (rawV[NSINK:] - muv) / sv[None, :, None]
+        X_sel.append(xk[rows, head].contiguous())
+        X_sel_v.append(xv[rows, head].contiguous())
+        K_raw_diag.append(rawK[NSINK:][rows, head].bfloat16())
         V_dec.append((torch.randn(R, D, generator=gen) * 2).bfloat16())
         rows_l.append(rows.int())
         head_l.append(head.short())
         counts_l.append(counts.long())
         mask_l.append(mask)
-        mu.append(torch.stack([torch.randn(H, D, generator=gen), torch.randn(H, D, generator=gen)]).half())
-        s.append(torch.stack([torch.rand(H, generator=gen) + 0.5,
-                              torch.rand(H, generator=gen) + 0.5]).half())
-        sk = torch.randn(NSINK * H, D, generator=gen)
-        sv = torch.randn(NSINK * H, D, generator=gen)
-        sink_k.append(g.sink_quant(sk @ g.hadamard(D)))
-        sink_v.append(g.sink_quant(sv @ g.hadamard(D)))
+        mu.append(torch.stack([muk.half(), muv.half()]))
+        s.append(torch.stack([sk.half(), sv.half()]))
+        skq = torch.randn(NSINK * H, D, generator=gen)
+        svq = torch.randn(NSINK * H, D, generator=gen)
+        sink_k.append(g.sink_quant(skq @ g.hadamard(D)))
+        sink_v.append(g.sink_quant(svq @ g.hadamard(D)))
         a = torch.randn(D, D, generator=gen)
         sig.append(torch.stack([(a @ a.T / (D * D)).float() for _ in range(H)]))
-    return dict(schema=1, kind="r3b-capture", split="fit", index=0, heads=H, dim=D,
+    return dict(schema=2, kind="r3b-capture", split="fit", index=0, heads=H, dim=D,
                 n=n, nsink=NSINK, ntail=min(NTAIL, n - NSINK), keep=KEEP,
                 step_k=STEP_K, step_v=STEP_V, tailstep=TAILSTEP,
-                K_sel=K_sel, V_dec=V_dec, rows=rows_l, head=head_l, counts=counts_l,
+                X_sel=X_sel, X_sel_v=X_sel_v, K_raw_diag=K_raw_diag, V_dec=V_dec,
+                rows=rows_l, head=head_l, counts=counts_l,
                 mask=torch.stack(mask_l), mu=torch.stack(mu), s=torch.stack(s),
                 sink_k=sink_k, sink_v=sink_v, sigma_q=torch.stack(sig),
                 ids=torch.randint(1000, 5000, (n + 128,), generator=gen),
@@ -82,8 +105,8 @@ def rebuild_layer(cap, l):
     old_head = cap["head"][l]
     sel = old_head != 2  # drop head 2's rows from every block, keep the others' order
     cap["counts"][l] = cap["mask"][l].sum(1).long()
-    cap["K_sel"][l] = cap["K_sel"][l][sel].clone()
-    cap["V_dec"][l] = cap["V_dec"][l][sel].clone()
+    for key in ("X_sel", "X_sel_v", "K_raw_diag", "V_dec"):
+        cap[key][l] = cap[key][l][sel].clone()
     cap["rows"][l] = cap["rows"][l][sel].int().clone()
     cap["head"][l] = old_head[sel].short().clone()
 
@@ -278,6 +301,62 @@ class TestV10Equivalence(unittest.TestCase):
             self.assertTrue(torch.equal(mine["K"][l], theirs[l][0]))
             self.assertTrue(torch.equal(mine["V"][l], theirs[l][1]))
             self.assertTrue(torch.equal(mine["valid"][l], theirs[l][2]))
+
+
+class TestParentEndToEnd(unittest.TestCase):
+    """The encoder-fidelity regression: genuine v10 compress on a model-free parent instance,
+    then arm A through the captured schema, compared bit-exactly to the real decompress."""
+
+    def test_arm_a_reproduces_real_parent_compress_decompress(self):
+        if v10 is None:
+            self.skipTest("v10 not importable")
+        import os as _os
+        import tempfile
+        gen = torch.Generator().manual_seed(21)
+        l, h, d, n = L, H, D, 60
+        # synthetic raw caches: exactly the tensors a prefill would hand compress()
+        kv = [(torch.randn(1, h, n, d, generator=gen), torch.randn(1, h, n, d, generator=gen))
+              for _ in range(l)]
+        with tempfile.TemporaryDirectory() as td:
+            assets_path = Path(td) / "assets.pt"
+            write_synthetic_assets(assets_path, layers=l, heads=h, dim=d, hidden=16, seed=5)
+            old = dict(_os.environ)
+            try:
+                _os.environ.update(dict(KVH_ASSETS=str(assets_path), KVH_SCORE="kvzap",
+                                        KVH_KEEP="0.2", KVH_STEP_K="1.6", KVH_STEP_V="1.5",
+                                        KVH_TAILSTEP="0.5", KVH_RND="0.5", KVH_PRED="0"))
+                comp = v10.KVCompressor(None, None)  # the REAL parent constructor, env-driven
+                comp.seen = {li: torch.rand(h, n, generator=gen) for li in range(l)}  # kvzap scores
+                obj = comp.compress(kv, [], {"input_ids": None, "context_length": n,
+                                             "query_window": 1})
+                real = comp.decompress(obj)
+            finally:
+                _os.environ.clear()
+                _os.environ.update(old)
+            self.assertEqual(len(real), l)
+            gate_assets = dict(basis=comp._B, var=comp._V)  # the tensors the parent itself used
+            sig = torch.zeros(l, h, d, d)
+            ids = torch.randint(1000, 5000, (n + 128,), generator=gen).tolist()
+            cap = g.freeze_capture_from_parent(kv, obj, real, sig, ids, "0" * 64, 4, "kill")
+            g.validate_capture(cap)  # schema 2: X fields float32, mu/s fp16 archival
+            arch = g.encode_arm(cap, g.arm_steps("A", cap, None), kinds=("k",),
+                                assets=gate_assets)
+            dec = g.decode_arm(arch, cap, assets=gate_assets, check=True)
+            vd = g.extract_parent_v(real, [c.clone() for c in cap["counts"]], cap["nsink"])
+            for li in range(l):
+                # the captured-schema arm A reproduces the real parent's decoded cache exactly
+                self.assertTrue(torch.equal(dec["K"][li], real[li][0]), f"layer {li} K differs")
+                self.assertTrue(torch.equal(dec["valid"][li], real[li][2]),
+                                f"layer {li} validity differs")
+                # the frozen V is the parent-decoded V, and it is not the raw cache V
+                self.assertTrue(torch.equal(vd[li].float(), cap["V_dec"][li].float()))
+                head_h, rows_h = cap["mask"][li].nonzero(as_tuple=True)  # (head, position)
+                pos = (cap["nsink"] + rows_h).long()
+                self.assertFalse(torch.equal(
+                    cap["V_dec"][li].float(), kv[li][1][0][head_h.long(), pos.long()].float()))
+            # the diagnostic field keeps the raw (RoPE-removed) rows, never used by the encoder
+            src = Path(g.__file__).read_text()
+            self.assertNotIn('capture["K_raw_diag"]', src.replace("K_raw_diag, diagnostics only", ""))
 
 
 if __name__ == "__main__":

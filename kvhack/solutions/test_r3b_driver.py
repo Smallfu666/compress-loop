@@ -160,5 +160,60 @@ class TestLoadBoundaries(unittest.TestCase):
         self.assertGreater(res["target_bytes"], 0)
 
 
+class TestRuntimeOrder(unittest.TestCase):
+    """The registration/order contract: protocol env -> harness import (registers kvh) ->
+    from_pretrained(attn_implementation='kvh'); bind_assets_env before anything else."""
+
+    def test_harness_imports_before_the_model_is_constructed(self):
+        import ast
+        import inspect
+        src = inspect.getsource(drv.load_model_and_harness)
+        tree = ast.parse(src)
+        imports = [node.lineno for node in ast.walk(tree)
+                   if isinstance(node, ast.Import)
+                   and any(alias.name == 'harness' for alias in node.names)]
+        calls = [node.lineno for node in ast.walk(tree)
+                 if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == 'from_pretrained']
+        self.assertTrue(imports and calls)
+        pin = src.index("os.environ.update(PROTOCOL_ENV)")
+        harness_at = src.index("import harness")
+        self.assertLess(pin, harness_at, "the protocol env must be pinned before harness import")
+        self.assertLess(min(imports), min(calls),
+                        "harness.py registers kvh and must run before the model-construction call; "
+                        "matching its mention in a docstring is not enough")
+        self.assertIn('"kvh" if need_harness', src)
+
+    def test_bind_assets_precedes_model_and_compressor_in_capture(self):
+        import inspect
+        src = inspect.getsource(drv.stage_capture)
+        bind = src.index("bind_assets_env(")
+        model = src.index("load_model_and_harness(")
+        comp = src.index("v10.KVCompressor(")
+        self.assertLess(bind, model, "--assets must be bound before the model loads")
+        self.assertLess(bind, comp, "--assets must be bound before the parent constructor")
+
+    def test_harness_actually_registers_kvh_when_importable(self):
+        try:
+            import transformers  # noqa: F401
+            import pyarrow  # noqa: F401  harness imports both at module scope
+        except Exception:
+            self.skipTest("harness dependencies (transformers/pyarrow) not installed here; "
+                          "the real registration check runs on the controller's H200 job")
+        import os as _os
+        old = dict(_os.environ)
+        try:
+            _os.environ.update(drv.PROTOCOL_ENV)
+            sys.path.insert(0, str(Path(drv.SOL).parent))
+            import harness  # registers kvh with AttentionInterface at import time
+            from transformers.modeling_utils import AttentionInterface
+            self.assertIn("kvh", AttentionInterface)
+            self.assertEqual(_os.environ.get("KVH_MASKMODE"), "normal")
+        finally:
+            _os.environ.clear()
+            _os.environ.update(old)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

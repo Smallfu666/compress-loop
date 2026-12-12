@@ -65,6 +65,10 @@ PARENT_ENV = dict(KVH_SCORE="kvzap", KVH_KEEP=str(KEEP), KVH_STEP_K=str(STEP_K),
                   KVH_STEP_V=str(STEP_V), KVH_TAILSTEP=str(TAILSTEP), KVH_RND="0.5",
                   KVH_TIERS="", KVH_ROWNORM="0", KVH_NORM_K="0", KVH_NORM_V="0",
                   KVH_SHRINK="0", KVH_PRED="0", KVH_PACK2="0")
+# Pinned BEFORE harness.py is imported (it reads KVH_MASKMODE at module import for its
+# PROTOCOL tag) and before any model is built: no ambient alternate mask or experiment is
+# inherited, and the kvh attention the model is constructed with is already registered.
+PROTOCOL_ENV = dict(KVH_MASKMODE="normal", KVH_CTX_PASSES="1")
 
 SU_PER_GPU_MIN = 1.0  # H200: 60 SU per GPU-hour, so one GPU-minute is one SU
 # Timing assumptions for the SU estimate (stated, not measured here):
@@ -128,19 +132,28 @@ def bind_assets_env(path, want_sha=None):
 
 
 def load_model_and_harness(args, need_harness):
+    """Order matters and is pinned here: protocol env -> harness import -> model build.
+
+    harness.py is what registers the `kvh` attention with transformers' AttentionInterface,
+    so it MUST be imported before `from_pretrained(..., attn_implementation="kvh")` can
+    resolve it; and harness reads KVH_MASKMODE at module import, so the protocol is pinned
+    first.  bind_assets_env has already run (stage_capture binds before anything here), so
+    the parent's asset lineage is fixed before its constructor ever loads assets.
+    """
     check_env(need_model=True)
     import torch
+    harness = None
+    if need_harness:
+        os.environ.update(PROTOCOL_ENV)
+        sys.path.insert(0, str(SOL.parent))  # harness.py lives in kvhack/
+        import harness  # noqa: F401  registers kvh BEFORE the model is constructed
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
     impl = "kvh" if need_harness else "sdpa"
     model = AutoModelForCausalLM.from_pretrained(
         args.model, revision=args.revision, dtype=torch.bfloat16, device_map="cuda",
         attn_implementation=impl).eval()
-    if need_harness:
-        sys.path.insert(0, str(SOL.parent))  # harness.py lives in kvhack/
-        import harness  # registers the kvh attention the parent's decode semantics use
-        return model, tok, harness
-    return model, tok, None
+    return model, tok, harness
 
 
 # ------------------------------------------------------------------ frozen public loader
@@ -182,12 +195,14 @@ def ids_digest(ids):
     return hashlib.sha256(torch.tensor([list(ids)], dtype=torch.int32).numpy().tobytes()).hexdigest()
 
 
-def load_capture_verified(entry, want_split):
+def load_capture_verified(entry, want_split, device="cpu"):
     """Fail closed at every load boundary: manifest completeness, file sha256, ids digest.
 
     Trusts no path alone: the entry must be complete, the capture file must hash to the
     manifest's recorded sha256, the schema must validate, and the ids inside must reproduce
-    the recorded digest and split/index.
+    the recorded digest and split/index.  Loads onto `device`: for the bit-exact encoder
+    fidelity claim the arms must run on the SAME device as the parent's compress (cuda in the
+    one-job `--stage run` flow; the CPU regression test mirrors this on cpu).
     """
     import torch
     for key in ("index", "split", "path", "sha256", "ids_sha256", "tokens"):
@@ -200,7 +215,7 @@ def load_capture_verified(entry, want_split):
     if got != entry["sha256"]:
         raise SystemExit(f"capture {entry['index']} is {got}, the manifest recorded "
                          f"{entry['sha256']}: stale or tampered capture")
-    cap = torch.load(entry["path"], map_location="cpu", weights_only=True)
+    cap = torch.load(entry["path"], map_location=device, weights_only=True)
     arms.validate_capture(cap)
     if ids_digest(cap["ids"].tolist()) != entry["ids_sha256"]:
         raise SystemExit(f"capture {entry['index']}: token ids do not reproduce the recorded "
@@ -281,7 +296,9 @@ def stage_capture(args):
             sig = torch.stack([(sigma[i][0] / (scale_t[i] * (model.config.num_attention_heads
                                                              // H) * d * d)).float().cpu()
                                for i in range(len(kv))])
-            cap = freeze_capture(obj, dec, kv, sig, ctx_ids, cont_ids, digest, idx)
+            cap = arms.freeze_capture_from_parent(
+                kv, obj, dec, sig, list(ctx_ids) + list(cont_ids), digest, idx,
+                "fit" if idx < N_FIT else "kill", cont=CONT)
             path = outdir / f"capture-{idx:02d}.pt"
             torch.save(cap, path)
             manifest.append(dict(index=idx, split="fit" if idx < N_FIT else "kill",
@@ -303,56 +320,19 @@ def comp_q_heads(model):
                                      or cfg.hidden_size // cfg.num_attention_heads)
 
 
-def freeze_capture(obj, decompressed, kv, sig, ctx_ids, cont_ids, digest, idx):
-    """The schema-1 capture: the parent's actual selection and constants.
-
-    K rows are raw post-RoPE cache rows, de-rotated with v10's own inverse rope (mu/s live in
-    that domain).  V rows are the PARENT-DECODED V from `comp.decompress(obj)` - not raw V -
-    extracted per head from the parent's compacted cache in the same head-major ascending
-    order as mask[l].nonzero(), at the parent's bf16 output precision.
-    """
-    import torch
-    import v10
-    L, H = obj["layers"], obj["heads"]
-    d, n, nsink, ntail = obj["dim"], obj["n"], obj["nsink"], obj["ntail"]
-    nbody = n - nsink
-    mask = v10._decode_mask2(obj["mask"], L * H, nbody, ntail).view(L, H, nbody)
-    counts = [mask[l].sum(1).long() for l in range(L)]
-    V_dec = arms.extract_parent_v(decompressed, counts, nsink)
-    cos, sin = v10.rope_cos_sin(n, d, "cpu")
-    K_sel, rows_l, head_l = [], [], []
-    for l in range(L):
-        Kp = kv[l][0][0].float().cpu()  # [H, n, d] post-RoPE
-        rows, head = mask[l].nonzero(as_tuple=True)
-        pos = (nsink + rows).long()  # absolute token positions of the selected rows
-        # v10's own de-rotation on the selected rows (mu/s live in this domain)
-        kr = v10.rope(Kp[head.long(), pos], cos[pos, 0], sin[pos, 0], inverse=True)
-        K_sel.append(kr.bfloat16())
-        rows_l.append(rows.int())
-        head_l.append(head.short())
-    return dict(schema=1, kind="r3b-capture", split="fit" if idx < N_FIT else "kill", index=idx,
-                heads=H, dim=d, n=n, nsink=nsink, ntail=ntail, keep=KEEP,
-                step_k=STEP_K, step_v=STEP_V, tailstep=TAILSTEP,
-                K_sel=K_sel, V_dec=V_dec, rows=rows_l, head=head_l, counts=counts,
-                mask=mask, mu=obj["mu"], s=obj["s"],
-                sink_k=list(obj["sink"]["k"]), sink_v=list(obj["sink"]["v"]),
-                sigma_q=sig, ids=torch.tensor(list(ctx_ids) + list(cont_ids), dtype=torch.long),
-                cont=CONT, ids_sha256=digest,
-                source=f"public WikiText train, {DATA_FILE} @ {DATA_REVISION}")
-
-
 # ------------------------------------------------------------------ fit stage (CPU)
 
 
 def stage_fit(args):
     import torch
+    dev = torch.device(getattr(args, "device", "cpu"))
     capdir = Path(args.captures)
     meta = json.loads((capdir / "captures.json").read_text())
     if len(meta["captures"]) < N_FIT:
         raise SystemExit(f"the manifest holds {len(meta['captures'])} captures, {N_FIT} FIT "
                          "captures are required")
-    fits = [load_capture_verified(entry, "fit") for entry in meta["captures"][:N_FIT]]
-    assets = torch.load(str(capdir / "parent-assets.pt"), map_location="cpu",
+    fits = [load_capture_verified(entry, "fit", dev) for entry in meta["captures"][:N_FIT]]
+    assets = torch.load(str(capdir / "parent-assets.pt"), map_location=dev,
                         weights_only=True)
     grid = tuple(2.0 ** x for x in [-3 + 6 * i / 39 for i in range(40)])
     t0 = time.monotonic()
@@ -391,45 +371,51 @@ def payload_within(ratios, tol=0.005):
 
 def stage_kill(args):
     import torch
-    model, tok, harness = load_model_and_harness(args, need_harness=True)
-    capdir = Path(args.captures)
-    meta = json.loads((capdir / "captures.json").read_text())
-    fitted = torch.load(args.fitted, map_location="cpu", weights_only=True)
-    if fitted.get("failed", True):
-        raise SystemExit(f"{args.fitted} is a failed or unmarked fit artifact: the kill stage "
-                         "refuses to score with it")
-    assets = torch.load(str(capdir / "parent-assets.pt"), map_location="cpu",
-                        weights_only=True)
-    results = []
-    stopped = None
-    for entry in meta["captures"][N_FIT:]:
-        cap = load_capture_verified(entry, "kill")
-        archs, decoded, v_rows = {}, {}, arms.rebuild_v(cap)
-        for arm, st in (("A", arms.arm_steps("A", cap, None)),
-                        ("H", arms.arm_steps("H", cap, fitted["H"]["h_steps"].float())),
-                        ("B", arms.arm_steps("B", cap, fitted["B"]["b_steps"].float()))):
-            archs[arm] = arms.encode_arm(cap, st, kinds=("k",), assets=assets)
-            decoded[arm] = arms.decode_arm(archs[arm], cap, assets=assets, check=True)
-        ratios = arms.compare_arms(archs, cap)["payload_ratios"]
-        if not payload_within(ratios):
-            # stop at the FIRST violation: pass/fail needs all eight valid segments, so no
-            # further KILL budget is spent once the criterion is impossible
-            results.append(dict(index=entry["index"], status="payload_violation",
-                                ratios=ratios))
+    old_env = dict(os.environ)
+    try:
+        model, tok, harness = load_model_and_harness(args, need_harness=True)
+        dev = torch.device(getattr(args, "device", "cuda"))
+        capdir = Path(args.captures)
+        meta = json.loads((capdir / "captures.json").read_text())
+        fitted = torch.load(args.fitted, map_location="cpu", weights_only=True)
+        if fitted.get("failed", True):
+            raise SystemExit(f"{args.fitted} is a failed or unmarked fit artifact: the kill "
+                             "stage refuses to score with it")
+        assets = torch.load(str(capdir / "parent-assets.pt"), map_location=dev,
+                            weights_only=True)
+        results = []
+        stopped = None
+        for entry in meta["captures"][N_FIT:]:
+            cap = load_capture_verified(entry, "kill", dev)
+            archs, decoded, v_rows = {}, {}, arms.rebuild_v(cap)
+            for arm, st in (("A", arms.arm_steps("A", cap, None)),
+                            ("H", arms.arm_steps("H", cap, fitted["H"]["h_steps"].float())),
+                            ("B", arms.arm_steps("B", cap, fitted["B"]["b_steps"].float()))):
+                archs[arm] = arms.encode_arm(cap, st, kinds=("k",), assets=assets)
+                decoded[arm] = arms.decode_arm(archs[arm], cap, assets=assets, check=True)
+            ratios = arms.compare_arms(archs, cap)["payload_ratios"]
+            if not payload_within(ratios):
+                # stop at the FIRST violation: pass/fail needs all eight valid segments, so
+                # no further KILL budget is spent once the criterion is impossible
+                results.append(dict(index=entry["index"], status="payload_violation",
+                                    ratios=ratios))
+                print(json.dumps(results[-1]), flush=True)
+                stopped = entry["index"]
+                break
+            lp_ref = reference_logps(model, harness, cap["ids"].tolist())  # once per segment
+            kls = {arm: compressed_kl(model, harness, lp_ref, decoded[arm], v_rows,
+                                      cap["ids"].tolist()) for arm in ("A", "H", "B")}
+            results.append(dict(index=entry["index"], status="ok", ratios=ratios,
+                                kl={k: v["kl"] for k, v in kls.items()},
+                                kl_sum={k: v["kl_sum"] for k, v in kls.items()},
+                                bytes={k: v["bytes"] for k, v in archs.items()}))
             print(json.dumps(results[-1]), flush=True)
-            stopped = entry["index"]
-            break
-        lp_ref = reference_logps(model, harness, cap["ids"].tolist())  # once per segment
-        kls = {arm: compressed_kl(model, harness, lp_ref, decoded[arm], v_rows,
-                                  cap["ids"].tolist()) for arm in ("A", "H", "B")}
-        results.append(dict(index=entry["index"], status="ok", ratios=ratios,
-                            kl={k: v["kl"] for k, v in kls.items()},
-                            kl_sum={k: v["kl_sum"] for k, v in kls.items()},
-                            bytes={k: v["bytes"] for k, v in archs.items()}))
-        print(json.dumps(results[-1]), flush=True)
-    report = decide(results, stopped)
-    Path(args.out).write_text(json.dumps(report, indent=2))
-    print(json.dumps(report["decision"], indent=2))
+        report = decide(results, stopped)
+        Path(args.out).write_text(json.dumps(report, indent=2))
+        print(json.dumps(report["decision"], indent=2))
+    finally:
+        os.environ.clear()
+        os.environ.update(old_env)
 
 
 def prefill_cache(model, harness, ctx_ids):
@@ -590,10 +576,13 @@ def main(argv=None):
     ap.add_argument("--out", default="r3b-out", help="output directory (capture/run) or file")
     ap.add_argument("--captures", default="", help="capture directory (fit/kill)")
     ap.add_argument("--fitted", default="", help="fitted.pt from the fit stage (kill)")
+    ap.add_argument("--device", default="cpu",
+                    help="tensor device for the arm encode/decode (must match the parent "
+                         "compress device for bit-exact fidelity; --stage run uses cuda)")
     a = ap.parse_args(argv)
     if a.stage == "run":
         stage_capture(a)
-        a.captures, a.out = a.out, str(Path(a.out) / "fitted.pt")
+        a.captures, a.out, a.device = a.out, str(Path(a.out) / "fitted.pt"), "cuda"
         stage_fit(a)
         a.fitted = a.out
         a.out = str(Path(a.captures) / "kill-report.json")
