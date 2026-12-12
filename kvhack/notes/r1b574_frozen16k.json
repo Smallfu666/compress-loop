@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "proxy_only": true,
+  "independent_held_out": false,
+  "seed": 57420261212,
+  "layers": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35
+  ],
+  "context_length": 16384,
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "source": "public WikiText training text; no reference answer",
+  "source_hashes": {
+    "generic16k.pt": "c099052b4c2b5603ae3d697e8045414367840466abfd5d3370d09491a05600af",
+    "klt_v1.pt": "a3fda41b5e955e1f713ae4e9b129c21053ef40ef4a1dc38467908ef3b292a974",
+    "assets_kvzap.pt": "165f42f7f02cd68a6705918f3f7cbced883a78b4a48939eb1401334fabbdd895"
+  },
+  "selection": "seeded uniform scores; global keep .20; sink 4; forced tail 128",
+  "asset": {
+    "path": "kvhack/solutions/r1b574_k16v18/assets.pt",
+    "bytes": 14749134,
+    "sha256": "3164217bd61745a264b4fbf2ec7f3154cc777c75942e2a3eb6fe7751845dca24",
+    "compress_path": "kvhack/solutions/r1b574_k16v18/compress.py",
+    "compress_sha256": "8dfe404d57c62bb8a19fb159f9004f98c8be28343e84f6e9fb8ca5fb6c8f294e",
+    "frozen": true
+  },
+  "arms": [
+    {
+      "arm": "k16v18_krow",
+      "steps": [
+        1.6,
+        1.8
+      ],
+      "k_norm": "row",
+      "complete_layers": 36,
+      "complete_rows_per_layer": 16384,
+      "raw_bytes": 2415919104,
+      "actual_artifact_bytes": 34463177,
+      "recursive_tensor_bytes": 34421823,
+      "archive_sha256": "3f7dd41cdfe9f7fa5b97b45a292cade41d9db376c51b705bc878377b9c7e2590",
+      "ratio": 70.10146232310504,
+      "mask_sha256": "aa43e0c625b3b364b905ca8b20f1de61b834681061bd9b2a60bd6fb1d6900ba3",
+      "norm_payload_bytes": 906624,
+      "metrics": {
+        "K": {
+          "all": {
+            "rows": 943488,
+            "relative_mse": 0.023045809525625616,
+            "mean_cosine_distance": 0.02508834112911159,
+            "relative_norm_mse": 0.0001560453444057593
+          },
+          "body": {
+            "rows": 906624,
+            "relative_mse": 0.023673216707207748,
+            "mean_cosine_distance": 0.025770440350609988,
+            "relative_norm_mse": 0.00015854054371406196
+          },
+          "tail": {
+            "rows": 36864,
+            "relative_mse": 0.0077237647394495755,
+            "mean_cosine_distance": 0.008312963400385343,
+            "relative_norm_mse": 9.510954911700289e-05
+          },
+          "sink": {
+            "rows": 1152,
+            "relative_mse": 0.008189337205355111,
+            "mean_cosine_distance": 0.004279245260275072,
+            "relative_norm_mse": 0.000141180312206159
+          }
+        },
+        "V": {
+          "all": {
+            "rows": 943488,
+            "relative_mse": 0.21259637092187192,
+            "mean_cosine_distance": 0.1207496982402397,
+            "relative_norm_mse": 0.007770980428809356
+          },
+          "body": {
+            "rows": 906624,
+            "relative_mse": 0.22041552635629338,
+            "mean_cosine_distance": 0.12421295050652331,
+            "relative_norm_mse": 0.008085313174416088
+          },
+          "tail": {
+            "rows": 36864,
+            "relative_mse": 0.05095735447985154,
+            "mean_cosine_distance": 0.035575337816327296,
+            "relative_norm_mse": 0.0012730362108547188
+          },
+          "sink": {
+            "rows": 1152,
+            "relative_mse": 0.009305539891522854,
+            "mean_cosine_distance": 0.004437581066870027,
+            "relative_norm_mse": 0.00018110463614885882
+          }
+        }
+      }
+    }
+  ]
+}

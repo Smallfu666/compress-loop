@@ -1,0 +1,177 @@
+{
+  "schema": 1,
+  "status": "done_candidate",
+  "quality_established": false,
+  "actual_dev_P": null,
+  "pareto_parent": 574,
+  "branch": "search/r1b-refine-574",
+  "candidate_commit": "98fb6eff359738e1841d5eb1458d687da8c33768",
+  "hypothesis": "Parent 574 has a measurable kept-K directional/norm error component. K1.6 plus physical K row-norm repair reduces that component, while V1.8 limits value loss without paying all the way back to official-663 V1.5.",
+  "falsifier": "Reject this parent/candidate if a complete controller run gives P < 95, actual ratio <= official-663 62.49047239743746, or the MRCR/long-copy route does not retain quality. At the proxy stage, reject arms that failed both >=20% K body MSE reduction and >62.49 conservative projected ratio.",
+  "design": {
+    "base": "unchanged packed v10; head-unit all-row fixed KLT, KVzap global selection and interleaved rANS",
+    "keep": 0.2,
+    "K_step": 1.6,
+    "V_step": 1.8,
+    "tail": 128,
+    "tail_multiplier": 0.5,
+    "K_norm": "one signed physical-row-norm byte per kept non-tail K row",
+    "V_norm": "off",
+    "tiers": "off",
+    "prediction": "off",
+    "round": 0.5,
+    "shrink": 0
+  },
+  "candidate": {
+    "compress_path": "kvhack/solutions/r1b574_k16v18/compress.py",
+    "compress_sha256": "8dfe404d57c62bb8a19fb159f9004f98c8be28343e84f6e9fb8ca5fb6c8f294e",
+    "compress_bytes": 58226,
+    "assets_path": "kvhack/solutions/r1b574_k16v18/assets.pt",
+    "assets_sha256": "3164217bd61745a264b4fbf2ec7f3154cc777c75942e2a3eb6fe7751845dca24",
+    "assets_bytes": 14749134,
+    "assets_mib": 14.06587028503418,
+    "additional_pretrained_or_trained_assets": false,
+    "asset_lineage": "existing generic head_all KLT and parent-compatible public KVzap weights; no evaluation examples or answers",
+    "packed_equals_unpacked_16k_archive": true,
+    "frozen_16k_archive_sha256": "3f7dd41cdfe9f7fa5b97b45a292cade41d9db376c51b705bc878377b9c7e2590"
+  },
+  "model_and_data": {
+    "model": "Qwen3-8B",
+    "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "layers": 36,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "cache_dtype": "BF16",
+    "rope_theta": 1000000.0,
+    "generic4k_sha256": "777f947bdb7cdb3745c79714ca14ec8edb2521e042ebd582bb1787993e6d00d0",
+    "generic16k_sha256": "c099052b4c2b5603ae3d697e8045414367840466abfd5d3370d09491a05600af",
+    "klt_sha256": "a3fda41b5e955e1f713ae4e9b129c21053ef40ef4a1dc38467908ef3b292a974",
+    "kvzap_sha256": "165f42f7f02cd68a6705918f3f7cbced883a78b4a48939eb1401334fabbdd895",
+    "source": "public WikiText training text captured by controller; generic calibration/proxy only, not independent held-out",
+    "selection_proxy": "seed 57420261212 content-independent uniform scores, global keep .20, sink 4, forced tail 128; identical mask across arms"
+  },
+  "actual_artifacts": {
+    "full4k_primary_unpacked": {
+      "complete": true,
+      "layers": 36,
+      "source_rows_per_layer_and_kind": 4096,
+      "actual_artifact_bytes": 9480073,
+      "recursive_tensor_bytes": 9438864,
+      "ratio": 63.71045623804795,
+      "archive_sha256": "1080ecd51c8d57371d14a7561a7479b3f83484ec195d100dacf7a00533701860"
+    },
+    "full16k_primary_packed": {
+      "complete": true,
+      "layers": 36,
+      "source_rows_per_layer_and_kind": 16384,
+      "actual_artifact_bytes": 34463177,
+      "recursive_tensor_bytes": 34421823,
+      "raw_bf16_bytes": 2415919104,
+      "ratio": 70.10146232310504,
+      "K_row_norm_payload_bytes": 906624,
+      "archive_sha256": "3f7dd41cdfe9f7fa5b97b45a292cade41d9db376c51b705bc878377b9c7e2590",
+      "serialized_then_loaded_then_fresh_decompressed": true,
+      "invalid_nan_inf": false,
+      "oom": false,
+      "timeout": false,
+      "partial": false
+    },
+    "full16k_higher_ratio_alternate_unpacked": {
+      "config": "K1.6/V2.0 + K row",
+      "complete": true,
+      "actual_artifact_bytes": 32415881,
+      "recursive_tensor_bytes": 32374501,
+      "ratio": 74.52887379491553,
+      "archive_sha256": "ff97f2fa5198784a14e8d4d760a40a8dbaa573c22de4d7ec64565b072af2c418",
+      "note": "Not a separately frozen eval candidate."
+    }
+  },
+  "proxy_quality": {
+    "not_P_or_P95": true,
+    "full16k_parent_to_primary": {
+      "K_body_relative_mse": [0.033194560935509126, 0.023673216707207748],
+      "K_body_mse_reduction_percent": 28.68344680563657,
+      "K_body_mean_cosine_distance": [0.035617314606547865, 0.025770440350609988],
+      "K_body_cosine_distance_reduction_percent": 27.646312937156793,
+      "K_body_relative_norm_mse": [0.0005433412620466833, 0.00015854054371406196],
+      "V_body_relative_mse": [0.26157168880570897, 0.22041552635629338],
+      "V_body_mse_reduction_percent": 15.734180804248155
+    },
+    "interpretation": "The located component is kept-key direction/length/logit corruption and a separate V information term; it does not estimate task activation, MRCR or copy quality."
+  },
+  "preserve_ratio_claim": {
+    "state": "not_established_pending_controller",
+    "proxy_only": true,
+    "complete_proxy_artifact": true,
+    "actual_ratio_16k_generic": 70.10146232310504,
+    "parent_scaled_diagnostic_16k": 65.53145413159938,
+    "official_663_ratio_to_beat": 62.49047239743746,
+    "official_parent_574_ratio": 79.61445122122736,
+    "official_ratio_claimed": false,
+    "reason_not_claimed": "Random-score generic proxy selection is not real KVzap selection and no controller complete Dev ratio has been returned."
+  },
+  "measurement_history": {
+    "initial_measurement_failure": "The first reporter used original positions to index compact decoded rows; its metrics were discarded before interpretation.",
+    "fixed_commit": "9323c26",
+    "regression_test": "kvhack/tests/test_r1b574_probe.py::test_measure_uses_compact_decoded_positions",
+    "final_measurement_failure": null,
+    "algorithm_failure": null,
+    "infrastructure_failure": null
+  },
+  "checks": [
+    {
+      "cmd": "/home/nick/offload/venvs/sglang-cpu/bin/python -m pytest -p no:cacheprovider -q kvhack/tests",
+      "ok": true,
+      "expected": "191 passed, 2 warnings",
+      "actual": "191 passed, 2 warnings in 41.11s"
+    },
+    {
+      "cmd": "/home/nick/offload/venvs/sglang-cpu/bin/python -m pytest -p no:cacheprovider -q kvhack/tests/test_r1b574_candidate.py kvhack/tests/test_r1b574_probe.py",
+      "ok": true,
+      "expected": "3 passed",
+      "actual": "3 passed in 0.97s"
+    },
+    {
+      "cmd": "packed r1b574_probe.py --length 16384 --arms k16v18_krow --packed kvhack/solutions/r1b574_k16v18",
+      "ok": true,
+      "expected": "complete archive and same digest as unpacked primary",
+      "actual": "34463177 bytes, ratio 70.10146232310504, archive SHA256 3f7dd41cdfe9f7fa5b97b45a292cade41d9db376c51b705bc878377b9c7e2590"
+    },
+    {
+      "cmd": "direct sha256 comparison of packed and unpacked full16k primary archive records",
+      "ok": true,
+      "expected": "identical archive and mask hashes",
+      "actual": "archive 3f7dd41cdfe9f7fa5b97b45a292cade41d9db376c51b705bc878377b9c7e2590; mask aa43e0c625b3b364b905ca8b20f1de61b834681061bd9b2a60bd6fb1d6900ba3"
+    }
+  ],
+  "cost": {
+    "actual_su_spent": 0,
+    "gpu_jobs": 0,
+    "controller_dev_eval_used": 0,
+    "controller_dev_eval_quota": 3,
+    "probe_rounds": 3,
+    "cpu_assets_and_captures_only": true
+  },
+  "eval_requests": [
+    {
+      "candidate_commit": "98fb6eff359738e1841d5eb1458d687da8c33768",
+      "candidate": "kvhack/solutions/r1b574_k16v18/compress.py",
+      "assets": "kvhack/solutions/r1b574_k16v18/assets.pt",
+      "compress_sha256": "8dfe404d57c62bb8a19fb159f9004f98c8be28343e84f6e9fb8ca5fb6c8f294e",
+      "assets_sha256": "3164217bd61745a264b4fbf2ec7f3154cc777c75942e2a3eb6fe7751845dca24",
+      "protocol_path": "kvhack/notes/r1b574_eval_protocol.json",
+      "protocol_sha256": "ab42b66ef1f29109e80598d75d44b00ebe30944c8014a9a4ae8a8c3da60ad113",
+      "baselines": ["official 574", "official 663"],
+      "su_cap": 10,
+      "reason": "Complete frozen CPU proxy reduces K directional error and retains measured ratio headroom, but only aggregate controller evaluation can establish P95 and MRCR/long-copy preservation."
+    }
+  ],
+  "stop_reason": "Three preregistered proxy rounds and the packed round trip are complete. Continuing locally would add no decisive P evidence; the next causal test belongs to the controller eval bridge.",
+  "remaining_uncertainty": [
+    "P, official ratio, runtime and the 9x aggregate spill definition are unknown; no P95 or official Pareto claim is made.",
+    "The generic captures were used for calibration/proxy and are not independent held-out evidence.",
+    "Seeded uniform selection cannot reproduce content-dependent KVzap row selection or official archive bytes.",
+    "MRCR, long-copy and activation quality routes remain unrun; finer norm/direction reconstruction does not prove them.",
+    "Only the primary K1.6/V1.8 is frozen; K1.6/V2.0 is an unpacked measured alternate, not automatically a better follow-up."
+  ]
+}

@@ -1,0 +1,312 @@
+{
+  "schema": 1,
+  "proxy_only": true,
+  "independent_held_out": false,
+  "seed": 57420261212,
+  "layers": [
+    0,
+    11,
+    23,
+    35
+  ],
+  "context_length": 4096,
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "source": "public WikiText training text; no reference answer",
+  "source_hashes": {
+    "generic4k.pt": "777f947bdb7cdb3745c79714ca14ec8edb2521e042ebd582bb1787993e6d00d0",
+    "klt_v1.pt": "a3fda41b5e955e1f713ae4e9b129c21053ef40ef4a1dc38467908ef3b292a974",
+    "assets_kvzap.pt": "165f42f7f02cd68a6705918f3f7cbced883a78b4a48939eb1401334fabbdd895"
+  },
+  "selection": "seeded uniform scores; global keep .20; sink 4; forced tail 128",
+  "asset": {
+    "path": "kvhack/notes/r1b574_work/asset_4layers.pt",
+    "bytes": 1641307,
+    "sha256": "d9b267ec92afda14bf22ceb594be2119564b550a7335ab3ef3d8dd29a81d0cae"
+  },
+  "arms": [
+    {
+      "arm": "parent_k20v20",
+      "steps": [
+        2.0,
+        2.0
+      ],
+      "k_norm": "0",
+      "complete_layers": 4,
+      "complete_rows_per_layer": 4096,
+      "raw_bytes": 67108864,
+      "actual_artifact_bytes": 825109,
+      "recursive_tensor_bytes": 817711,
+      "archive_sha256": "fac621ee8d507f3737a32a1aa7da7cb2c53e5b4ad60e5ac1f004b20de689ab68",
+      "ratio": 81.33333171738522,
+      "mask_sha256": "24c17c0de04003f05cf4dbe7030070990c239a06199861c01ea689eed9f2322d",
+      "norm_payload_bytes": 0,
+      "metrics": {
+        "K": {
+          "all": {
+            "rows": 26189,
+            "relative_mse": 0.007299864850979494,
+            "mean_cosine_distance": 0.018810723422296387,
+            "relative_norm_mse": 0.0001330442037301355
+          },
+          "body": {
+            "rows": 22093,
+            "relative_mse": 0.008069280598629068,
+            "mean_cosine_distance": 0.020973412290088016,
+            "relative_norm_mse": 0.00014985296876338282
+          },
+          "tail": {
+            "rows": 4096,
+            "relative_mse": 0.00307173170619643,
+            "mean_cosine_distance": 0.0071456147416029125,
+            "relative_norm_mse": 4.06758101893602e-05
+          },
+          "sink": {
+            "rows": 128,
+            "relative_mse": 0.007838176140934908,
+            "mean_cosine_distance": 0.004096592776477337,
+            "relative_norm_mse": 0.00021175967292746254
+          }
+        },
+        "V": {
+          "all": {
+            "rows": 26189,
+            "relative_mse": 0.22368089458714158,
+            "mean_cosine_distance": 0.12232071388636746,
+            "relative_norm_mse": 0.007403052660524282
+          },
+          "body": {
+            "rows": 22093,
+            "relative_mse": 0.25746488644021615,
+            "mean_cosine_distance": 0.13719302368364786,
+            "relative_norm_mse": 0.008589742922228655
+          },
+          "tail": {
+            "rows": 4096,
+            "relative_mse": 0.06281856109439649,
+            "mean_cosine_distance": 0.042102466730284505,
+            "relative_norm_mse": 0.001752632039773396
+          },
+          "sink": {
+            "rows": 128,
+            "relative_mse": 0.008964939274912051,
+            "mean_cosine_distance": 0.004368115216493607,
+            "relative_norm_mse": 0.00012735902642509617
+          }
+        }
+      }
+    },
+    {
+      "arm": "k16v20_krow",
+      "steps": [
+        1.6,
+        2.0
+      ],
+      "k_norm": "row",
+      "complete_layers": 4,
+      "complete_rows_per_layer": 4096,
+      "raw_bytes": 67108864,
+      "actual_artifact_bytes": 931410,
+      "recursive_tensor_bytes": 923732,
+      "archive_sha256": "f81671930a7b47da1aeecb069bd87cd4635df34732e7e7a9acd219916718473b",
+      "ratio": 72.05083046134355,
+      "mask_sha256": "24c17c0de04003f05cf4dbe7030070990c239a06199861c01ea689eed9f2322d",
+      "norm_payload_bytes": 22093,
+      "metrics": {
+        "K": {
+          "all": {
+            "rows": 26189,
+            "relative_mse": 0.005674555994499096,
+            "mean_cosine_distance": 0.013793865675013828,
+            "relative_norm_mse": 0.00013652143381499637
+          },
+          "body": {
+            "rows": 22093,
+            "relative_mse": 0.0063204771809424005,
+            "mean_cosine_distance": 0.015447692110178799,
+            "relative_norm_mse": 0.0001558621305680278
+          },
+          "tail": {
+            "rows": 4096,
+            "relative_mse": 0.0021250565390208477,
+            "mean_cosine_distance": 0.004873458587098867,
+            "relative_norm_mse": 3.023943834993912e-05
+          },
+          "sink": {
+            "rows": 128,
+            "relative_mse": 0.007838176140934908,
+            "mean_cosine_distance": 0.004096592776477337,
+            "relative_norm_mse": 0.00021175967292746254
+          }
+        },
+        "V": {
+          "all": {
+            "rows": 26189,
+            "relative_mse": 0.22368089458714158,
+            "mean_cosine_distance": 0.12232071388636746,
+            "relative_norm_mse": 0.007403052660524282
+          },
+          "body": {
+            "rows": 22093,
+            "relative_mse": 0.25746488644021615,
+            "mean_cosine_distance": 0.13719302368364786,
+            "relative_norm_mse": 0.008589742922228655
+          },
+          "tail": {
+            "rows": 4096,
+            "relative_mse": 0.06281856109439649,
+            "mean_cosine_distance": 0.042102466730284505,
+            "relative_norm_mse": 0.001752632039773396
+          },
+          "sink": {
+            "rows": 128,
+            "relative_mse": 0.008964939274912051,
+            "mean_cosine_distance": 0.004368115216493607,
+            "relative_norm_mse": 0.00012735902642509617
+          }
+        }
+      }
+    },
+    {
+      "arm": "k18v18_krow",
+      "steps": [
+        1.8,
+        1.8
+      ],
+      "k_norm": "row",
+      "complete_layers": 4,
+      "complete_rows_per_layer": 4096,
+      "raw_bytes": 67108864,
+      "actual_artifact_bytes": 941522,
+      "recursive_tensor_bytes": 933856,
+      "archive_sha256": "e10cee45a26c971443505145a6068e5147902efe71e0bf61fdef478c54c9e075",
+      "ratio": 71.27700043121669,
+      "mask_sha256": "24c17c0de04003f05cf4dbe7030070990c239a06199861c01ea689eed9f2322d",
+      "norm_payload_bytes": 22093,
+      "metrics": {
+        "K": {
+          "all": {
+            "rows": 26189,
+            "relative_mse": 0.006513064437510698,
+            "mean_cosine_distance": 0.016302516456413042,
+            "relative_norm_mse": 0.0001373653805726715
+          },
+          "body": {
+            "rows": 22093,
+            "relative_mse": 0.007227458828075587,
+            "mean_cosine_distance": 0.018216973291453296,
+            "relative_norm_mse": 0.00015567407438899614
+          },
+          "tail": {
+            "rows": 4096,
+            "relative_mse": 0.0025872874951726084,
+            "mean_cosine_distance": 0.0059763214230770245,
+            "relative_norm_mse": 3.675450093345972e-05
+          },
+          "sink": {
+            "rows": 128,
+            "relative_mse": 0.007838176140934908,
+            "mean_cosine_distance": 0.004096592776477337,
+            "relative_norm_mse": 0.00021175967292746254
+          }
+        },
+        "V": {
+          "all": {
+            "rows": 26189,
+            "relative_mse": 0.18745921798193543,
+            "mean_cosine_distance": 0.10249068461732086,
+            "relative_norm_mse": 0.0067923441025952505
+          },
+          "body": {
+            "rows": 22093,
+            "relative_mse": 0.21616445987421448,
+            "mean_cosine_distance": 0.11505487453444894,
+            "relative_norm_mse": 0.007940530344296915
+          },
+          "tail": {
+            "rows": 4096,
+            "relative_mse": 0.05077933082273126,
+            "mean_cosine_distance": 0.03472197176597547,
+            "relative_norm_mse": 0.0013252602088961454
+          },
+          "sink": {
+            "rows": 128,
+            "relative_mse": 0.008964939274912051,
+            "mean_cosine_distance": 0.004368115216493607,
+            "relative_norm_mse": 0.00012735902642509617
+          }
+        }
+      }
+    },
+    {
+      "arm": "k16v18_krow",
+      "steps": [
+        1.6,
+        1.8
+      ],
+      "k_norm": "row",
+      "complete_layers": 4,
+      "complete_rows_per_layer": 4096,
+      "raw_bytes": 67108864,
+      "actual_artifact_bytes": 988050,
+      "recursive_tensor_bytes": 980384,
+      "archive_sha256": "30b91f0bc3078c3752dded411c24735b6cee571a6765ef4ba437d86d6f99f1ef",
+      "ratio": 67.92051414402106,
+      "mask_sha256": "24c17c0de04003f05cf4dbe7030070990c239a06199861c01ea689eed9f2322d",
+      "norm_payload_bytes": 22093,
+      "metrics": {
+        "K": {
+          "all": {
+            "rows": 26189,
+            "relative_mse": 0.005674555994499096,
+            "mean_cosine_distance": 0.013793865675013828,
+            "relative_norm_mse": 0.00013652143381499637
+          },
+          "body": {
+            "rows": 22093,
+            "relative_mse": 0.0063204771809424005,
+            "mean_cosine_distance": 0.015447692110178799,
+            "relative_norm_mse": 0.0001558621305680278
+          },
+          "tail": {
+            "rows": 4096,
+            "relative_mse": 0.0021250565390208477,
+            "mean_cosine_distance": 0.004873458587098867,
+            "relative_norm_mse": 3.023943834993912e-05
+          },
+          "sink": {
+            "rows": 128,
+            "relative_mse": 0.007838176140934908,
+            "mean_cosine_distance": 0.004096592776477337,
+            "relative_norm_mse": 0.00021175967292746254
+          }
+        },
+        "V": {
+          "all": {
+            "rows": 26189,
+            "relative_mse": 0.18745921798193543,
+            "mean_cosine_distance": 0.10249068461732086,
+            "relative_norm_mse": 0.0067923441025952505
+          },
+          "body": {
+            "rows": 22093,
+            "relative_mse": 0.21616445987421448,
+            "mean_cosine_distance": 0.11505487453444894,
+            "relative_norm_mse": 0.007940530344296915
+          },
+          "tail": {
+            "rows": 4096,
+            "relative_mse": 0.05077933082273126,
+            "mean_cosine_distance": 0.03472197176597547,
+            "relative_norm_mse": 0.0013252602088961454
+          },
+          "sink": {
+            "rows": 128,
+            "relative_mse": 0.008964939274912051,
+            "mean_cosine_distance": 0.004368115216493607,
+            "relative_norm_mse": 0.00012735902642509617
+          }
+        }
+      }
+    }
+  ]
+}

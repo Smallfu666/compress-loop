@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "owner": "controller only; proposer must not execute harness.py, tools/bench2.py, tools/sbench.sh, ./x gpu or a full answer benchmark",
+  "candidate": "r1b574_k16v18",
+  "candidate_commit": "98fb6ef",
+  "compress_sha256": "8dfe404d57c62bb8a19fb159f9004f98c8be28343e84f6e9fb8ca5fb6c8f294e",
+  "assets_sha256": "3164217bd61745a264b4fbf2ec7f3154cc777c75942e2a3eb6fe7751845dca24",
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "question_agnostic": true,
+  "baked_config": {
+    "KVH_KEEP": "0.2",
+    "KVH_STEP_K": "1.6",
+    "KVH_STEP_V": "1.8",
+    "KVH_TAIL": "128",
+    "KVH_TAILSTEP": "0.5",
+    "KVH_RND": "0.5",
+    "KVH_SHRINK": "0",
+    "KVH_ROWNORM": "0",
+    "KVH_NORM_K": "row",
+    "KVH_NORM_V": "0",
+    "KVH_TIERS": "",
+    "KVH_SCORE": "kvzap",
+    "KVH_PRED": "0"
+  },
+  "required_routes": [
+    "controller existing complete question-agnostic Dev evaluation over the controlled length strata, not the proposer random-score proxy",
+    "MRCR activation quality cases, with complete/partial status and no per-example release",
+    "long-copy route and existing RULER/LongBench matched aggregates under the same identities and model revision"
+  ],
+  "baselines": [
+    {
+      "name": "official 574 parent",
+      "P": 91.4885798679525,
+      "ratio": 79.61445122122736,
+      "purpose": "measure repaired quality and surrendered ratio against the failed parent"
+    },
+    {
+      "name": "official 663 parent-eligible control",
+      "P": 97.8248398433672,
+      "ratio": 62.49047239743746,
+      "purpose": "require P >= 95 and ratio strictly greater than this control for a new Pareto point"
+    }
+  ],
+  "acceptance": {
+    "P_min": 95.0,
+    "ratio_strictly_greater_than": 62.49047239743746,
+    "complete_required": true,
+    "partial_oom_timeout_invalid": "not a pass",
+    "MRCR_and_long_copy": "must be run and reported as aggregates; reconstruction proxy cannot certify them"
+  },
+  "return_only": [
+    "aggregate performance",
+    "actual serialized ratio",
+    "runtime aggregates",
+    "execution status",
+    "asset/model/dataset/protocol hashes"
+  ],
+  "withheld_from_proposer": [
+    "validation/test examples",
+    "reference answers",
+    "per-example outputs",
+    "question-specific selectors"
+  ],
+  "su_cap": 10,
+  "session_dev_eval_requests_before": 0,
+  "reason": "One frozen primary has complete 4k/16k generic CPU round trips and real ratio headroom over 663; only the controller can decide whether the measured K repair reaches P95 and preserves MRCR/long-copy quality.",
+  "follow_up_rule": "If the primary fails quality but retains ratio headroom, a separately frozen K1.6/V2.0 alternate is not automatically assumed better; any second request needs controller triage and remains within the three-eval session cap."
+}
