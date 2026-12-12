@@ -7,6 +7,7 @@ score it ranks with is chosen by KVH_SEL:
   attn   the attention the slot actually receives in this very prefill: mean over a uniform query subset of the
          causal softmax weight, summed over the query heads sharing the kv head;
   mix    attn^a * value^b with KVH_SEL_AB="a,b"; value is the row's centred value energy ||v_t - mean_v||^2.
+  hybrid KVzap's per-(layer, head) row count, mass's order inside the cell (v13's cross-head budget fix).
 
 Both measured terms come from tensors the prefill already produces, so the score costs no bytes in the archive: at
 the same KVH_KEEP the ratio is unchanged and only which rows survive differs.
@@ -218,8 +219,8 @@ class KVCompressor:
         if any(mode not in ("0", "head", "row") for mode in self.norm):
             raise ValueError("KVH_NORM_K and KVH_NORM_V accept 0, head or row")
         self.sel = os.environ.get("KVH_SEL", "kvzap")
-        if self.sel not in ("kvzap", "attn", "mix"):
-            raise ValueError("KVH_SEL accepts kvzap, attn or mix")
+        if self.sel not in ("kvzap", "attn", "mix", "hybrid"):
+            raise ValueError("KVH_SEL accepts kvzap, attn, mix or hybrid")
         ab = os.environ.get("KVH_SEL_AB", "1,1")
         self.ab = tuple(float(x) for x in ab.split(","))
         if len(self.ab) != 2 or not all(math.isfinite(x) and x >= 0 for x in self.ab):
@@ -280,7 +281,7 @@ class KVCompressor:
         for a in range(0, h.shape[1], 4096):
             out[a:a + 4096] = F.linear(h[0, a:a + 4096], w, b).float()
         self.seen[int(layer_idx)] = out.T.contiguous()
-        if self.sel != "kvzap":
+        if self.sel in ("attn", "mix", "hybrid"):
             self.measured[int(layer_idx)] = self._measure(queries, keys, values)
 
     @torch.no_grad()
@@ -320,7 +321,7 @@ class KVCompressor:
                                "compress() clears it, so compress() without a fresh prefill has nothing to score")
         S = torch.empty(len(kv), Hn, n, device=kv[0][0].device)
         for li in range(len(kv)):
-            if self.sel != "kvzap":
+            if self.sel in ("attn", "mix"):
                 got = self.measured.get(li)
                 if got is None:
                     raise RuntimeError(f"observe_prefill never measured layer {li}, which compress() has to rank")
@@ -341,6 +342,41 @@ class KVCompressor:
         return S
 
     def _select(self, S, nsink, nbody, ntail):
+        """KVzap's own selection, then -- for KVH_SEL=hybrid -- mass reorders inside each cell at a fixed count."""
+        mask = self._select_base(S, nsink, nbody, ntail)
+        if self.sel != "hybrid":
+            return mask
+        if self.unit != "head":
+            raise ValueError("KVH_SEL=hybrid needs --unit head: the budget is per (layer, head) cell")
+        return self._reselect(mask, nsink, nbody, ntail)
+
+    def _reselect(self, mask, nsink, nbody, ntail):
+        """hybrid: KVzap says how many rows a (layer, head) cell keeps, mass says which.
+
+        `mask` is the KVzap selection, so each cell's count is exactly KVzap's count -- the starvation
+        structure a global mass top-k destroys.  Mass sums to hq/hk = 4 inside every cell, so it carries no
+        cross-cell information at all and can only be used this way, inside one cell.
+        """
+        L, H, _ = mask.shape
+        out = torch.zeros_like(mask)
+        out[:, :, nbody - ntail:] = True  # the forced tail is structural, not a choice
+        for l in range(L):
+            got = self.measured.get(l)
+            if got is None:
+                raise RuntimeError(f"KVH_SEL=hybrid ranks inside a cell by measured mass, but observe_prefill "
+                                   f"never measured layer {l}")
+            mass = got[0]
+            if tuple(mass.shape) != (H, nbody + nsink):
+                raise RuntimeError(f"layer {l}: measured {tuple(mass.shape)} slots, the cache has {(H, nbody + nsink)}")
+            for h in range(H):
+                free = int(mask[l, h].sum()) - ntail
+                if free <= 0:
+                    continue
+                seg = mass[h, nsink:mass.shape[-1]][: nbody - ntail]  # body rows, tail excluded
+                out[l, h, seg.argsort(descending=True)[:min(free, seg.numel())]] = True
+        return out
+
+    def _select_base(self, S, nsink, nbody, ntail):
         # Keep mask over the body: [layers, heads, nbody] for head units, [layers, nbody] for layer units.
         L, H, dev = S.shape[0], S.shape[1], S.device
         if nbody == 0:
