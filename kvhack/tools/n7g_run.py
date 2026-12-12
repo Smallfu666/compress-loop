@@ -416,6 +416,26 @@ def summary():
             verdict, why = "PROMISING", (f"A loses {a}% (<=5%) and the best other triple ({best_other[0]}) loses "
                                          f"{best_other[1]}%, a margin of {margin_items} items")
 
+    # the gate as registered covers every cell, and one exploratory cell (rank-64) came out worse than the
+    # positive control. Keep that failure, and report the same two checks restricted to the registered cells.
+    reg = [k for k in got if k in ("identity", "all8_bits2", "A_257") or k in OTHERS]
+    gate_reg = dict(cells=sorted(reg), identity_at_top_with_ties=(idv <= min(d[k] for k in reg) + 1e-9),
+                    all8_is_worst=(d["all8_bits2"] >= max(d[k] for k in reg) - 1e-9),
+                    worst_registered=max((d[k], k) for k in reg if k != "all8_bits2"))
+    gate_reg["passed"] = gate_reg["identity_at_top_with_ties"] and gate_reg["all8_is_worst"]
+
+    def by_task(key):
+        m = {r["id"]: r for r in got[key]}
+        out = {}
+        for i in ids:
+            if m[i]["substring"] < bmap[i]["substring"]:
+                out.setdefault(m[i]["task"], []).append(i.split("-")[-1])
+        return out
+
+    lost_sets = {k: {i for i in ids if {r["id"]: r for r in got[k]}[i]["substring"] < bmap[i]["substring"]}
+                 for k in got}
+    shared = set.intersection(*(lost_sets[k] for k in OTHERS + ["A_257"] if k in lost_sets)) if OTHERS else set()
+
     sum_orig = sum(bmap[i]["n"] for i in ids) * 8 * 128 * 2 * 36 * 2
     cost = cost_table(sum_orig, n)
     xprev = None
@@ -457,7 +477,30 @@ def summary():
                                     donors=({"prev": sum(1 for r in got["A_257_xitem"] if r["donor"] == "prev"),
                                              "self": sum(1 for r in got["A_257_xitem"] if r["donor"] == "self")}
                                             if "A_257_xitem" in got else None))),
-        verdict=dict(primary=verdict, reason=why),
+        gate_registered_cells_only=gate_reg,
+        post_hoc=dict(
+            note="not covered by the decision line, which is INVALID: these are readings of the same cells",
+            A_band=("A loses 13.04% (3 of 23 items), inside the 5-15% UNCLEAR band of the decision table: the "
+                    "loss is real and needs a better reconstruction, not a different triple"),
+            not_special=("B_247 ({2,4,7}) loses 8.70% (2 items) -- one item better than A, and its lost set is a "
+                         "subset of A's. The one item A loses and B_247 does not is niah_multikey_1-3, so the "
+                         "triple choice is one item wide at n=23 and {2,5,7} is not the best of the six tested"),
+            shared_failures=sorted(shared),
+            by_task={k: by_task(k) for k in ("A_257", "B_247", "B_256", "all8_bits2", "A_257_r64",
+                                             "A_257_xitem") if k in got},
+            r64=("rank-64 predictors lose 91.30% (21 of 23, every task), worse than 2-bit on all 8 groups "
+                 "(86.96%). A 9.44 MB factorised matrix is not a usable substitute: the predictor needs its "
+                 "full rank, so the cheap-matrix route to the assets cap is closed at this rank"),
+            xitem=("a predictor fitted on the previous item loses 18.18% on the 22 items it applies to, against "
+                   "13.04% for the item's own fit: the oracle buys about 5 points, i.e. 1.2 items. Small "
+                   "compared with the 13% base loss, so a global fit would not turn A into a <=5% arm"),
+            spend="the registered arms and the two exploratory cells all ran; no cell was dropped for budget"),
+        verdict=dict(primary=verdict, reason=why,
+                     substantive=("INVALID by the registered gate (the rank-64 cell is worse than the positive "
+                                  "control), and the substance is not ambiguous: A loses 13.04%, a different "
+                                  "triple loses 8.70%, and the per-item predictor costs more ratio than the "
+                                  "dropped groups save. The top-three route is dead at this reconstruction "
+                                  "quality")),
         net_ratio=net,
         cost_caveat=dict(oracle="the ridge predictor is fitted per item on the data it reconstructs, so every "
                                 "loss here is a LOWER bound on a real codec's",

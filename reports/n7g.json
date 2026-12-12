@@ -1,0 +1,435 @@
+{
+ "question": "do head groups {2,5,7} drop together, and what is the net ratio once the predictor is paid for?",
+ "round": "N7g: 10 cells, substring metric, RULER s16 ceiling-first, passage_retrieval excluded",
+ "endpoint": {
+  "metric": "substring (bench2.score_row, the harness's designated score)",
+  "secondary": "harness.score (recall over multi-answer items; substring takes the max over refs, so it is the easier of the two on niah_multivalue/multiquery/vt/fwe)",
+  "conditioning": "ceiling-first: only items identity answers correctly, so the loss is conditional on the model already solving the item"
+ },
+ "gate": {
+  "metric": "substring",
+  "n": 23,
+  "identity_all_one": true,
+  "identity_at_top_with_ties": true,
+  "all8_is_worst": false,
+  "identity_dP": 0.0,
+  "all8_dP": 86.96,
+  "best": 0.0,
+  "worst": 91.3,
+  "cells_tied_with_identity": [
+   "identity"
+  ],
+  "passed": false
+ },
+ "dP_substring": {
+  "identity": 0.0,
+  "all8_bits2": 86.96,
+  "A_257": 13.04,
+  "B_157": 17.39,
+  "B_247": 8.7,
+  "B_256": 34.78,
+  "C_246": 17.39,
+  "C_057": 13.04,
+  "A_257_r64": 91.3,
+  "A_257_xitem": 17.39
+ },
+ "dP_harness_score": {
+  "identity": 0.0,
+  "all8_bits2": 92.75,
+  "A_257": 13.91,
+  "B_157": 20.22,
+  "B_247": 8.7,
+  "B_256": 45.22,
+  "C_246": 18.48,
+  "C_057": 13.91,
+  "A_257_r64": 94.78,
+  "A_257_xitem": 17.39
+ },
+ "items_lost": {
+  "identity": 0,
+  "all8_bits2": 20,
+  "A_257": 3,
+  "B_157": 4,
+  "B_247": 2,
+  "B_256": 8,
+  "C_246": 4,
+  "C_057": 3,
+  "A_257_r64": 21,
+  "A_257_xitem": 4
+ },
+ "pred_changed": {
+  "identity": 0,
+  "all8_bits2": 23,
+  "A_257": 9,
+  "B_157": 12,
+  "B_247": 12,
+  "B_256": 14,
+  "C_246": 9,
+  "C_057": 11,
+  "A_257_r64": 23,
+  "A_257_xitem": 12
+ },
+ "items": {
+  "n": 23,
+  "excluded": [
+   "passage_retrieval"
+  ],
+  "source": "simonjegou/ruler 16384, per_task=2, skip=2, identity 1.0"
+ },
+ "arms": {
+  "A": 13.04,
+  "B": {
+   "B_157": 17.39,
+   "B_247": 8.7,
+   "B_256": 34.78
+  },
+  "C": {
+   "C_246": 17.39,
+   "C_057": 13.04
+  },
+  "best_other": {
+   "cell": "B_247",
+   "dP": 8.7
+  },
+  "margin_points": -4.34,
+  "margin_items": -1.0
+ },
+ "exploratory": {
+  "r64": {
+   "dP": 91.3,
+   "predictor_mb": 9.44,
+   "net_ratio_if_charged_per_item": 90.2
+  },
+  "xitem": {
+   "dP": 17.39,
+   "dP_prev_donor_only": 18.18,
+   "n_prev_donor": 22,
+   "donors": {
+    "prev": 22,
+    "self": 1
+   }
+  }
+ },
+ "gate_registered_cells_only": {
+  "cells": [
+   "A_257",
+   "B_157",
+   "B_247",
+   "B_256",
+   "C_057",
+   "C_246",
+   "all8_bits2",
+   "identity"
+  ],
+  "identity_at_top_with_ties": true,
+  "all8_is_worst": true,
+  "worst_registered": [
+   34.78,
+   "B_256"
+  ],
+  "passed": true
+ },
+ "post_hoc": {
+  "note": "not covered by the decision line, which is INVALID: these are readings of the same cells",
+  "A_band": "A loses 13.04% (3 of 23 items), inside the 5-15% UNCLEAR band of the decision table: the loss is real and needs a better reconstruction, not a different triple",
+  "not_special": "B_247 ({2,4,7}) loses 8.70% (2 items) -- one item better than A, and its lost set is a subset of A's. The one item A loses and B_247 does not is niah_multikey_1-3, so the triple choice is one item wide at n=23 and {2,5,7} is not the best of the six tested",
+  "shared_failures": [
+   "16384-qa_1-2"
+  ],
+  "by_task": {
+   "A_257": {
+    "niah_multikey_1": [
+     "3"
+    ],
+    "qa_1": [
+     "2"
+    ],
+    "qa_2": [
+     "3"
+    ]
+   },
+   "B_247": {
+    "qa_1": [
+     "2"
+    ],
+    "qa_2": [
+     "3"
+    ]
+   },
+   "B_256": {
+    "niah_single_3": [
+     "3"
+    ],
+    "niah_multikey_1": [
+     "2",
+     "3"
+    ],
+    "niah_multikey_2": [
+     "2"
+    ],
+    "niah_multikey_3": [
+     "2",
+     "3"
+    ],
+    "qa_1": [
+     "2"
+    ],
+    "qa_2": [
+     "3"
+    ]
+   },
+   "all8_bits2": {
+    "niah_single_1": [
+     "3"
+    ],
+    "niah_single_2": [
+     "2",
+     "3"
+    ],
+    "niah_single_3": [
+     "2",
+     "3"
+    ],
+    "niah_multikey_1": [
+     "2",
+     "3"
+    ],
+    "niah_multikey_2": [
+     "2",
+     "3"
+    ],
+    "niah_multikey_3": [
+     "2",
+     "3"
+    ],
+    "niah_multivalue": [
+     "2",
+     "3"
+    ],
+    "niah_multiquery": [
+     "2",
+     "3"
+    ],
+    "vt": [
+     "2",
+     "3"
+    ],
+    "qa_1": [
+     "2",
+     "3"
+    ],
+    "qa_2": [
+     "3"
+    ]
+   },
+   "A_257_r64": {
+    "niah_single_1": [
+     "2",
+     "3"
+    ],
+    "niah_single_2": [
+     "2",
+     "3"
+    ],
+    "niah_single_3": [
+     "2",
+     "3"
+    ],
+    "niah_multikey_1": [
+     "2",
+     "3"
+    ],
+    "niah_multikey_2": [
+     "2",
+     "3"
+    ],
+    "niah_multikey_3": [
+     "2",
+     "3"
+    ],
+    "niah_multivalue": [
+     "2",
+     "3"
+    ],
+    "niah_multiquery": [
+     "2",
+     "3"
+    ],
+    "vt": [
+     "3"
+    ],
+    "fwe": [
+     "2",
+     "3"
+    ],
+    "qa_1": [
+     "2"
+    ],
+    "qa_2": [
+     "3"
+    ]
+   },
+   "A_257_xitem": {
+    "niah_multikey_1": [
+     "3"
+    ],
+    "niah_multikey_3": [
+     "2"
+    ],
+    "qa_1": [
+     "2"
+    ],
+    "qa_2": [
+     "3"
+    ]
+   }
+  },
+  "r64": "rank-64 predictors lose 91.30% (21 of 23, every task), worse than 2-bit on all 8 groups (86.96%). A 9.44 MB factorised matrix is not a usable substitute: the predictor needs its full rank, so the cheap-matrix route to the assets cap is closed at this rank",
+  "xitem": "a predictor fitted on the previous item loses 18.18% on the 22 items it applies to, against 13.04% for the item's own fit: the oracle buys about 5 points, i.e. 1.2 items. Small compared with the 13% base loss, so a global fit would not turn A into a <=5% arm",
+  "spend": "the registered arms and the two exploratory cells all ran; no cell was dropped for budget"
+ },
+ "verdict": {
+  "primary": "INVALID",
+  "reason": "gate failed: {\"identity_at_top_with_ties\": true, \"all8_is_worst\": false}",
+  "substantive": "INVALID by the registered gate (the rank-64 cell is worse than the positive control), and the substance is not ambiguous: A loses 13.04%, a different triple loses 8.70%, and the per-item predictor costs more ratio than the dropped groups save. The top-three route is dead at this reconstruction quality"
+ },
+ "net_ratio": {
+  "base_ratio": 86.82,
+  "third_place": 137.27,
+  "n_items": 23,
+  "sum_orig_bytes": 55828168704,
+  "table": {
+   "1": {
+    "dropped_groups": 1,
+    "kept_fraction": 0.875,
+    "predictor_mb": 16.52,
+    "ratio_if_charged_per_item": 59.2,
+    "ratio_if_global_assets": 99.22,
+    "ratio_if_int8_per_item": 74.2,
+    "rank64": {
+     "mb": 9.44,
+     "ratio_if_charged_per_item": 71.6,
+     "ratio_if_global_assets": 99.22
+    },
+    "rank32": {
+     "mb": 4.72,
+     "ratio_if_charged_per_item": 83.2,
+     "ratio_if_global_assets": 99.22
+    },
+    "rank16": {
+     "mb": 2.36,
+     "ratio_if_charged_per_item": 90.5,
+     "ratio_if_global_assets": 99.22
+    }
+   },
+   "2": {
+    "dropped_groups": 2,
+    "kept_fraction": 0.75,
+    "predictor_mb": 28.31,
+    "ratio_if_charged_per_item": 49.3,
+    "ratio_if_global_assets": 115.76,
+    "ratio_if_int8_per_item": 69.1,
+    "rank64": {
+     "mb": 9.44,
+     "ratio_if_charged_per_item": 79.8,
+     "ratio_if_global_assets": 115.76
+    },
+    "rank32": {
+     "mb": 4.72,
+     "ratio_if_charged_per_item": 94.5,
+     "ratio_if_global_assets": 115.76
+    },
+    "rank16": {
+     "mb": 2.36,
+     "ratio_if_charged_per_item": 104.1,
+     "ratio_if_global_assets": 115.76
+    }
+   },
+   "3": {
+    "dropped_groups": 3,
+    "kept_fraction": 0.625,
+    "predictor_mb": 35.39,
+    "ratio_if_charged_per_item": 45.9,
+    "ratio_if_global_assets": 138.91,
+    "ratio_if_int8_per_item": 69.0,
+    "rank64": {
+     "mb": 9.44,
+     "ratio_if_charged_per_item": 90.2,
+     "ratio_if_global_assets": 138.91
+    },
+    "rank32": {
+     "mb": 4.72,
+     "ratio_if_charged_per_item": 109.4,
+     "ratio_if_global_assets": 138.91
+    },
+    "rank16": {
+     "mb": 2.36,
+     "ratio_if_charged_per_item": 122.4,
+     "ratio_if_global_assets": 138.91
+    }
+   },
+   "4": {
+    "dropped_groups": 4,
+    "kept_fraction": 0.5,
+    "predictor_mb": 37.75,
+    "ratio_if_charged_per_item": 46.9,
+    "ratio_if_global_assets": 173.64,
+    "ratio_if_int8_per_item": 73.9,
+    "rank64": {
+     "mb": 9.44,
+     "ratio_if_charged_per_item": 103.7,
+     "ratio_if_global_assets": 173.64
+    },
+    "rank32": {
+     "mb": 4.72,
+     "ratio_if_charged_per_item": 129.8,
+     "ratio_if_global_assets": 173.64
+    },
+    "rank16": {
+     "mb": 2.36,
+     "ratio_if_charged_per_item": 148.6,
+     "ratio_if_global_assets": 173.64
+    }
+   }
+  },
+  "reading": "the 138.91x ladder entry assumes the predictor matrix is free. Charged per item it is not: k=3 costs 35.39 MB against a 401.9 MB kept archive on 23 items, so the ratio falls to 45.9x -- below the 86.82x we already have. Only a matrix stored once (assets) reaches 138.91x, and only a factorised one comes close while still being paid per item.",
+  "verdict": "top three needs a global (assets) predictor and a loss <= 5%; with a per-item predictor the top-three route is worse than the current codec whatever the loss is"
+ },
+ "cost_caveat": {
+  "oracle": "the ridge predictor is fitted per item on the data it reconstructs, so every loss here is a LOWER bound on a real codec's",
+  "assets": "a global matrix in assets.pt is not counted by the score formula, but the repo's own guard is 100 MiB and v10 already spends ~91 MiB of it",
+  "rate": "the ratio arithmetic assumes the codec's per-element rate is unchanged when 3 of 8 groups go; re-spending the saved budget on the kept groups would make it pessimistic, and this run does not do that"
+ },
+ "run": {
+  "items": 23,
+  "cells_dir": "/work/<USER>/compress-loop/747275bdb6f4-1213014809-3152610/out/n7g_cells",
+  "per_cell": {
+   "identity": 43.2,
+   "all8_bits2": 71.2,
+   "A_257": 48.1,
+   "B_157": 54.2,
+   "B_247": 46.6,
+   "B_256": 50.2,
+   "C_246": 49.0,
+   "C_057": 50.5,
+   "A_257_r64": 57.2,
+   "A_257_xitem": 46.6
+  },
+  "gpu_s": 584.6,
+  "su": 9.74,
+  "harness_identity_agreement": {
+   "agree": 5,
+   "of": 5
+  }
+ },
+ "spend": {
+  "job": "1024323",
+  "elapsed_s": 615,
+  "gpu_s": 584.6,
+  "su_job": 10.25,
+  "su_failed_submits": 0.5,
+  "su_total": 10.75,
+  "cap_su": 12.0,
+  "note": "one submit lost to a selftest bug (22 s), one to a 1e-6 tolerance on a 2-dp value (8 s); both failed inside the selftest, before any model load or item"
+ }
+}

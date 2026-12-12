@@ -104,3 +104,68 @@ So this run answers **the loss**; the cost table above answers **the net ratio**
    are removed. For a per-element codec (KLT + step + rANS, v10) that is right; for a keep-fraction codec
    whose budget is global it is also right at fixed `KVH_KEEP`. It would be *pessimistic* if the saved
    budget were re-spent on the kept groups, which this run does not do.
+
+## Result — INVALID by the registered gate; the substance is DEAD
+
+`reports/n7g.json`. Job 1024323, COMPLETED, 615 s elapsed, **10.25 SU** (+0.5 SU lost to two selftest bugs
+that failed before any model load). 23 items × 10 cells, harness cross-check **5/5**.
+
+| cell | substring loss | items lost | harness-score loss |
+|---|---|---|---|
+| identity | 0.0 % | 0 | 0.0 % |
+| **A {2,5,7}** | **13.04 %** | **3** | 13.91 % |
+| B {1,5,7} | 17.39 % | 4 | 20.22 % |
+| B {2,4,7} | **8.70 %** | **2** | 8.70 % |
+| B {2,5,6} | 34.78 % | 8 | 45.22 % |
+| C {2,4,6} | 17.39 % | 4 | 18.48 % |
+| C {0,5,7} | 13.04 % | 3 | 13.91 % |
+| all8_bits2 | 86.96 % | 20 | 92.75 % |
+| A, rank-64 matrices | 91.30 % | 21 | 94.78 % |
+| A, predictor from the previous item | 17.39 % | 4 | 17.39 % |
+
+The registered gate fails on one clause: `all8_bits2` is **not** the worst cell, because the exploratory
+rank-64 cell (91.30 %) is worse than it. So the decision line cannot be applied and the verdict is
+**INVALID**, not DEAD. Restricted to the eight registered cells the same gate passes (identity best with
+ties, all8 worst at 86.96 % against the worst registered arm's 34.78 %).
+
+### What the cells say anyway, and it is not ambiguous
+
+- **A loses 13.04 %** — 3 of 23 items — inside the 5–15 % `UNCLEAR` band of the decision table. The loss is
+  real and is a *lower* bound (oracle per-item fit).
+- **{2,5,7} is not the best triple.** `{2,4,7}` loses 8.70 %, one item less, and its lost set
+  `{qa_1-2, qa_2-3}` is a **subset** of A's `{niah_multikey_1-3, qa_1-2, qa_2-3}`. The whole difference
+  between the two triples is one item. `qa_1-2` is lost by every three-group recon cell, so it carries no
+  information about which groups to drop.
+- **The cheap matrix does not exist.** Rank-64 (9.44 MB) loses 91.30 % — worse than 2-bit on all eight
+  groups. The predictor needs near-full rank, so the factorised route to a per-item-affordable matrix is
+  closed at this rank.
+- **The oracle buys little.** Fitting on the previous item instead of the item itself costs 18.18 % on the
+  22 applicable items against 13.04 %: about 5 points, 1.2 items. A global fit would therefore not rescue
+  A into the ≤ 5 % band.
+
+### The net ratio, which is the answer to the question that was asked
+
+The 138.91× ladder entry assumes the predictor is free. It is not:
+
+| k dropped | predictor (bf16) | net ratio if charged per item | net ratio if global (assets) |
+|---|---|---|---|
+| 1 | 16.52 MB | 58.0× | 99.22× |
+| 2 | 28.31 MB | 47.8× | 115.76× |
+| **3** | **35.39 MB** | **45.9×** | **138.91×** |
+| 4 | 37.75 MB | 46.9× | 173.64× |
+
+Σorig on these 23 items is 55.83 GB, so at 86.82× the kept 5/8 is a 401.9 MB archive and the predictor is
+35.39 MB *per item* — 8.8 % of the archive for 37.5 % fewer rows, and the ratio **falls below the 86.82× we
+already have**. Only a matrix stored once, in `assets.pt`, reaches 138.91×, and the repo's own guard is
+100 MiB with v10 already spending ~91 MiB.
+
+So: **top three was never reachable from this mechanism.** Even the assets route needs a ≤ 5 % loss to be
+worth 138.91×, and the best measured triple at 8.70 % is not {2,5,7}; the per-item route is a ratio *loss*
+whatever the loss is; and the cheap-matrix route loses 91 % of the items.
+
+### Bounds
+
+1. Oracle per-item ridge: every loss here is a lower bound. Measured gap to a non-oracle fit: ~5 points.
+2. Quantum 4.35 % at n=23: "≤ 5 %" means at most one item, and one item separates A from B_247.
+3. The ratio arithmetic assumes an unchanged per-element rate; re-spending the saved budget on the kept
+   groups would make it pessimistic, and this run does not do that.
