@@ -370,7 +370,7 @@ def extract_parent_v(decompressed, counts, nsink):
     out = []
     for l, (V, valid) in enumerate(((d[1], d[2]) for d in decompressed)):
         per_head = valid[0].sum(-1).long().cpu()  # [H]: nsink + kept rows, prefix-shaped
-        if not torch.equal(per_head, nsink + counts[l]):
+        if not torch.equal(per_head, nsink + counts[l].to(per_head.device)):
             raise ValueError(f"layer {l}: the decompressed validity mask {per_head.tolist()} "
                              f"does not match nsink + counts {(nsink + counts[l]).tolist()}")
         rows = torch.cat([V[0, h, nsink:nsink + int(counts[l][h])]

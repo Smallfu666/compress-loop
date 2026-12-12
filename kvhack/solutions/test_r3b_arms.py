@@ -232,6 +232,24 @@ class TestArms(unittest.TestCase):
             last = ns + int(cap["counts"][l].max())
             self.assertEqual(float(V[l][0, :, last:].abs().sum()), 0.0)
 
+    def test_extract_parent_v_aligns_count_device(self):
+        from unittest.mock import patch
+        cap = synth_capture(seed=55)
+        canvas = synth_assets(7)
+        arch = g.encode_arm(cap, g.arm_steps("A", cap, None), kinds=("k", "v"), assets=canvas)
+        decoded = g.v10_decompress_equivalence(arch, cap, assets=canvas)
+        seen = []
+        original_to = torch.Tensor.to
+
+        def capture(self, *args, **kwargs):
+            if args and isinstance(args[0], torch.device):
+                seen.append(args[0])
+            return original_to(self, *args, **kwargs)
+
+        with patch.object(torch.Tensor, "to", new=capture):
+            g.extract_parent_v(decoded, cap["counts"], cap["nsink"])
+        self.assertIn(torch.device("cpu"), seen)
+
     def test_kill_payload_rule_and_fit(self):
         fits = [synth_capture(seed=10 + i) for i in range(2)]
         kills = [synth_capture(seed=20 + i) for i in range(2)]
