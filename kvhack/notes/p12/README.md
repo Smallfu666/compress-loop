@@ -14,3 +14,15 @@ Run in the local contest environment from the repo root, using the already cache
     HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 python -u kvhack/notes/p12/multiplicity.py
 
 Use Qwen3-0.6B in float32 with P11's synthetic document seeds 11, 12 and 13. Each prefix is evaluated with the first six held lookup lines, indices 4, 9, 14, 19, 24 and 29. The compressor sees only 64 causal prefix queries per query head and no lookup lines. Compare full, fixed 10% selection, one more retained slot and sparse counts on the same teacher queries. Sum attention output SSE and log-normalizer SSE over all held lines. Stop unless copies save at least 10% of pooled output SSE over simple eviction, beat one extra slot on output SSE and do not increase pooled log-normalizer SSE over eviction. The pre-registered target concerns attention statistics on a smaller model. There is no generation, quantization or official score.
+
+## CPU result
+
+Commit 4c5031a, 4 tests passed. All three documents finished, with six independent held lookup lines each, 224 KV heads per document. The 7,168-byte count table per document expanded 158,592 retained rows across the three documents by another 102,180. Longest document took 43.00 seconds on CPU. See the [full experiment record](https://github.com/Smallfu666/compress-loop/issues/105).
+
+| Method | Held output SSE | Held log-normalizer SSE |
+|---|---:|---:|
+| Drop | 2,299,842.96 | 44,376.72 |
+| One more ordinary row per head | 2,290,722.63 | 44,291.52 |
+| Sparse copies | 2,539,885.55 | 32,084.22 |
+
+The count table reduced log-normalizer SSE by 27.70% but increased output SSE by 10.44%. It lost on output to both controls on all three documents. One possibility is that retained values poorly represent the lost ones on new queries. This run did not isolate why. Stop this variant.
