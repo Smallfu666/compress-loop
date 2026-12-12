@@ -90,3 +90,37 @@ not in *which* layers get the rows.
 - `tools/sens.py --corpus file --text <file>`: sensitivity without a dataset cache, so any proposer can
   measure offline on the GPU node.
 - `notes/r1c_layers.json`: the 36-layer price/drop table, reusable by whoever attacks selection next.
+
+## Calibration against the dev numbers, and why the 8/28 split loses
+
+Controller's RULER dev2 16k (26 items, identity-relative P): keep .20 → 89.88, .12 → 87.19, .10 → 82.64.
+Treating the loss `L(p) = 89.88 − P(p)` as spread over the 36 layers with my measured sensitivity weights
+(`w_l = s_l / mean(s)`, mean 1, spread 1.6–1.8×), and reading `L` off the dev points themselves
+(log-linear in 1/p, since damage accelerates as keep falls):
+
+| policy | avg keep | predicted loss | predicted P |
+|---|---|---|---|
+| flat .12 | .120 | 2.69 pts | **87.19** (identity) |
+| 8 mid-depth layers at .22, 28 at .09 | .118 | 7.58 pts | **82.30** |
+| 8 most sensitive layers at .22, 28 at .09 | .118 | 7.57 pts | **82.31** |
+| same, with the .10 point read as 85.10 instead of 82.64 (the ±2.5 noise) | .118 | 4.56 pts | ~85.3 |
+
+So the proposal is **4.9 points worse than flat .12**, or 1.9 points worse under the most favourable reading
+of the noisy .10 point — not equal to .20. The reason is arithmetic and does not depend on my sensitivity
+numbers being exact:
+
+- at keep .12 the eight protected layers are already near-undamaged, so raising them to .22 can recover at
+  most `8 × 2.69/36 = 0.60` points;
+- dropping the other 28 to .09 adds `28 × (10.3 − 2.69)/36 ≈ 5.9` points, because .09 sits deep in the
+  convex part of the curve where each further row removed costs several times what it cost at .12.
+
+Concentrating damage only wins if the loss is *concave* in keep or if the sensitivity contrast is larger than
+the convexity. Here the dev curve is strongly convex (`L` grows ~3.5× faster per unit 1/p below .12 than
+above) and the sensitivity contrast is only 1.6–1.8×, so uniform keep is the optimum; the best per-layer
+deviation my model finds at avg .12 is `+0.30%` loss, i.e. **−0.06 points**. The 2.69 points cannot come
+from *which* layers get the rows.
+
+What would the split need? For 28 layers at .09 to break even against 36 at .12 the loss at .09 would have to
+be within 1.29× the loss at .12 (`28·L(.09) ≤ 36·L(.12)`). Measured/extrapolated, it is 3.8× (or 1.5× in the
+noise-favourable case). No sensitivity weighting closes that gap, because the protected layers are already at
+almost zero loss.
