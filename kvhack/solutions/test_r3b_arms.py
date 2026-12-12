@@ -232,6 +232,72 @@ class TestArms(unittest.TestCase):
             last = ns + int(cap["counts"][l].max())
             self.assertEqual(float(V[l][0, :, last:].abs().sum()), 0.0)
 
+    def test_parent_mask_migrates_before_nonzero(self):
+        import os as _os
+        import tempfile
+        from unittest.mock import patch
+
+        class Guard(torch.Tensor):
+            migrated = [False]
+
+            def cpu(self):
+                self.__class__.migrated[0] = True
+                return self.as_subclass(torch.Tensor)
+
+            def nonzero(self, *args, **kwargs):
+                assert self.__class__.migrated[0], "mask-derived indexing happened before .cpu()"
+                return self.as_subclass(torch.Tensor).nonzero(*args, **kwargs)
+
+        l, h, d, n = L, H, D, 256
+        generator = torch.Generator().manual_seed(26)
+        kv = [(torch.randn(1, h, n, d, generator=generator),
+               torch.randn(1, h, n, d, generator=generator)) for _ in range(l)]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "parent.pt"
+            write_synthetic_assets(path, layers=l, heads=h, dim=d, hidden=16, seed=5)
+            previous = dict(_os.environ)
+            try:
+                _os.environ.update(dict(KVH_ASSETS=str(path), KVH_SCORE="kvzap", KVH_KEEP="0.2",
+                                        KVH_STEP_K="1.6", KVH_STEP_V="1.5", KVH_TAILSTEP="0.5",
+                                        KVH_RND="0.5", KVH_PRED="0"))
+                comp = v10.KVCompressor(None, None)
+                comp.seen = {li: torch.rand(h, n, generator=generator) for li in range(l)}
+                archive = comp.compress(kv, [], {"input_ids": None, "context_length": n,
+                                                "query_window": 1})
+                parent = comp.decompress(archive)
+            finally:
+                _os.environ.clear(); _os.environ.update(previous)
+
+        nsink, nbody = archive["nsink"], n - archive["nsink"]
+        bound_mask = v10._decode_mask2(archive["mask"], l * h, nbody, archive["ntail"]).view(l, h, nbody)
+        guard = None
+        real_decode = v10._decode_mask2
+
+        def observe(packed, rows_arg, nbody_arg, ntail_arg):
+            nonlocal guard
+            decoded = real_decode(packed, rows_arg, nbody_arg, ntail_arg).view(l, h, nbody_arg)
+            guard = Guard(decoded)
+            return guard
+
+        with patch.object(v10, "_decode_mask2", new=observe):
+            captured = g.freeze_capture_from_parent(
+                kv, archive, parent, torch.zeros(l, h, d, d),
+                list(range(n + 128)), "0" * 64, 0, "fit")
+        assert guard.__class__.migrated[0]
+        normalized_mask = v10._decode_mask2(archive["mask"], l * h, nbody, archive["ntail"]).view(l, h, nbody).cpu()
+        self.assertTrue(torch.equal(captured["mask"], normalized_mask))
+        self.assertEqual(captured["mask"].dtype, torch.bool)
+        reconstructed_v = g.rebuild_v(captured)
+        for layer in range(l):
+            expected_counts = normalized_mask[layer].sum(1).long()
+            expected_head, expected_rows = normalized_mask[layer].nonzero(as_tuple=True)
+            self.assertTrue(torch.equal(captured["counts"][layer], expected_counts))
+            self.assertTrue(torch.equal(captured["head"][layer], expected_head.short()))
+            self.assertTrue(torch.equal(captured["rows"][layer], expected_rows.int()))
+            expected_v = g.extract_parent_v([parent[layer]], [expected_counts], nsink)[0]
+            self.assertTrue(torch.equal(captured["V_dec"][layer], expected_v))
+            self.assertTrue(torch.equal(reconstructed_v[layer], parent[layer][1]))
+
     def test_extract_parent_v_aligns_count_device(self):
         from unittest.mock import patch
         cap = synth_capture(seed=55)

@@ -400,7 +400,7 @@ def freeze_capture_from_parent(kv, obj, decompressed, sigma_q, ids, digest, inde
     d, n, nsink, ntail = obj["dim"], obj["n"], obj["nsink"], obj["ntail"]
     nbody = n - nsink
     dev = kv[0][0].device
-    mask = v10._decode_mask2(obj["mask"], L * H, nbody, ntail).view(L, H, nbody)
+    mask = v10._decode_mask2(obj["mask"], L * H, nbody, ntail).view(L, H, nbody).cpu()
     counts = [mask[l].sum(1).long() for l in range(L)]
     V_dec = extract_parent_v(decompressed, counts, nsink)
     cos, sin = v10.rope_cos_sin(n, d, dev)
