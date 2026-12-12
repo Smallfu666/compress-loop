@@ -65,3 +65,38 @@ change, decode untouched (the keep mask already travels in the stream). Cost is 
 per-`(layer, head, token)` KVzap score and attention mass from the same forward, top-`f` overlap, mass retained by
 each ranker, oracle headroom, and per-layer breakdown. Hand it to whoever runs the shared measurement; it needs
 only the model and reads no eval data.
+
+## Measured (interactive srun, 1x H200, whole allocation 69 s of work)
+
+Two prefill probes on generic prose, same forward for both scores: `notes/r1a_probe.py`. Text = this repo's own
+markdown (public prose, no eval item). KVzap scored in the hidden dtype exactly as `v10.observe_prefill` does.
+
+| keep | overlap(attn top-f, kvzap top-f) | mass kept by attn-mass | mass kept by KVzap | mass kept by random |
+|---|---|---|---|---|
+| .10 | **0.168** (16k) / **0.177** (4k) | 0.560 / 0.458 | **0.121 / 0.120** | 0.100 |
+| .18 | 0.289 / 0.293 | 0.692 / 0.586 | 0.224 / 0.232 | 0.180 |
+| .20 | 0.316 / 0.316 | 0.717 / 0.612 | 0.250 / 0.262 | 0.200 |
+
+`headroom_at_0.10`: KVzap drops 87.9 % of the attention mass; a perfect ranker would drop 44.0 %. Half of the
+dropped mass is recoverable (`recoverable_share_of_dropped` 0.499 at 16k, 0.384 at 4k).
+
+Per layer at keep .10 the overlap is 0.049-0.421 (median 0.183-0.225): the miss is spread over all 36 layers, not
+concentrated in a few, so a per-layer fix does not subsume it.
+
+**Drop-if verdict: overlap 17 % < 70 % → the axis is alive; it is nowhere near the 90 % kill line.**
+
+The uncomfortable half of the same measurement: attention mass is *more* spread than value energy (top 10 % of rows
+hold 46-56 % of the mass at keep .10, vs 74.6 % of the value energy from the earlier CPU control). Even a perfect
+mass ranker therefore drops ~44 % of the mass, and mass is not the same thing as "mattered for the answer" — sinks
+and filler carry mass too. So the number above is an upper bound on what re-ranking can buy, not a P prediction.
+
+Deployability is settled: mass is computable inside `observe_prefill` from the eval document's own q,k (zero side
+info, question-agnostic), and this run did 4k with all 4096 queries plus 16k with 1024 strided queries in 69 s
+including model load — a few seconds per item at eval time.
+
+## Shared artifact (for the other proposers)
+
+`out/attn_kvzap_16k.pt` sha256 `22f6e1786df4b2eb4b8364a9f30d49bf57e51ab34f9f692f75701b9eafe1071d`,
+`out/attn_kvzap_4k.pt` sha256 `cce0ab9c56347b5fb57a62f9f5ec2e2aedd50588a667863fc569a48419bfec20`:
+`{"kvzap": Tensor[36,8,S] f32, "mass": Tensor[36,8,S] f32, "meta": {...}}`, axes `[layer, kv_head, token]`,
+`mass` = mean over the query subset of the causal softmax weight, summed over the 4 query heads of that kv head.
