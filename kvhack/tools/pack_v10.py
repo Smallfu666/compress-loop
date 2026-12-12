@@ -11,6 +11,7 @@ as int8 with one scale per column: 72 MiB for a 36-layer 1024-wide basis instead
 import argparse
 import ast
 import hashlib
+import json
 import os
 import re
 import sys
@@ -126,8 +127,26 @@ def parse_args(argv, *, sensitivity=False):
         p.add_argument("--sens", help="sens.py output with mult [layers, 2] in K, V order")
         p.add_argument("--pred", help="fit_pred.py output to embed and enable")
         p.add_argument("--pred-previous-layer", action="store_true", help="pack the fit that uses the previous layer")
+        p.add_argument("--bytes-probe", help="c26 per-item JSONL for choosing the KVH_PACK2=1 layout")
     p.add_argument("overrides", nargs="*", metavar="KVH_NAME=value")
     return p.parse_args(argv)
+
+
+def choose_pack2_layout(sizes):
+    if sizes["blob_tables"] < min(sizes["mask"], sizes["blob"]):
+        return "tables"
+    return "blob" if sizes["blob"] < sizes["mask"] else "mask"
+
+
+def measured_pack2_layout(path, arm):
+    with open(path) as stream:
+        rows = [r for r in map(json.loads, stream) if r["arm"] == arm]
+    if not rows or len({r["id"] for r in rows}) != len(rows):
+        raise SystemExit(f"empty or duplicate {arm} items in the byte probe")
+    if not all(r["decoded_bit_identical"] for r in rows):
+        raise SystemExit("pack2 changed a decoded probe item")
+    return choose_pack2_layout({k: sum(r["archive_variants"][k] for r in rows)
+                                for k in ("mask", "blob", "blob_tables")})
 
 
 def load_pred(args, var):
@@ -183,6 +202,11 @@ def main(argv=None):
         raise SystemExit("KVH_PRED must agree with --pred")
     if a.pred_previous_layer and not a.pred:
         raise SystemExit("--pred-previous-layer requires --pred")
+    layout = None
+    if a.bytes_probe:
+        if vals.get("KVH_PACK2") != "1" or pred_mode not in ("int", "0"):
+            raise SystemExit("--bytes-probe requires KVH_PACK2=1 and a plain or integer control")
+        layout = measured_pack2_layout(a.bytes_probe, "int" if pred_mode == "int" else "plain")
 
     key = f"{'head' if a.unit == 'head' else 'lay'}_{a.fit}"
     store = torch.load(a.klt, map_location="cpu", weights_only=True)
@@ -223,6 +247,12 @@ def main(argv=None):
         raise SystemExit(f"{dst} is {size} bytes, over the {LIMIT}-byte limit")
 
     src = open(os.path.join(HERE, "..", "solutions", "v10.py")).read()
+    if layout is not None:
+        default = 'PACK2_LAYOUT = "tables"'
+        if src.count(default) != 1:
+            raise SystemExit("cannot locate the pack2 layout in v10")
+        src = src.replace(default, f"PACK2_LAYOUT = {layout!r}")
+        print(f"c26 probe selected the {layout} layout")
     before, local = src.split("            # Begin local symbol dump\n")
     _, after = local.split("            # End local symbol dump\n")
     src = before + after

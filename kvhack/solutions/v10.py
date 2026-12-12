@@ -9,7 +9,7 @@ Everything fixed lives in one assets.pt (built by tools/pack_v10.py): the KVzap 
 with one scale per column, which is re-orthonormalised after loading, and optional layer-by-kind step multipliers.
 Env, frozen to literals in the packed file:
 KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
-KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_ASSETS, KVH_LOG.
+KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_PACK2, KVH_ASSETS, KVH_LOG.
 """
 import json
 import math
@@ -30,6 +30,7 @@ THETA = 1_000_000.0
 SINK = 4  # first tokens: v8's 4-bit row quantiser, outside the transform
 TAIL = int(os.environ.get("KVH_TAIL", "128"))  # last tokens: always kept, coded with a smaller step
 NGRP = 50  # 25 groups per vector kind: clamp(bin, -4, 20) + 4, plus 25 for V
+PACK2_LAYOUT = "tables"  # the packer can freeze the layout selected by the real-item byte probe
 BIN_LO, BIN_HI = -4, 20
 REPLAY_CHUNK = 2048
 REPLAY_QSUB = 1024
@@ -117,6 +118,189 @@ def unpack_mask(p, rows, n):
         return torch.zeros(rows, 0, dtype=torch.bool, device=p.device)
     w = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.int16, device=p.device)
     return ((p.to(torch.int16)[:, :, None] & w) > 0).reshape(rows, -1)[:, :n]
+
+
+def _mask_model(bits):
+    # Each lane starts at a tile boundary with a zero left neighbor.
+    left = torch.zeros_like(bits)
+    left[:, :, 1:] = bits[:, :, :-1]
+    after_one = left.sum((1, 2))
+    ones = bits.sum((1, 2))
+    both = (bits & left).sum((1, 2))
+    total = torch.stack((bits[0].numel() - after_one, after_one), 1)
+    count = torch.stack((ones - both, both), 1)
+    # p[row, left_bit] is the frequency of a one out of 4096.
+    p = ((4096 * count + total // 2) // total.clamp_min(1)).clamp(1, 4095)
+    rate = -(count * (p / 4096).log2() + (total - count) * (1 - p / 4096).log2()).sum(1)
+    return p, rate
+
+
+def _encode_mask2(packed, n, ntail=0):
+    rows = packed.shape[0]
+    if rows == 0:
+        return packed
+    main = n - ntail
+    mask = unpack_mask(packed.cpu(), rows, n)
+    if ntail and not mask[:, main:].all():
+        return packed
+    if main == 0:
+        return packed.new_empty(0)
+    width = min(main, 512)
+    bits = F.pad(mask[:, :main], (0, -main % width)).reshape(rows, -1, width)
+    delta = bits.clone()
+    delta[1:] ^= bits[:-1]
+    p, rate = _mask_model(bits)
+    pd, rd = _mask_model(delta)
+    use_delta = rd < rate
+    bits = torch.where(use_delta[:, None, None], delta, bits)
+    p = torch.where(use_delta[:, None], pd, p)
+    tiles = bits.shape[1]
+    bits = bits.reshape(-1, width).T.contiguous()
+    p0, p1 = p.repeat_interleave(tiles, dim=0).unbind(1)
+    # Binary rANS uses 12 probability bits and emits one 16-bit word on renormalization.
+    state = torch.full_like(p0, 1 << 15)
+    words = []
+    for t in reversed(range(width)):
+        one = torch.where(bits[t - 1], p1, p0) if t else p0
+        freq = torch.where(bits[t], one, 4096 - one)
+        start = torch.where(bits[t], 4096 - one, 0)
+        emit = state >= (freq << 19)
+        words.append(state[emit].to(torch.int16))
+        state = torch.where(emit, state >> 16, state)
+        state = ((state // freq) << 12) + (state % freq) + start
+    p[:, 0] |= use_delta.long() << 12
+    coded = torch.cat((state.int().view(torch.uint8), p.short().flatten().view(torch.uint8),
+                       torch.cat(words[::-1]).view(torch.uint8)))
+    return coded.to(packed.device) if coded.numel() < packed.numel() else packed
+
+
+def _decode_mask2(packed, rows, n, ntail):
+    if packed.ndim == 2:
+        return unpack_mask(packed, rows, n)
+    main = n - ntail
+    if not main:
+        return torch.ones(rows, n, dtype=torch.bool, device=packed.device)
+    width = min(main, 512)
+    tiles = (main + width - 1) // width
+    lanes = rows * tiles
+    data = packed.cpu()
+    state = data[:4 * lanes].view(torch.int32).long()
+    end = 4 * (lanes + rows)
+    p = data[4 * lanes:end].view(torch.int16).long().view(rows, 2)
+    use_delta = (p[:, 0] >> 12).tolist()
+    p[:, 0] &= 4095
+    p0, p1 = p.repeat_interleave(tiles, dim=0).unbind(1)
+    words = data[end:].view(torch.int16)
+    bits = torch.empty(width, lanes, dtype=torch.bool)
+    cursor = 0
+    one = p0
+    for t in range(width):
+        slot = state & 4095
+        bit = slot >= 4096 - one
+        bits[t] = bit
+        freq = torch.where(bit, one, 4096 - one)
+        state = freq * (state >> 12) + slot - torch.where(bit, 4096 - one, 0)
+        pull = state < (1 << 15)
+        size = int(pull.sum())
+        state[pull] = (state[pull] << 16) | (words[cursor:cursor + size].long() & 65535)
+        cursor += size
+        one = torch.where(bit, p1, p0)
+    if cursor != words.numel() or not (state == (1 << 15)).all():
+        raise ValueError("corrupt pack2 mask")
+    mask = bits.T.contiguous().view(rows, -1)[:, :main]
+    for row, used in enumerate(use_delta):
+        if used:
+            mask[row] ^= mask[row - 1]
+    return F.pad(mask, (0, ntail), value=True).to(packed.device)
+
+
+def _pack2_fields(obj):
+    mask = _encode_mask2(obj["mask"], obj["n"] - obj["nsink"], obj["ntail"])
+    return dict(obj, mask=mask)
+
+
+def _blob_parts(obj):
+    # The directory records tensor shapes and dtypes. Align slices for typed views on load.
+    parts = []
+    padding = obj["mu"].new_zeros(7, dtype=torch.uint8)
+    length = 0
+
+    def describe(value):
+        nonlocal length
+        if isinstance(value, torch.Tensor):
+            pad = -length % 8
+            if pad:
+                parts.append(padding[:pad])
+            raw = value.contiguous().reshape(-1).view(torch.uint8)
+            parts.append(raw)
+            length += pad + raw.numel()
+            return {"t": [str(value.dtype).split(".")[-1], list(value.shape)]}
+        if isinstance(value, dict):
+            return {k: describe(v) for k, v in value.items()}
+        if isinstance(value, tuple):
+            return {"tuple": [describe(v) for v in value]}
+        if isinstance(value, list):
+            return [describe(v) for v in value]
+        return value
+
+    directory = zlib.compress(json.dumps(describe(obj), separators=(",", ":")).encode())
+    footer = directory + len(directory).to_bytes(4, "little")
+    parts.append(torch.frombuffer(bytearray(footer), dtype=torch.uint8))
+    return length + len(footer), parts
+
+
+def _pack2_blob(obj, *, compact_tables=True):
+    length, parts = _blob_parts(obj)
+    dev = obj["mu"].device
+    rans = obj["rans"]
+    if compact_tables and rans is not None:
+        fields = ("alpha", "used", "freq")
+        raw = b"".join(rans[k].cpu().contiguous().numpy().tobytes() for k in fields)
+        coded = zlib.compress(raw)
+        if len(coded) < len(raw):
+            stream = {k: v for k, v in rans.items() if k not in fields}
+            stream["tables"] = torch.frombuffer(bytearray(coded), dtype=torch.uint8)
+            new_length, new_parts = _blob_parts(dict(obj, rans=stream))
+            # A full ZIP alignment block covers padding at the end of the storage.
+            if new_length + 64 <= length:
+                parts = new_parts
+    return {"pack2": torch.cat([p.to(dev, non_blocking=True) for p in parts])}
+
+
+def _unpack2_blob(blob):
+    size = int.from_bytes(blob[-4:].cpu().tolist(), "little")
+    directory = json.loads(zlib.decompress(blob[-(size + 4):-4].cpu().numpy().tobytes()))
+    at = 0
+
+    def restore(value):
+        nonlocal at
+        if isinstance(value, dict):
+            if "t" in value:
+                name, shape = value["t"]
+                dtype = getattr(torch, name)
+                at += -at % 8
+                end = at + math.prod(shape) * dtype.itemsize
+                tensor = blob[at:end].view(dtype).view(shape)
+                at = end
+                return tensor
+            if "tuple" in value:
+                return tuple(restore(v) for v in value["tuple"])
+            return {k: restore(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [restore(v) for v in value]
+        return value
+
+    obj = restore(directory)
+    if at != blob.numel() - size - 4:
+        raise ValueError("invalid pack2 directory")
+    rans = obj["rans"]
+    if rans is not None and "tables" in rans:
+        raw = zlib.decompress(rans.pop("tables").cpu().numpy().tobytes())
+        tables = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(blob.device)
+        rans["alpha"] = tables[:NGRP]
+        rans["used"] = tables[NGRP:2 * NGRP]
+        rans["freq"] = tables[2 * NGRP:].view(torch.int16)
+    return obj
 
 
 def _nbytes(x):
@@ -342,6 +526,7 @@ class KVCompressor:
         self.norm = (os.environ.get("KVH_NORM_K", "0"), os.environ.get("KVH_NORM_V", "0"))
         if any(mode not in ("0", "head", "row") for mode in self.norm):
             raise ValueError("KVH_NORM_K and KVH_NORM_V accept 0, head or row")
+        self.pack2 = os.environ.get("KVH_PACK2", "0") == "1"
         self.log = os.environ.get("KVH_LOG", "")
         if model is not None:
             cfg = model.config
@@ -955,6 +1140,10 @@ class KVCompressor:
                                     log=stats if self.log else None), stream)
                 self._dump_index = index + 1
             # End local symbol dump
+            if self.pack2:
+                obj = _pack2_fields(obj)
+                if PACK2_LAYOUT != "mask":
+                    obj = _pack2_blob(obj, compact_tables=PACK2_LAYOUT == "tables")
             return obj
         finally:
             self.seen.clear()
@@ -962,6 +1151,8 @@ class KVCompressor:
     @torch.no_grad()
     @_pred_precision
     def decompress(self, c):
+        if "pack2" in c:
+            c = _unpack2_blob(c["pack2"])
         dev = c["mu"].device
         L, H, d, n = c["layers"], c["heads"], c["dim"], c["n"]
         nsink, ntail = c["nsink"], c["ntail"]
@@ -981,7 +1172,7 @@ class KVCompressor:
         dv = H * d if self.unit == "layer" else d
         steps, tstep = self._read_steps(c["steps"])
         nrows = L * H if self.unit == "head" else L
-        mask = unpack_mask(c["mask"], nrows, nbody)
+        mask = _decode_mask2(c["mask"], nrows, nbody, ntail)
         mask = mask.view(L, H, nbody) if self.unit == "head" else mask.view(L, nbody)
         layout = self._layout(mask, ntail, steps, tstep, H, var)
         if "tiers" in c:
