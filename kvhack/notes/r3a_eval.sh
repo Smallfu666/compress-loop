@@ -26,7 +26,7 @@ BASE=$KVH_STORE/base/${KVH_REV:0:8}
 test -f "$BASE/s16.jsonl" || { echo "no cached identity baseline at $BASE/s16.jsonl"; exit 5; }
 mkdir -p out
 
-for arm in v13_kvzap v13_attn v13_mix; do
+for arm in v13_attn v13_mix; do
   [ -f "out/$arm/compress.py" ] || { echo "missing out/$arm"; exit 6; }
   echo "ARM $arm start $(date +%H:%M:%S)"
   python harness.py out/$arm/compress.py --skip 4 --per-task 2 --lengths 16384 \
@@ -38,7 +38,7 @@ python - "$BASE" <<'PY'
 import json, os, sys
 base = {r["id"]: r for r in map(json.loads, open(os.path.join(sys.argv[1], "s16.jsonl")))}
 print(f"base: {len(base)} items, score_sum {sum(r['score'] for r in base.values()):.2f}")
-for arm in ("v13_kvzap", "v13_attn", "v13_mix"):
+for arm in ("kvzap12", "attn12", "v13_attn", "v13_mix"):
     p = f"out/s16_{arm}.jsonl"
     if not os.path.exists(p):
         print(f"{arm:9s} MISSING"); continue

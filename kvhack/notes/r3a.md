@@ -74,3 +74,51 @@ The proxy is public prose, the slice is 26 RULER items, and mass retention is no
 filler carry mass too. This run decides whether the ranker change is worth anything at this budget, not whether the
 axis reaches 137×. Per K2 only the dev aggregate comes back; no validation, test or answer outside the dev slice is
 touched.
+
+## Measured (dev slice s16, 26 items, identity-relative P, same kept fraction for every arm)
+
+| arm | ranker | P | ratio | kept | max_t |
+|---|---|---|---|---|---|
+| `kvzap12` / `v13_kvzap` | shipped KVzap score | **92.14** | **101.96×** | 0.1202 | 10.6 s |
+| `attn12` | raw attention mass, 1024 queries | **19.21** | 97.83× | 0.1202 | 12.5 s |
+| `v13_attn` | log attention mass (r3c), 1024 queries | **19.21** | 97.77× | 0.1202 | 12.9 s |
+| `attn12r` | per-head rank of the mass | **19.21** | 94.63× | 0.1202 | 11.4 s |
+| `v13_mix` | log mass + log value energy (1,1) | **20.09** | 93.07× | 0.1202 | 12.4 s |
+
+Two jobs: `1018060` (kvzap12, attn12, attn12r; 12 min) and `1018130` (v13_attn, v13_mix; 14 min). The control was
+measured twice independently — r2a's earlier run of the same `compress.py` (sha `1f66735d…`) got the same P 92.14 and
+the same 101.96×.
+
+**Drop-if fired by a factor of 36.** Threshold was `attn − kvzap ≥ +2.0`; measured **−72.93**.
+
+Two implementations of the mechanism (raw mass, and r3c's log mass with a different query stride) land on the same P
+to the digit — 23 of 26 items score identically — so this is the mechanism, not an artifact of one implementation.
+Per-head rank normalisation changes the bytes (94.63×) but not the score. Mixing in value energy, r3c's −12 % on the
+dropped-row damage, buys **+0.88 P** and costs 4.7× of ratio; it is still 72 points below the control.
+
+## Why: attention mass is an equalising objective, and equalising is what destroys P
+
+Each head's softmax mass sums to `hq/hk = 4.0` by construction, so a *global* top-k on mass hands every
+(layer, head) nearly the same share of the budget. On the 16k proxy at keep .12:
+
+| ranker | per-kv-head share of the budget | (layer, head) cells under half the fair share | mass retained |
+|---|---|---|---|
+| KVzap | 3.8 %–18.9 % | **192 / 288** | 0.147 |
+| attention mass | 11.0 %–13.2 % | 61 / 288 | 0.599 |
+| attention, per-head rank | 12.5 % each (exact) | — | — |
+
+The KVzap ranking starves two thirds of the cells and that is *correct*: it is the only ranker here that is free to
+say "this head's rows do not matter". r2a reached the same conclusion from the other side, with a per-head z-scored
+KVzap score that forces an equal per-head budget: P 47.67. Attention mass is that equaliser by construction, so it
+collapses hardest.
+
+**The proxy was wrong in a specific, now-reproducible way.** Retained attention mass ranked the selectors
+0.599 > 0.147 while P ranked them 19.21 < 92.14. Retained mass is not a valid objective for a global budget: it
+rewards exactly the allocation that destroys the model. Any future selection work on this task should be scored by
+something that carries each head's output magnitude (mass × ‖W_O h‖, or a measured downstream effect), not by mass.
+
+## Consequence for the round
+
+At keep .12 the *control itself* is at P 92.14 — 2.86 points below the public 95 gate — at 101.96×. So keep .12 was
+never submittable with the shipped ranker either: the axis had to deliver +3 points, not +6, and it delivered −73.
+The 104×/101.96× point is out of reach without a ranker that beats KVzap *and* a keep budget above .12.
