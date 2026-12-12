@@ -67,7 +67,7 @@ is the load-bearing part and no per-cell budget can be sized from this signal.
 ## GPU status: the job never got an interpreter (5 launches, rc 6, nothing measured)
 
 `dsrun r5a --time 00:15:00 -- bash kvhack/notes/r5a_eval.sh` was submitted five times between 14:31 and 14:36 and
-every one landed on **`25a-hgpn012`**, where no python has `torch` (`python3.9`, the system `python`, and
+every one landed on **`the same H200 node`**, where no python has `torch` (`python3.9`, the system `python`, and
 `~/.conda/envs/gpu-byteplane-scan` all raise `ModuleNotFoundError: torch`; `/opt` carries no sglang image, so the
 script's `/opt/*/lib/python3*/site-packages` fallback has nothing to add).  r3a hit the same node once and a retry
 landed elsewhere; the scheduler gave me the same node five times in a row, so retrying is not a strategy here.
