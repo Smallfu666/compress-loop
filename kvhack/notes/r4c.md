@@ -56,4 +56,54 @@ aggregate comes back: no validation, test or per-item answer outside the dev sli
 
 ## Measured
 
-_(filled in after the run)_
+One job, `dsrun r4c`, job **1019167** (COMPLETED, sacct elapsed 12:24), H200, torch 2.13.0+cu130,
+transformers 5.19.0. Three arms concurrent, 26/26 items each, coverage COMPLETE, every arm kept 0.1202.
+
+| arm | ranker | P | ratio | kept | Δ vs control |
+|---|---|---|---|---|---|
+| `v14_kvzap64` | shipped KVzap score | **90.39** | **101.96×** | 0.1202 | 0.00 |
+| `v14_lastk64` | last-64-query attention mass | **19.94** | 94.16× | 0.1202 | **−70.45** |
+| `v14_lastlogit64` | last-64-query mean pre-softmax logit | **37.55** | 102.31× | 0.1202 | **−52.84** |
+
+Identity baseline score sum 22.90 on the same 26 items; P is identity-relative, paired inside the job.
+
+### Gate 0 passed: the last-k signal is not the all-query signal
+
+`R4C_PROBE` (the lastk arm's first item, n = 15 651, 4 505 184 body slots, its own prefill):
+
+| pair | Spearman, global | Spearman, per-(layer, head) median | top-12 % Jaccard |
+|---|---|---|---|
+| last-64 mass vs all-query mass | **0.295** | 0.194 | 0.171 |
+| last-64 mass vs KVzap | 0.413 | 0.421 | 0.164 |
+| all-query mass vs KVzap | 0.349 | 0.296 | 0.134 |
+| last-64 logit vs KVzap | 0.338 | 0.369 | **0.306** |
+
+The preregistered kill was `> 0.9`; measured 0.295. So the axis was given a fair test — it is a genuinely different
+query set and it selects genuinely different rows — and it still collapsed.
+
+### Drop-if fired
+
+Threshold: `lastk64 − kvzap64 ≥ +2.0`. Measured **−70.45** (35× the threshold, the same order as r3a's −72.93 for
+all-query mass). The axis is dead in this form.
+
+The one thing that survived, as a mechanism result: **the non-equalising form is worth +17.6 P over the equalising
+one.** `lastlogit` (no softmax, so heads can outrank each other) reaches 37.55 against lastk's 19.94 and r3a's
+all-query 19.21, and it has the highest row overlap with KVzap of any attention variant (Jaccard 0.306 vs 0.13–0.17).
+That is direct evidence for r3a's equaliser diagnosis: removing the normalisation helps, by ~4 items' worth of score.
+It is also 52.8 points short, so normalisation was never the whole story.
+
+### Where the damage is: retrieval, not prose
+
+By-task, lastlogit: `niah_single_1` 100 %, `niah_multikey_2` 50 %, `vt` 100 %, `fwe` 100 %, `qa_1` 100 %, but
+`niah_single_2`, `niah_single_3`, `niah_multikey_1/3`, `niah_multivalue`, `niah_multiquery` all **0 %**. lastk is the
+same shape, weaker (`niah_single_1` 50 %, everything else 0 %). Attention-based selection of any form preserves what
+the *context currently looks at* and destroys what a *future question will look for*: the needle is attended to by
+the question's retrieval heads, which compress() cannot see, and the last 64 context tokens attend locally and to
+sinks. Any selector in this family (all-query mass, last-k mass, pre-softmax logit) is therefore anti-correlated with
+the one thing NIAH measures.
+
+### Run-to-run note
+
+The control measured 90.39 here against r3a's 92.14 for the same `compress.py` (sha `d7e23bb0…`) on the same 26
+items — 1.75 points, a different node and interpreter (torch 2.13.0+cu130 / transformers 5.19.0 here). The deltas
+above are paired inside this job, so they are unaffected; the absolute P is only comparable within a job.
