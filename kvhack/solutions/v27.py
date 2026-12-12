@@ -93,16 +93,16 @@ def distill(model, kv, ids, steps=3):
     target = predict(model, kv, rehearsal, n)
     weights = target.exp()
     dtype = kv[0][0].dtype
-    best_loss = math.inf
-    best = None
+    # Optimize only the existing fp16 group radii. The integer lattice is held fixed.
+    discrete = codes.round()
+    delta = torch.zeros_like(scales, dtype=torch.float32)
+    best_loss, best_delta, radius = math.inf, delta, .012
     losses = []
-    divisor = 512
     for step in range(steps+1):
         with torch.set_grad_enabled(step < steps):
-            u = codes.detach().requires_grad_(step < steps)
-            # Straight-through derivative of rounding. The forward pass sees exactly the decoded bins.
-            discrete = u + (u.round()-u).detach()
-            memory = materialize(anchors, scales, discrete, dtype)
+            u = delta.detach().requires_grad_(step < steps)
+            updated = (scales.float() * (1+u)).half()
+            memory = materialize(anchors, updated, discrete, dtype)
             output = predict(model, memory, rehearsal, n)
             loss = (weights * (target - output)).sum(-1).mean()
             if step < steps:
@@ -111,23 +111,18 @@ def distill(model, kv, ids, steps=3):
         if not math.isfinite(value):
             raise ValueError("nonfinite rehearsal loss")
         if value < best_loss:
-            best_loss, best = value, codes
+            best_loss, best_delta = value, delta
             if step < steps:
                 best_grad = grad
         else:
-            divisor *= 8
+            radius *= .25
         losses.append(value)
         if step < steps:
-            # A trust region in integer space. Only high-gain unsaturated bins may move.
-            x = best.round().reshape(len(kv)*2,-1)
-            g = best_grad.reshape_as(x)
-            direction = -g.sign()
-            gain = g.abs() * ((x+direction).abs() <= 3)
-            idx = gain.topk(max(1, x.shape[1]//divisor), dim=1).indices
-            update = direction.gather(1,idx) * (gain.gather(1,idx) > 0)
-            codes = x.scatter_add(1,idx,update).view_as(best)
-        del loss, output, memory, u, discrete
-    return pack(anchors, scales, best), losses
+            g = best_grad.reshape(len(kv)*2,-1)
+            direction = g / g.square().mean(-1,keepdim=True).sqrt().clamp_min(1e-10)
+            delta = (best_delta - radius * direction.clamp(-3,3).reshape_as(delta)).clamp(-.12,.12)
+        del loss, output, memory, u, updated
+    return pack(anchors, (scales.float() * (1+best_delta)).half(), discrete), losses
 
 
 class KVCompressor:

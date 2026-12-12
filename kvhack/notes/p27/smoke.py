@@ -53,7 +53,7 @@ def main():
     elapsed=time.monotonic()-t
     assert before==[p._version for p in model.parameters()] and all(p.grad is None for p in model.parameters())
     assert versions==[a._version for pair in kv for a in pair]
-    assert torch.equal(wire["prefix"],baseline["prefix"]) and torch.equal(wire["scale"],baseline["scale"])
+    assert torch.equal(wire["prefix"],baseline["prefix"]) and torch.equal(wire["packed"],baseline["packed"])
     with tempfile.TemporaryDirectory() as tmp:
         src, out = Path(tmp)/"src.pt", Path(tmp)/"out.pt"
         torch.save(wire,src.open("wb"))
@@ -71,7 +71,7 @@ torch.save(KVCompressor(None,None).decompress(torch.load(sys.argv[2],weights_onl
                 assert torch.isfinite(x).all() and torch.equal(x,y) and x.shape[2]==v27.capacity(ids.numel())
     ratio=sum(a.numel()*2 for pair in kv for a in pair)/size
     print(json.dumps(dict(n=ids.numel(),seconds=elapsed,losses=losses,bytes=size,ratio=ratio,
-                          different_bytes=int((wire["packed"]!=baseline["packed"]).sum()),
+                          different_scales=int((wire["scale"]!=baseline["scale"]).sum()),
                           promote=ratio>120 and elapsed<60 and min(losses)<losses[0])),flush=True)
 
 
