@@ -86,6 +86,10 @@ At identical bytes per head (21 378 B), moving bytes out of the forced tail:
 Both are a one-line change, and both are free in bytes. That is cheaper than a new scorer, and it has to happen
 *before* any scorer comparison means anything.
 
+The nearest measured point to that control is not mine: `notes/ctrl.md` (job 1027135, pending when this was written)
+runs `rand25`, a random selector at keep .25 against KVzap at .25. It is at the wrong keep to settle .03, but it is
+the same question one octave up, and it is the one to read before trusting any selector verdict on this slice.
+
 Prediction on the brief's key control (written before the run): **uniform stride will not beat KVzap on niah**. The
 keep budget is global over (layer, head, token), so a token that scores high survives in many heads at once, which is
 what a needle needs; a stride keeps each token in ~2.4 % of the 288 (layer, head) slots. If the arm comes back with
@@ -109,7 +113,8 @@ cap is soft, one arm fits hard. **The oracle arm itself is not requested** — i
 #137 (geometric coverage at a 5.5 % row budget) and #140 (stratified sample with inverse-probability multiplicities)
 are building coverage *selectors* and score teacher-attention SSE at .055/.11. This note builds no selector, scores
 no attention and measures P at .03; it prices the budget the selector runs in. Not a duplicate, and nothing here
-competes with their drop conditions.
+competes with their drop conditions. `notes/ctrl.md` (ds-CTRL, `rand25` at keep .25) is the closest neighbour: same
+slice, different keep, a selector control rather than a budget decomposition.
 
 ## Caveats
 
