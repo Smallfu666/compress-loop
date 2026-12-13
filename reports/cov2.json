@@ -1,0 +1,1572 @@
+{
+ "issue": "cov2: what k, and should part of the budget stay global",
+ "agent": "ds-COV2",
+ "gpu_su_spent": 0,
+ "geometry": {
+  "layers": 36,
+  "heads": 8,
+  "n": 4096,
+  "sink": 4,
+  "tail": 128,
+  "nbody": 4092,
+  "cells": 288
+ },
+ "source": {
+  "scores": "out/cov2/dell/scores.npy",
+  "capture": "captured/generic4k.pt",
+  "ids": "recovered from layer-0 K, median rel err 2.2e-3",
+  "head": "nvidia/KVzap-linear-Qwen3-8B@bfb0a917",
+  "model": "Qwen3-8B@b968826d, bf16 prefill of 4096 tokens on dell (CPU, 47 s)"
+ },
+ "tail_arithmetic": {
+  "tail_slots": 36864,
+  "keep_where_tail_stops_forcing": 0.03128054740957967,
+  "note": "global keeps max(round(keep*288*nbody), 288*ntail) slots. Below keep = 128/4092 = .0313 the forced tail is the whole budget, so at keep .03 on a 4k context the global baseline keeps exactly the 128 tail tokens and zero body rows. coverage at k = 9 keeps 9 cells on every one of the 4092 body positions including the tail, i.e. its real change is that the tail is thinned from 288 cells to 9. Set KVH_TAIL=0 on both arms to compare allocation and nothing else.",
+  "A_tail_note": "coverage with ntail=128 gives the same counts (9/9/9) as with ntail=0; the tail flag changes WHICH 9 cells the tail positions keep, not how many. So A as shipped thins the tail from 288 cells to 9 cells chosen arbitrarily among the +inf ties."
+ },
+ "slot_table": {
+  "keep_0.03_k9": {
+   "global_tail128": {
+    "cells_per_position": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.0,
+     "p99": 288.0,
+     "max": 288.0,
+     "mean": 9.008797653958945,
+     "sum": 36864.0
+    },
+    "rows_per_cell": {
+     "min": 128.0,
+     "p1": 128.0,
+     "p10": 128.0,
+     "median": 128.0,
+     "p90": 128.0,
+     "p99": 128.0,
+     "max": 128.0,
+     "mean": 128.0,
+     "sum": 36864.0
+    },
+    "slots_total": 36864,
+    "slots_vs_coverage_budget": 1.0009775171065494,
+    "positions_at_1_cell": 0,
+    "positions_starved": 3964,
+    "positions_above_k": 128,
+    "position_share_top1pct": 0.3125,
+    "cell_share_top10pct": 0.09722222222222222
+   },
+   "global": {
+    "cells_per_position": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 2.0,
+     "median": 8.0,
+     "p90": 16.0,
+     "p99": 22.0,
+     "max": 33.0,
+     "mean": 8.640029325513197,
+     "sum": 35355.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 242.00000000000034,
+     "p99": 2506.2099999999987,
+     "max": 3552.0,
+     "mean": 122.76041666666667,
+     "sum": 35355.0
+    },
+    "slots_total": 35355,
+    "slots_vs_coverage_budget": 0.9600032583903552,
+    "positions_at_1_cell": 155,
+    "positions_starved": 108,
+    "positions_above_k": 1674,
+    "position_share_top1pct": 0.028171404327535003,
+    "cell_share_top10pct": 0.8692688445764389
+   },
+   "A_coverage_tail128": {
+    "cells_per_position": {
+     "min": 9.0,
+     "p1": 9.0,
+     "p10": 9.0,
+     "median": 9.0,
+     "p90": 9.0,
+     "p99": 9.0,
+     "max": 9.0,
+     "mean": 9.0,
+     "sum": 36828.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 203.4000000000001,
+     "p99": 2774.159999999999,
+     "max": 3535.0,
+     "mean": 127.875,
+     "sum": 36828.0
+    },
+    "slots_total": 36828,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.8666503747148908
+   },
+   "A_coverage": {
+    "cells_per_position": {
+     "min": 9.0,
+     "p1": 9.0,
+     "p10": 9.0,
+     "median": 9.0,
+     "p90": 9.0,
+     "p99": 9.0,
+     "max": 9.0,
+     "mean": 9.0,
+     "sum": 36828.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 212.90000000000015,
+     "p99": 2860.809999999999,
+     "max": 3649.0,
+     "mean": 127.875,
+     "sum": 36828.0
+    },
+    "slots_total": 36828,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.8909525361138264
+   },
+   "B_floor": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 1.0,
+     "p10": 2.0,
+     "median": 8.0,
+     "p90": 16.90000000000009,
+     "p99": 23.0,
+     "max": 35.0,
+     "mean": 9.0,
+     "sum": 36828.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 258.2000000000003,
+     "p99": 2563.1599999999985,
+     "max": 3630.0,
+     "mean": 127.875,
+     "sum": 36828.0
+    },
+    "slots_total": 36828,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 247,
+    "positions_starved": 0,
+    "positions_above_k": 1770,
+    "position_share_top1pct": 0.027696318018898665,
+    "cell_share_top10pct": 0.8678179645921581,
+    "overlap_with_global": 0.9600032583903552
+   },
+   "C_tier_sum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 3.0,
+     "p10": 6.0,
+     "median": 9.0,
+     "p90": 12.0,
+     "p99": 15.0,
+     "max": 18.0,
+     "mean": 9.0,
+     "sum": 36828.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 249.60000000000014,
+     "p99": 2743.499999999998,
+     "max": 3749.0,
+     "mean": 127.875,
+     "sum": 36828.0
+    },
+    "slots_total": 36828,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1755,
+    "position_share_top1pct": 0.016835016835016835,
+    "cell_share_top10pct": 0.8761540132507875,
+    "overlap_with_global": 0.7925491473878571
+   },
+   "C_tier_max": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 3.0,
+     "p10": 6.0,
+     "median": 9.0,
+     "p90": 13.0,
+     "p99": 19.0,
+     "max": 27.0,
+     "mean": 9.0,
+     "sum": 36828.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 220.60000000000025,
+     "p99": 2755.9699999999984,
+     "max": 3738.0,
+     "mean": 127.875,
+     "sum": 36828.0
+    },
+    "slots_total": 36828,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 7,
+    "positions_starved": 0,
+    "positions_above_k": 1425,
+    "position_share_top1pct": 0.023134571521668295,
+    "cell_share_top10pct": 0.8850331269686108,
+    "overlap_with_global": 0.796323449549256
+   },
+   "C_tier_zsum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 3.0,
+     "p10": 5.0,
+     "median": 9.0,
+     "p90": 12.0,
+     "p99": 15.0,
+     "max": 18.0,
+     "mean": 9.0,
+     "sum": 36828.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 248.60000000000014,
+     "p99": 2742.719999999998,
+     "max": 3741.0,
+     "mean": 127.875,
+     "sum": 36828.0
+    },
+    "slots_total": 36828,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1778,
+    "position_share_top1pct": 0.017025089605734768,
+    "cell_share_top10pct": 0.8761811665037471,
+    "overlap_with_global": 0.7913272510046704
+   },
+   "C_tier_zmax": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 3.0,
+     "p10": 5.0,
+     "median": 8.0,
+     "p90": 14.0,
+     "p99": 20.0,
+     "max": 29.0,
+     "mean": 9.0,
+     "sum": 36828.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 2.0,
+     "p90": 232.20000000000016,
+     "p99": 2722.6299999999983,
+     "max": 3649.0,
+     "mean": 127.875,
+     "sum": 36828.0
+    },
+    "slots_total": 36828,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 2,
+    "positions_starved": 0,
+    "positions_above_k": 1529,
+    "position_share_top1pct": 0.02465515368741175,
+    "cell_share_top10pct": 0.8618714021939828,
+    "overlap_with_global": 0.7169544911480396
+   }
+  },
+  "keep_0.05_k14": {
+   "global_tail128": {
+    "cells_per_position": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 1.0,
+     "median": 5.0,
+     "p90": 12.0,
+     "p99": 288.0,
+     "max": 288.0,
+     "mean": 14.400048875855328,
+     "sum": 58925.0
+    },
+    "rows_per_cell": {
+     "min": 128.0,
+     "p1": 128.0,
+     "p10": 128.0,
+     "median": 128.0,
+     "p90": 283.6,
+     "p99": 1994.4999999999993,
+     "max": 2900.0,
+     "mean": 204.60069444444446,
+     "sum": 58925.0
+    },
+    "slots_total": 58925,
+    "slots_vs_coverage_budget": 1.028574919703952,
+    "positions_at_1_cell": 344,
+    "positions_starved": 256,
+    "positions_above_k": 232,
+    "position_share_top1pct": 0.1955027577428935,
+    "cell_share_top10pct": 0.38946117946542214
+   },
+   "global": {
+    "cells_per_position": {
+     "min": 0.0,
+     "p1": 1.0,
+     "p10": 4.0,
+     "median": 14.0,
+     "p90": 24.0,
+     "p99": 34.0,
+     "max": 48.0,
+     "mean": 14.400048875855328,
+     "sum": 58925.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 1.0,
+     "p90": 521.1000000000001,
+     "p99": 3287.4399999999987,
+     "max": 3906.0,
+     "mean": 204.60069444444446,
+     "sum": 58925.0
+    },
+    "slots_total": 58925,
+    "slots_vs_coverage_budget": 1.028574919703952,
+    "positions_at_1_cell": 62,
+    "positions_starved": 28,
+    "positions_above_k": 1977,
+    "position_share_top1pct": 0.02515061518879932,
+    "cell_share_top10pct": 0.8363343232923207
+   },
+   "A_coverage_tail128": {
+    "cells_per_position": {
+     "min": 14.0,
+     "p1": 14.0,
+     "p10": 14.0,
+     "median": 14.0,
+     "p90": 14.0,
+     "p99": 14.0,
+     "max": 14.0,
+     "mean": 14.0,
+     "sum": 57288.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 2.0,
+     "p90": 359.1000000000002,
+     "p99": 3360.7599999999993,
+     "max": 3845.0,
+     "mean": 198.91666666666666,
+     "sum": 57288.0
+    },
+    "slots_total": 57288,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.8469312945119397
+   },
+   "A_coverage": {
+    "cells_per_position": {
+     "min": 14.0,
+     "p1": 14.0,
+     "p10": 14.0,
+     "median": 14.0,
+     "p90": 14.0,
+     "p99": 14.0,
+     "max": 14.0,
+     "mean": 14.0,
+     "sum": 57288.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 1.5,
+     "p90": 373.90000000000015,
+     "p99": 3470.8899999999994,
+     "max": 3973.0,
+     "mean": 198.91666666666666,
+     "sum": 57288.0
+    },
+    "slots_total": 57288,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.8698505795279989
+   },
+   "B_floor": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 1.0,
+     "p10": 4.0,
+     "median": 14.0,
+     "p90": 24.0,
+     "p99": 33.0,
+     "max": 48.0,
+     "mean": 14.0,
+     "sum": 57288.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 1.0,
+     "p90": 504.4000000000002,
+     "p99": 3212.7699999999986,
+     "max": 3903.0,
+     "mean": 198.91666666666666,
+     "sum": 57288.0
+    },
+    "slots_total": 57288,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 101,
+    "positions_starved": 0,
+    "positions_above_k": 1893,
+    "position_share_top1pct": 0.025328166457198716,
+    "cell_share_top10pct": 0.8389540566959922,
+    "overlap_with_global": 0.9995112414467253
+   },
+   "C_tier_sum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 5.0,
+     "p10": 9.0,
+     "median": 14.0,
+     "p90": 19.0,
+     "p99": 23.0,
+     "max": 28.0,
+     "mean": 14.0,
+     "sum": 57288.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 2.0,
+     "p90": 427.50000000000074,
+     "p99": 3386.8599999999988,
+     "max": 3995.0,
+     "mean": 198.91666666666666,
+     "sum": 57288.0
+    },
+    "slots_total": 57288,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1880,
+    "position_share_top1pct": 0.01698435972629521,
+    "cell_share_top10pct": 0.8504224270353302,
+    "overlap_with_global": 0.8583647535260438
+   },
+   "C_tier_max": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 4.0,
+     "p10": 9.0,
+     "median": 13.0,
+     "p90": 20.0,
+     "p99": 29.0,
+     "max": 43.0,
+     "mean": 14.0,
+     "sum": 57288.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 1.0,
+     "p90": 421.40000000000066,
+     "p99": 3301.699999999999,
+     "max": 4011.0,
+     "mean": 198.91666666666666,
+     "sum": 57288.0
+    },
+    "slots_total": 57288,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 4,
+    "positions_starved": 0,
+    "positions_above_k": 1548,
+    "position_share_top1pct": 0.023477866219801705,
+    "cell_share_top10pct": 0.8604070660522274,
+    "overlap_with_global": 0.8443129451193967
+   },
+   "C_tier_zsum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 4.0,
+     "p10": 8.0,
+     "median": 14.0,
+     "p90": 19.0,
+     "p99": 23.0,
+     "max": 28.0,
+     "mean": 14.0,
+     "sum": 57288.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 2.0,
+     "p90": 438.6000000000006,
+     "p99": 3377.4699999999984,
+     "max": 3988.0,
+     "mean": 198.91666666666666,
+     "sum": 57288.0
+    },
+    "slots_total": 57288,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1891,
+    "position_share_top1pct": 0.017246194665549504,
+    "cell_share_top10pct": 0.8499860354699065,
+    "overlap_with_global": 0.8566540985895824
+   },
+   "C_tier_zmax": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 4.0,
+     "p10": 8.0,
+     "median": 13.0,
+     "p90": 21.0,
+     "p99": 32.0,
+     "max": 46.0,
+     "mean": 14.0,
+     "sum": 57288.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 7.0,
+     "p90": 432.30000000000035,
+     "p99": 3298.3899999999985,
+     "max": 3981.0,
+     "mean": 198.91666666666666,
+     "sum": 57288.0
+    },
+    "slots_total": 57288,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 2,
+    "positions_starved": 0,
+    "positions_above_k": 1603,
+    "position_share_top1pct": 0.025048875855327467,
+    "cell_share_top10pct": 0.8269794721407625,
+    "overlap_with_global": 0.758151794442117
+   }
+  },
+  "keep_0.08_k23": {
+   "global_tail128": {
+    "cells_per_position": {
+     "min": 0.0,
+     "p1": 1.0,
+     "p10": 4.0,
+     "median": 15.0,
+     "p90": 26.0,
+     "p99": 288.0,
+     "max": 288.0,
+     "mean": 23.040078201368523,
+     "sum": 94280.0
+    },
+    "rows_per_cell": {
+     "min": 128.0,
+     "p1": 128.0,
+     "p10": 128.0,
+     "median": 129.0,
+     "p90": 631.8000000000002,
+     "p99": 3313.619999999999,
+     "max": 3917.0,
+     "mean": 327.3611111111111,
+     "sum": 94280.0
+    },
+    "slots_total": 94280,
+    "slots_vs_coverage_budget": 1.0017425304942837,
+    "positions_at_1_cell": 59,
+    "positions_starved": 26,
+    "positions_above_k": 601,
+    "position_share_top1pct": 0.12218922358930845,
+    "cell_share_top10pct": 0.5469876962240136
+   },
+   "global": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 3.0,
+     "p10": 8.0,
+     "median": 23.0,
+     "p90": 36.0,
+     "p99": 50.090000000000146,
+     "max": 71.0,
+     "mean": 23.040078201368523,
+     "sum": 94280.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 3.0,
+     "p90": 1113.2000000000003,
+     "p99": 3801.91,
+     "max": 4037.0,
+     "mean": 327.3611111111111,
+     "sum": 94280.0
+    },
+    "slots_total": 94280,
+    "slots_vs_coverage_budget": 1.0017425304942837,
+    "positions_at_1_cell": 4,
+    "positions_starved": 0,
+    "positions_above_k": 1955,
+    "position_share_top1pct": 0.023408994484514212,
+    "cell_share_top10pct": 0.7538290199406025
+   },
+   "A_coverage_tail128": {
+    "cells_per_position": {
+     "min": 23.0,
+     "p1": 23.0,
+     "p10": 23.0,
+     "median": 23.0,
+     "p90": 23.0,
+     "p99": 23.0,
+     "max": 23.0,
+     "mean": 23.0,
+     "sum": 94116.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 11.0,
+     "p90": 963.6000000000008,
+     "p99": 3821.0999999999995,
+     "max": 3955.0,
+     "mean": 326.7916666666667,
+     "sum": 94116.0
+    },
+    "slots_total": 94116,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.7725041438225169
+   },
+   "A_coverage": {
+    "cells_per_position": {
+     "min": 23.0,
+     "p1": 23.0,
+     "p10": 23.0,
+     "median": 23.0,
+     "p90": 23.0,
+     "p99": 23.0,
+     "max": 23.0,
+     "mean": 23.0,
+     "sum": 94116.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 6.5,
+     "p90": 999.6000000000009,
+     "p99": 3927.21,
+     "max": 4083.0,
+     "mean": 326.7916666666667,
+     "sum": 94116.0
+    },
+    "slots_total": 94116,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.7929788771303498
+   },
+   "B_floor": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 3.0,
+     "p10": 8.0,
+     "median": 23.0,
+     "p90": 36.0,
+     "p99": 50.0,
+     "max": 71.0,
+     "mean": 23.0,
+     "sum": 94116.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 3.0,
+     "p90": 1108.9,
+     "p99": 3800.04,
+     "max": 4037.0,
+     "mean": 326.7916666666667,
+     "sum": 94116.0
+    },
+    "slots_total": 94116,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 4,
+    "positions_starved": 0,
+    "positions_above_k": 1953,
+    "position_share_top1pct": 0.023386034255599472,
+    "cell_share_top10pct": 0.7541544477028348,
+    "overlap_with_global": 0.9989587317778061
+   },
+   "C_tier_sum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 7.0,
+     "p10": 14.0,
+     "median": 23.0,
+     "p90": 32.0,
+     "p99": 38.0,
+     "max": 46.0,
+     "mean": 23.0,
+     "sum": 94116.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 7.0,
+     "p90": 1076.0000000000002,
+     "p99": 3945.0199999999995,
+     "max": 4081.0,
+     "mean": 326.7916666666667,
+     "sum": 94116.0
+    },
+    "slots_total": 94116,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1962,
+    "position_share_top1pct": 0.017149050108376897,
+    "cell_share_top10pct": 0.7673403034553105,
+    "overlap_with_global": 0.8828148242594246
+   },
+   "C_tier_max": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 6.0,
+     "p10": 15.0,
+     "median": 22.0,
+     "p90": 33.0,
+     "p99": 49.0,
+     "max": 70.0,
+     "mean": 23.0,
+     "sum": 94116.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 7.0,
+     "p90": 1022.3000000000004,
+     "p99": 3865.37,
+     "max": 4076.0,
+     "mean": 326.7916666666667,
+     "sum": 94116.0
+    },
+    "slots_total": 94116,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1625,
+    "position_share_top1pct": 0.02361978834629606,
+    "cell_share_top10pct": 0.7767435930128778,
+    "overlap_with_global": 0.8458179268137193
+   },
+   "C_tier_zsum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 7.0,
+     "p10": 14.0,
+     "median": 23.0,
+     "p90": 32.0,
+     "p99": 38.090000000000146,
+     "max": 46.0,
+     "mean": 23.0,
+     "sum": 94116.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 7.0,
+     "p90": 1082.3000000000002,
+     "p99": 3943.85,
+     "max": 4078.0,
+     "mean": 326.7916666666667,
+     "sum": 94116.0
+    },
+    "slots_total": 94116,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1956,
+    "position_share_top1pct": 0.01735092864125122,
+    "cell_share_top10pct": 0.7661396574440053,
+    "overlap_with_global": 0.8800629011007692
+   },
+   "C_tier_zmax": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 7.0,
+     "p10": 13.0,
+     "median": 22.0,
+     "p90": 35.0,
+     "p99": 53.0,
+     "max": 76.0,
+     "mean": 23.0,
+     "sum": 94116.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 24.0,
+     "p90": 1069.2000000000003,
+     "p99": 3837.9999999999995,
+     "max": 4082.0,
+     "mean": 326.7916666666667,
+     "sum": 94116.0
+    },
+    "slots_total": 94116,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1666,
+    "position_share_top1pct": 0.025266692167112925,
+    "cell_share_top10pct": 0.7388010540184453,
+    "overlap_with_global": 0.7660015300267755
+   }
+  },
+  "keep_0.12_k35": {
+   "global_tail128": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 3.0,
+     "p10": 10.0,
+     "median": 27.0,
+     "p90": 44.0,
+     "p99": 288.0,
+     "max": 288.0,
+     "mean": 34.56011730205279,
+     "sum": 141420.0
+    },
+    "rows_per_cell": {
+     "min": 128.0,
+     "p1": 128.0,
+     "p10": 128.0,
+     "median": 132.0,
+     "p90": 1471.0000000000005,
+     "p99": 3870.12,
+     "max": 4056.0,
+     "mean": 491.0416666666667,
+     "sum": 141420.0
+    },
+    "slots_total": 141420,
+    "slots_vs_coverage_budget": 0.9874319229157938,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 927,
+    "position_share_top1pct": 0.08145948239287229,
+    "cell_share_top10pct": 0.5547942299533305
+   },
+   "global": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 6.0,
+     "p10": 15.0,
+     "median": 34.0,
+     "p90": 53.0,
+     "p99": 72.0,
+     "max": 86.0,
+     "mean": 34.56011730205279,
+     "sum": 141420.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 14.5,
+     "p90": 1941.9000000000005,
+     "p99": 3980.26,
+     "max": 4080.0,
+     "mean": 491.0416666666667,
+     "sum": 141420.0
+    },
+    "slots_total": 141420,
+    "slots_vs_coverage_budget": 0.9874319229157938,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1852,
+    "position_share_top1pct": 0.02210436996181587,
+    "cell_share_top10pct": 0.6267713194739075
+   },
+   "A_coverage_tail128": {
+    "cells_per_position": {
+     "min": 35.0,
+     "p1": 35.0,
+     "p10": 35.0,
+     "median": 35.0,
+     "p90": 35.0,
+     "p99": 35.0,
+     "max": 35.0,
+     "mean": 35.0,
+     "sum": 143220.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 53.0,
+     "p90": 2000.6000000000013,
+     "p99": 3953.56,
+     "max": 4072.0,
+     "mean": 497.2916666666667,
+     "sum": 143220.0
+    },
+    "slots_total": 143220,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.6397290881161849
+   },
+   "A_coverage": {
+    "cells_per_position": {
+     "min": 35.0,
+     "p1": 35.0,
+     "p10": 35.0,
+     "median": 35.0,
+     "p90": 35.0,
+     "p99": 35.0,
+     "max": 35.0,
+     "mean": 35.0,
+     "sum": 143220.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 20.0,
+     "p90": 2049.5000000000014,
+     "p99": 4057.95,
+     "max": 4092.0,
+     "mean": 497.2916666666667,
+     "sum": 143220.0
+    },
+    "slots_total": 143220,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.6573732718894009
+   },
+   "B_floor": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 6.0,
+     "p10": 15.0,
+     "median": 35.0,
+     "p90": 54.0,
+     "p99": 73.0,
+     "max": 88.0,
+     "mean": 35.0,
+     "sum": 143220.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 15.0,
+     "p90": 1962.0000000000005,
+     "p99": 3982.65,
+     "max": 4081.0,
+     "mean": 497.2916666666667,
+     "sum": 143220.0
+    },
+    "slots_total": 143220,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1929,
+    "position_share_top1pct": 0.02209886887306242,
+    "cell_share_top10pct": 0.6222245496439045,
+    "overlap_with_global": 0.9874319229157938
+   },
+   "C_tier_sum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 11.0,
+     "p10": 21.0,
+     "median": 35.0,
+     "p90": 49.0,
+     "p99": 58.0,
+     "max": 70.0,
+     "mean": 35.0,
+     "sum": 143220.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 24.0,
+     "p90": 2013.3000000000006,
+     "p99": 4028.17,
+     "max": 4091.0,
+     "mean": 497.2916666666667,
+     "sum": 143220.0
+    },
+    "slots_total": 143220,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 2005,
+    "position_share_top1pct": 0.017169389750034913,
+    "cell_share_top10pct": 0.6340944002234324,
+    "overlap_with_global": 0.9000488758553274
+   },
+   "C_tier_max": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 9.0,
+     "p10": 23.0,
+     "median": 33.0,
+     "p90": 50.0,
+     "p99": 74.0,
+     "max": 108.0,
+     "mean": 35.0,
+     "sum": 143220.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 25.0,
+     "p90": 2027.2000000000012,
+     "p99": 4013.43,
+     "max": 4087.0,
+     "mean": 497.2916666666667,
+     "sum": 143220.0
+    },
+    "slots_total": 143220,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1664,
+    "position_share_top1pct": 0.02374668342410278,
+    "cell_share_top10pct": 0.6353581901968999,
+    "overlap_with_global": 0.8418377321603128
+   },
+   "C_tier_zsum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 10.910000000000004,
+     "p10": 21.0,
+     "median": 35.0,
+     "p90": 49.0,
+     "p99": 59.0,
+     "max": 71.0,
+     "mean": 35.0,
+     "sum": 143220.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 24.0,
+     "p90": 2010.1000000000006,
+     "p99": 4032.13,
+     "max": 4090.0,
+     "mean": 497.2916666666667,
+     "sum": 143220.0
+    },
+    "slots_total": 143220,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1998,
+    "position_share_top1pct": 0.017371875436391567,
+    "cell_share_top10pct": 0.6334310850439883,
+    "overlap_with_global": 0.8963552576455802
+   },
+   "C_tier_zmax": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 10.0,
+     "p10": 19.0,
+     "median": 33.0,
+     "p90": 54.0,
+     "p99": 81.0,
+     "max": 116.0,
+     "mean": 35.0,
+     "sum": 143220.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 56.5,
+     "p90": 1918.4,
+     "p99": 4046.26,
+     "max": 4091.0,
+     "mean": 497.2916666666667,
+     "sum": 143220.0
+    },
+    "slots_total": 143220,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1698,
+    "position_share_top1pct": 0.025387515710096356,
+    "cell_share_top10pct": 0.6145650048875856,
+    "overlap_with_global": 0.7712400502723084
+   }
+  },
+  "keep_0.18_k52": {
+   "global_tail128": {
+    "cells_per_position": {
+     "min": 3.0,
+     "p1": 9.0,
+     "p10": 21.0,
+     "median": 44.0,
+     "p90": 71.0,
+     "p99": 288.0,
+     "max": 288.0,
+     "mean": 51.839931573802545,
+     "sum": 212129.0
+    },
+    "rows_per_cell": {
+     "min": 128.0,
+     "p1": 128.0,
+     "p10": 128.0,
+     "median": 162.5,
+     "p90": 2541.000000000001,
+     "p99": 4021.24,
+     "max": 4088.0,
+     "mean": 736.5590277777778,
+     "sum": 212129.0
+    },
+    "slots_total": 212129,
+    "slots_vs_coverage_budget": 0.9969217610346642,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 1325,
+    "position_share_top1pct": 0.05430657760136521,
+    "cell_share_top10pct": 0.46191704104577874
+   },
+   "global": {
+    "cells_per_position": {
+     "min": 4.0,
+     "p1": 12.910000000000004,
+     "p10": 25.0,
+     "median": 52.0,
+     "p90": 78.0,
+     "p99": 98.0,
+     "max": 118.0,
+     "mean": 51.839931573802545,
+     "sum": 212129.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 65.0,
+     "p90": 2870.7000000000003,
+     "p99": 4051.12,
+     "max": 4090.0,
+     "mean": 736.5590277777778,
+     "sum": 212129.0
+    },
+    "slots_total": 212129,
+    "slots_vs_coverage_budget": 0.9969217610346642,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 1978,
+    "position_share_top1pct": 0.01952114043812963,
+    "cell_share_top10pct": 0.48053307185721894
+   },
+   "A_coverage_tail128": {
+    "cells_per_position": {
+     "min": 52.0,
+     "p1": 52.0,
+     "p10": 52.0,
+     "median": 52.0,
+     "p90": 52.0,
+     "p99": 52.0,
+     "max": 52.0,
+     "mean": 52.0,
+     "sum": 212784.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 129.0,
+     "p90": 3148.4000000000005,
+     "p99": 3971.6699999999996,
+     "max": 4088.0,
+     "mean": 738.8333333333334,
+     "sum": 212784.0
+    },
+    "slots_total": 212784,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.4867847206556884
+   },
+   "A_coverage": {
+    "cells_per_position": {
+     "min": 52.0,
+     "p1": 52.0,
+     "p10": 52.0,
+     "median": 52.0,
+     "p90": 52.0,
+     "p99": 52.0,
+     "max": 52.0,
+     "mean": 52.0,
+     "sum": 212784.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 74.0,
+     "p90": 3254.4000000000005,
+     "p99": 4086.26,
+     "max": 4092.0,
+     "mean": 738.8333333333334,
+     "sum": 212784.0
+    },
+    "slots_total": 212784,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 0,
+    "position_share_top1pct": 0.009775171065493646,
+    "cell_share_top10pct": 0.49939375140988046
+   },
+   "B_floor": {
+    "cells_per_position": {
+     "min": 4.0,
+     "p1": 12.910000000000004,
+     "p10": 25.0,
+     "median": 52.0,
+     "p90": 78.0,
+     "p99": 99.0,
+     "max": 118.0,
+     "mean": 52.0,
+     "sum": 212784.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 67.0,
+     "p90": 2874.6000000000004,
+     "p99": 4051.12,
+     "max": 4090.0,
+     "mean": 738.8333333333334,
+     "sum": 212784.0
+    },
+    "slots_total": 212784,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 0,
+    "positions_starved": 0,
+    "positions_above_k": 1990,
+    "position_share_top1pct": 0.019517444920670726,
+    "cell_share_top10pct": 0.4792606586961426,
+    "overlap_with_global": 0.996240318820964
+   },
+   "C_tier_sum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 16.0,
+     "p10": 31.0,
+     "median": 52.0,
+     "p90": 73.0,
+     "p99": 86.09000000000015,
+     "max": 104.0,
+     "mean": 52.0,
+     "sum": 212784.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 70.0,
+     "p90": 2997.5000000000005,
+     "p99": 4081.91,
+     "max": 4091.0,
+     "mean": 738.8333333333334,
+     "sum": 212784.0
+    },
+    "slots_total": 212784,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 2022,
+    "position_share_top1pct": 0.017214640198511166,
+    "cell_share_top10pct": 0.4847403940145876,
+    "overlap_with_global": 0.924110835401158
+   },
+   "C_tier_max": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 13.0,
+     "p10": 34.0,
+     "median": 49.0,
+     "p90": 74.0,
+     "p99": 110.09000000000015,
+     "max": 161.0,
+     "mean": 52.0,
+     "sum": 212784.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 90.5,
+     "p90": 3003.0000000000005,
+     "p99": 4046.77,
+     "max": 4089.0,
+     "mean": 738.8333333333334,
+     "sum": 212784.0
+    },
+    "slots_total": 212784,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1687,
+    "position_share_top1pct": 0.023841078276562146,
+    "cell_share_top10pct": 0.4831801263252876,
+    "overlap_with_global": 0.8480853823595759
+   },
+   "C_tier_zsum": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 15.0,
+     "p10": 31.0,
+     "median": 52.0,
+     "p90": 73.0,
+     "p99": 87.0,
+     "max": 106.0,
+     "mean": 52.0,
+     "sum": 212784.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 0.0,
+     "median": 73.0,
+     "p90": 2990.0000000000005,
+     "p99": 4079.04,
+     "max": 4091.0,
+     "mean": 738.8333333333334,
+     "sum": 212784.0
+    },
+    "slots_total": 212784,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 2019,
+    "position_share_top1pct": 0.017416723061884354,
+    "cell_share_top10pct": 0.48416704263478455,
+    "overlap_with_global": 0.91961801639221
+   },
+   "C_tier_zmax": {
+    "cells_per_position": {
+     "min": 1.0,
+     "p1": 15.0,
+     "p10": 28.0,
+     "median": 49.0,
+     "p90": 80.0,
+     "p99": 120.0,
+     "max": 173.0,
+     "mean": 52.0,
+     "sum": 212784.0
+    },
+    "rows_per_cell": {
+     "min": 0.0,
+     "p1": 0.0,
+     "p10": 3.0,
+     "median": 148.0,
+     "p90": 2811.4000000000005,
+     "p99": 4085.39,
+     "max": 4091.0,
+     "mean": 738.8333333333334,
+     "sum": 212784.0
+    },
+    "slots_total": 212784,
+    "slots_vs_coverage_budget": 1.0,
+    "positions_at_1_cell": 1,
+    "positions_starved": 0,
+    "positions_above_k": 1717,
+    "position_share_top1pct": 0.02548123919091661,
+    "cell_share_top10pct": 0.47720693285209415,
+    "overlap_with_global": 0.7878975862846831
+   }
+  }
+ },
+ "k_sweep": {
+  "k9": {
+   "keep": 0.03,
+   "cells_per_position": 9,
+   "budget_slots": 36828,
+   "fraction_of_cells": 0.03125,
+   "bytes_scale_vs_k9": 1.0
+  },
+  "k14": {
+   "keep": 0.05,
+   "cells_per_position": 14,
+   "budget_slots": 57288,
+   "fraction_of_cells": 0.04861111111111111,
+   "bytes_scale_vs_k9": 1.5555555555555556
+  },
+  "k23": {
+   "keep": 0.08,
+   "cells_per_position": 23,
+   "budget_slots": 94116,
+   "fraction_of_cells": 0.0798611111111111,
+   "bytes_scale_vs_k9": 2.5555555555555554
+  },
+  "k35": {
+   "keep": 0.12,
+   "cells_per_position": 35,
+   "budget_slots": 143220,
+   "fraction_of_cells": 0.12152777777777778,
+   "bytes_scale_vs_k9": 3.888888888888889
+  },
+  "k52": {
+   "keep": 0.18,
+   "cells_per_position": 52,
+   "budget_slots": 212784,
+   "fraction_of_cells": 0.18055555555555555,
+   "bytes_scale_vs_k9": 5.777777777777778
+  }
+ },
+ "score_shape": {
+  "per_position_max": {
+   "min": -4.9375,
+   "p1": -3.5,
+   "p10": -2.046875,
+   "median": -1.015625,
+   "p90": -0.5234375,
+   "p99": 0.09111328125000284,
+   "max": 1.9140625,
+   "mean": -1.1618841064698768,
+   "sum": -38035.43810939789
+  },
+  "per_position_sum": {
+   "min": -251.25,
+   "p1": -229.90625,
+   "p10": -211.890625,
+   "median": -185.5859375,
+   "p90": -157.8310546875,
+   "p99": -140.00703124999995,
+   "max": -121.08203125,
+   "mean": -185.19662116536415,
+   "sum": -6062596.59046936
+  },
+  "per_cell_mean": {
+   "min": -9.621417999267578,
+   "p1": -9.28697006225586,
+   "p10": -7.524602174758911,
+   "median": -5.322828054428101,
+   "p90": -2.534975266456603,
+   "p99": -1.05506604552269,
+   "max": -0.8793154358863831,
+   "mean": -5.144350603015886,
+   "sum": -1481.5729736685753
+  },
+  "per_cell_std": {
+   "min": 0.2873532772064209,
+   "p1": 0.4025620695948601,
+   "p10": 0.5808036744594574,
+   "median": 0.9202975630760193,
+   "p90": 1.3291163444519045,
+   "p99": 1.643128410577774,
+   "max": 2.04451584815979,
+   "mean": 0.938443422731426,
+   "sum": 270.2717057466507
+  },
+  "top_cell_position": {
+   "min": 15.0,
+   "p1": 15.0,
+   "p10": 23.0,
+   "median": 107.0,
+   "p90": 251.0,
+   "p99": 271.0,
+   "max": 286.0,
+   "mean": 109.14173998044966,
+   "sum": 446608.0
+  },
+  "spearman_max_vs_zsum": 0.14832282204959948,
+  "note": "per_cell_mean spread is the reason KVH_COVW=sum needs care: a constant offset per cell adds a term every position shares, which zsum removes before summing."
+ },
+ "answer": {
+  "k_should_be": "9 at keep .03 is budget-correct, but keep .03 is the wrong keep to test coverage at: on a 4k context the forced tail costs 288*128 = 36864 slots and the whole keep-.03 budget is 36864, so the global baseline at keep .03 keeps the 128 tail tokens and 3964 of 4092 body positions get ZERO cells. A win by A there is a tail/body effect, not a coverage effect. The smallest keep where global stops starving positions on this prefill is .08 (k=23, 0 starved); .05 starves 256, .12 starves 0.",
+  "keep_to_run": "0.08 (k=23) or 0.12 (k=35). If .03 is the only affordable cell, set KVH_TAIL=0 on both arms.",
+  "B_is_not_a_coverage_variant": "coverage_floor keeps 96.0% (keep .03), 100.0% (.05), 99.9% (.08), 98.7% (.12) and 99.6% (.18) of the same slots the no-tail global selection keeps. Its distribution is global's with a 1-cell floor on the 108-155 starved positions: min 1, median 8-52, max 33-118, against global's min 0/1, median 8-52, max 33-118. It repairs starvation at ~0.4% of the budget but does not move the allocation, so as an arm it duplicates global.",
+  "C_is_A_with_a_small_spread": "coverage_tier reproduces A's median at every keep (9, 14, 23, 35, 52) and only stretches the top: max 27 at keep .03 against A's flat 9, 116 at .12 against 35, with 1-7 positions left at the floor. Overlap with global is 0.72-0.92, so it does sit between A and global, but the tier has very little to work with: the per-position score total spans only 2.0x after removing its offset (min -251, median -186, max -121), and the two weight choices disagree on the ranking (Spearman(max, zsum) = 0.15).",
+  "verdict": "A and C are the two arms worth a GPU hour; B is a duplicate of global. At keep .08 the pair is A 23/23/23 against C 1/22/76 at the same 94116 slots, which is exactly 'should important positions take more' with the ratio held fixed. My prior from the slot table: C wins only if depth at the top positions is worth more than the ~22 extra cells A hands to the ~1600 positions C keeps at the floor."
+ },
+ "variants": {
+  "A_coverage": "k = round(keep*L*H) cells on every body position; k = 9/14/23/35/52 at keep .03/.05/.08/.12/.18",
+  "B_coverage_floor": "1 cell per position from its own best cell, then the remaining k*nbody - nbody slots go to the globally highest-scoring cells the floor did not already take, so the spend is exact rather than a union.",
+  "C_coverage_tier": "1 cell per position, then the rest is water-filled by the position's own score total: counts_p = min(288, 1 + floor(alpha * w_p)) with alpha bisected so the sum is exactly k*nbody. KVH_COVW picks w: sum, max, zsum, zmax (z* standardises each of the 288 cells first, removing the per-cell offset)."
+ },
+ "not_done": [
+  "No GPU, no P number: this is allocation arithmetic on one 4k prefill, not a score.",
+  "One prefill, one item, one 4096-token WikiText segment. The starvation counts at keep .03 follow from the budget (36864 >= 288*128), not from sampling: global starves positions whenever keep <= TAIL/nbody. The B-vs-global overlap and the C spread are one-item measurements.",
+  "Layers 1-35 need a real prefill; it ran on dell (CPU, 16 threads, avx512_bf16, 47 s), 0 GPU, 0 SU."
+ ]
+}
