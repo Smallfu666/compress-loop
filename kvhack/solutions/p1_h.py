@@ -21,6 +21,7 @@ KVH_PCA_ASSETS.
 import json
 import math
 import os
+import re
 import sys
 import zlib
 
