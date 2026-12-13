@@ -80,7 +80,7 @@ def run(items, tok, label):
 
 if __name__ == "__main__":
     length = int(sys.argv[1])
-    assert length in (4096, 16384)
+    assert length in (4096, 8192, 16384)
     data = harness.load_items([length], 2, "kvh", 8)
     assert len(data) == 26
     tokenizer = harness.AutoTokenizer.from_pretrained(harness.MODEL, revision=REV, local_files_only=True)
