@@ -1,0 +1,1639 @@
+{
+ "id": "span",
+ "agent": "ds-SPAN",
+ "date": "2026-12-13",
+ "gpu_used": 0,
+ "question": "at keep 0.03, does sgoina's per-2048-token 8-token span still mean anything, and what does it cost?",
+ "shape": {
+  "layers": 36,
+  "kv_heads": 8,
+  "head_dim": 128,
+  "cells": 288,
+  "sink": 4,
+  "tail": 128,
+  "span": 8,
+  "spanseg": 2048
+ },
+ "source": {
+  "mechanism": "sgoina/KV-Cache-Compression #783: full-length KVTC + one 8-token contiguous KVzap span per ~2048 prompt tokens, first 4 / last 32 / 8 GQA anchors elementwise BF16; 15.14x, P 99.87, 100 % of tokens retained",
+  "code": "kvhack/solutions/v16.py, KVH_SELMODE=span, KVH_SPAN=8, KVH_SPANSEG=2048"
+ },
+ "slot_table": [
+  {
+   "n": 4096,
+   "keep": 0.03,
+   "cells": 288,
+   "body_tokens": 4092,
+   "ntail": 128,
+   "ncomp": 3964,
+   "nseg": 2,
+   "slots_total": 1178496,
+   "budget": 35355,
+   "tail_slots": 36864,
+   "span_slots": 4608,
+   "forced_slots": 41472,
+   "competing_slots": 0,
+   "kept_slots": 41472,
+   "kept_frac": 0.035191,
+   "span_share_of_budget": 0.1303,
+   "tail_share_of_budget": 1.0427,
+   "top_only_per_cell_seg": 0.0,
+   "span_mode_per_cell_seg": 0.0,
+   "span_frac_of_cell_seg": 1.0,
+   "tail_floor_binds": true,
+   "keep_floor": 0.035191,
+   "ratio_penalty": 1.173,
+   "select_agrees": true,
+   "span_slots_in_mask": 4608
+  },
+  {
+   "n": 4096,
+   "keep": 0.05,
+   "cells": 288,
+   "body_tokens": 4092,
+   "ntail": 128,
+   "ncomp": 3964,
+   "nseg": 2,
+   "slots_total": 1178496,
+   "budget": 58925,
+   "tail_slots": 36864,
+   "span_slots": 4608,
+   "forced_slots": 41472,
+   "competing_slots": 17453,
+   "kept_slots": 58925,
+   "kept_frac": 0.05,
+   "span_share_of_budget": 0.0782,
+   "tail_share_of_budget": 0.6256,
+   "top_only_per_cell_seg": 38.3,
+   "span_mode_per_cell_seg": 30.3,
+   "span_frac_of_cell_seg": 0.2089,
+   "tail_floor_binds": false,
+   "keep_floor": 0.035191,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 4608
+  },
+  {
+   "n": 4096,
+   "keep": 0.1,
+   "cells": 288,
+   "body_tokens": 4092,
+   "ntail": 128,
+   "ncomp": 3964,
+   "nseg": 2,
+   "slots_total": 1178496,
+   "budget": 117850,
+   "tail_slots": 36864,
+   "span_slots": 4608,
+   "forced_slots": 41472,
+   "competing_slots": 76378,
+   "kept_slots": 117850,
+   "kept_frac": 0.1,
+   "span_share_of_budget": 0.0391,
+   "tail_share_of_budget": 0.3128,
+   "top_only_per_cell_seg": 140.6,
+   "span_mode_per_cell_seg": 132.6,
+   "span_frac_of_cell_seg": 0.0569,
+   "tail_floor_binds": false,
+   "keep_floor": 0.035191,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 4608
+  },
+  {
+   "n": 4096,
+   "keep": 0.2,
+   "cells": 288,
+   "body_tokens": 4092,
+   "ntail": 128,
+   "ncomp": 3964,
+   "nseg": 2,
+   "slots_total": 1178496,
+   "budget": 235699,
+   "tail_slots": 36864,
+   "span_slots": 4608,
+   "forced_slots": 41472,
+   "competing_slots": 194227,
+   "kept_slots": 235699,
+   "kept_frac": 0.2,
+   "span_share_of_budget": 0.0196,
+   "tail_share_of_budget": 0.1564,
+   "top_only_per_cell_seg": 345.2,
+   "span_mode_per_cell_seg": 337.2,
+   "span_frac_of_cell_seg": 0.0232,
+   "tail_floor_binds": false,
+   "keep_floor": 0.035191,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 4608
+  },
+  {
+   "n": 4096,
+   "keep": 0.25,
+   "cells": 288,
+   "body_tokens": 4092,
+   "ntail": 128,
+   "ncomp": 3964,
+   "nseg": 2,
+   "slots_total": 1178496,
+   "budget": 294624,
+   "tail_slots": 36864,
+   "span_slots": 4608,
+   "forced_slots": 41472,
+   "competing_slots": 253152,
+   "kept_slots": 294624,
+   "kept_frac": 0.25,
+   "span_share_of_budget": 0.0156,
+   "tail_share_of_budget": 0.1251,
+   "top_only_per_cell_seg": 447.5,
+   "span_mode_per_cell_seg": 439.5,
+   "span_frac_of_cell_seg": 0.0179,
+   "tail_floor_binds": false,
+   "keep_floor": 0.035191,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 4608
+  },
+  {
+   "n": 8192,
+   "keep": 0.03,
+   "cells": 288,
+   "body_tokens": 8188,
+   "ntail": 128,
+   "ncomp": 8060,
+   "nseg": 4,
+   "slots_total": 2358144,
+   "budget": 70744,
+   "tail_slots": 36864,
+   "span_slots": 9216,
+   "forced_slots": 46080,
+   "competing_slots": 24664,
+   "kept_slots": 70744,
+   "kept_frac": 0.03,
+   "span_share_of_budget": 0.1303,
+   "tail_share_of_budget": 0.5211,
+   "top_only_per_cell_seg": 29.41,
+   "span_mode_per_cell_seg": 21.41,
+   "span_frac_of_cell_seg": 0.272,
+   "tail_floor_binds": false,
+   "keep_floor": 0.019541,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 9216
+  },
+  {
+   "n": 8192,
+   "keep": 0.05,
+   "cells": 288,
+   "body_tokens": 8188,
+   "ntail": 128,
+   "ncomp": 8060,
+   "nseg": 4,
+   "slots_total": 2358144,
+   "budget": 117907,
+   "tail_slots": 36864,
+   "span_slots": 9216,
+   "forced_slots": 46080,
+   "competing_slots": 71827,
+   "kept_slots": 117907,
+   "kept_frac": 0.05,
+   "span_share_of_budget": 0.0782,
+   "tail_share_of_budget": 0.3127,
+   "top_only_per_cell_seg": 70.35,
+   "span_mode_per_cell_seg": 62.35,
+   "span_frac_of_cell_seg": 0.1137,
+   "tail_floor_binds": false,
+   "keep_floor": 0.019541,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 9216
+  },
+  {
+   "n": 8192,
+   "keep": 0.1,
+   "cells": 288,
+   "body_tokens": 8188,
+   "ntail": 128,
+   "ncomp": 8060,
+   "nseg": 4,
+   "slots_total": 2358144,
+   "budget": 235814,
+   "tail_slots": 36864,
+   "span_slots": 9216,
+   "forced_slots": 46080,
+   "competing_slots": 189734,
+   "kept_slots": 235814,
+   "kept_frac": 0.1,
+   "span_share_of_budget": 0.0391,
+   "tail_share_of_budget": 0.1563,
+   "top_only_per_cell_seg": 172.7,
+   "span_mode_per_cell_seg": 164.7,
+   "span_frac_of_cell_seg": 0.0463,
+   "tail_floor_binds": false,
+   "keep_floor": 0.019541,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 9216
+  },
+  {
+   "n": 8192,
+   "keep": 0.2,
+   "cells": 288,
+   "body_tokens": 8188,
+   "ntail": 128,
+   "ncomp": 8060,
+   "nseg": 4,
+   "slots_total": 2358144,
+   "budget": 471629,
+   "tail_slots": 36864,
+   "span_slots": 9216,
+   "forced_slots": 46080,
+   "competing_slots": 425549,
+   "kept_slots": 471629,
+   "kept_frac": 0.2,
+   "span_share_of_budget": 0.0195,
+   "tail_share_of_budget": 0.0782,
+   "top_only_per_cell_seg": 377.4,
+   "span_mode_per_cell_seg": 369.4,
+   "span_frac_of_cell_seg": 0.0212,
+   "tail_floor_binds": false,
+   "keep_floor": 0.019541,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 9216
+  },
+  {
+   "n": 8192,
+   "keep": 0.25,
+   "cells": 288,
+   "body_tokens": 8188,
+   "ntail": 128,
+   "ncomp": 8060,
+   "nseg": 4,
+   "slots_total": 2358144,
+   "budget": 589536,
+   "tail_slots": 36864,
+   "span_slots": 9216,
+   "forced_slots": 46080,
+   "competing_slots": 543456,
+   "kept_slots": 589536,
+   "kept_frac": 0.25,
+   "span_share_of_budget": 0.0156,
+   "tail_share_of_budget": 0.0625,
+   "top_only_per_cell_seg": 479.75,
+   "span_mode_per_cell_seg": 471.75,
+   "span_frac_of_cell_seg": 0.0167,
+   "tail_floor_binds": false,
+   "keep_floor": 0.019541,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 9216
+  },
+  {
+   "n": 16384,
+   "keep": 0.03,
+   "cells": 288,
+   "body_tokens": 16380,
+   "ntail": 128,
+   "ncomp": 16252,
+   "nseg": 8,
+   "slots_total": 4717440,
+   "budget": 141523,
+   "tail_slots": 36864,
+   "span_slots": 18432,
+   "forced_slots": 55296,
+   "competing_slots": 86227,
+   "kept_slots": 141523,
+   "kept_frac": 0.03,
+   "span_share_of_budget": 0.1302,
+   "tail_share_of_budget": 0.2605,
+   "top_only_per_cell_seg": 45.42,
+   "span_mode_per_cell_seg": 37.42,
+   "span_frac_of_cell_seg": 0.1761,
+   "tail_floor_binds": false,
+   "keep_floor": 0.011722,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 18432
+  },
+  {
+   "n": 16384,
+   "keep": 0.05,
+   "cells": 288,
+   "body_tokens": 16380,
+   "ntail": 128,
+   "ncomp": 16252,
+   "nseg": 8,
+   "slots_total": 4717440,
+   "budget": 235872,
+   "tail_slots": 36864,
+   "span_slots": 18432,
+   "forced_slots": 55296,
+   "competing_slots": 180576,
+   "kept_slots": 235872,
+   "kept_frac": 0.05,
+   "span_share_of_budget": 0.0781,
+   "tail_share_of_budget": 0.1563,
+   "top_only_per_cell_seg": 86.38,
+   "span_mode_per_cell_seg": 78.38,
+   "span_frac_of_cell_seg": 0.0926,
+   "tail_floor_binds": false,
+   "keep_floor": 0.011722,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 18432
+  },
+  {
+   "n": 16384,
+   "keep": 0.1,
+   "cells": 288,
+   "body_tokens": 16380,
+   "ntail": 128,
+   "ncomp": 16252,
+   "nseg": 8,
+   "slots_total": 4717440,
+   "budget": 471744,
+   "tail_slots": 36864,
+   "span_slots": 18432,
+   "forced_slots": 55296,
+   "competing_slots": 416448,
+   "kept_slots": 471744,
+   "kept_frac": 0.1,
+   "span_share_of_budget": 0.0391,
+   "tail_share_of_budget": 0.0781,
+   "top_only_per_cell_seg": 188.75,
+   "span_mode_per_cell_seg": 180.75,
+   "span_frac_of_cell_seg": 0.0424,
+   "tail_floor_binds": false,
+   "keep_floor": 0.011722,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 18432
+  },
+  {
+   "n": 16384,
+   "keep": 0.2,
+   "cells": 288,
+   "body_tokens": 16380,
+   "ntail": 128,
+   "ncomp": 16252,
+   "nseg": 8,
+   "slots_total": 4717440,
+   "budget": 943488,
+   "tail_slots": 36864,
+   "span_slots": 18432,
+   "forced_slots": 55296,
+   "competing_slots": 888192,
+   "kept_slots": 943488,
+   "kept_frac": 0.2,
+   "span_share_of_budget": 0.0195,
+   "tail_share_of_budget": 0.0391,
+   "top_only_per_cell_seg": 393.5,
+   "span_mode_per_cell_seg": 385.5,
+   "span_frac_of_cell_seg": 0.0203,
+   "tail_floor_binds": false,
+   "keep_floor": 0.011722,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 18432
+  },
+  {
+   "n": 16384,
+   "keep": 0.25,
+   "cells": 288,
+   "body_tokens": 16380,
+   "ntail": 128,
+   "ncomp": 16252,
+   "nseg": 8,
+   "slots_total": 4717440,
+   "budget": 1179360,
+   "tail_slots": 36864,
+   "span_slots": 18432,
+   "forced_slots": 55296,
+   "competing_slots": 1124064,
+   "kept_slots": 1179360,
+   "kept_frac": 0.25,
+   "span_share_of_budget": 0.0156,
+   "tail_share_of_budget": 0.0313,
+   "top_only_per_cell_seg": 495.88,
+   "span_mode_per_cell_seg": 487.88,
+   "span_frac_of_cell_seg": 0.0161,
+   "tail_floor_binds": false,
+   "keep_floor": 0.011722,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 18432
+  },
+  {
+   "n": 32768,
+   "keep": 0.03,
+   "cells": 288,
+   "body_tokens": 32764,
+   "ntail": 128,
+   "ncomp": 32636,
+   "nseg": 16,
+   "slots_total": 9436032,
+   "budget": 283081,
+   "tail_slots": 36864,
+   "span_slots": 36864,
+   "forced_slots": 73728,
+   "competing_slots": 209353,
+   "kept_slots": 283081,
+   "kept_frac": 0.03,
+   "span_share_of_budget": 0.1302,
+   "tail_share_of_budget": 0.1302,
+   "top_only_per_cell_seg": 53.43,
+   "span_mode_per_cell_seg": 45.43,
+   "span_frac_of_cell_seg": 0.1497,
+   "tail_floor_binds": false,
+   "keep_floor": 0.007813,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 36864
+  },
+  {
+   "n": 32768,
+   "keep": 0.05,
+   "cells": 288,
+   "body_tokens": 32764,
+   "ntail": 128,
+   "ncomp": 32636,
+   "nseg": 16,
+   "slots_total": 9436032,
+   "budget": 471802,
+   "tail_slots": 36864,
+   "span_slots": 36864,
+   "forced_slots": 73728,
+   "competing_slots": 398074,
+   "kept_slots": 471802,
+   "kept_frac": 0.05,
+   "span_share_of_budget": 0.0781,
+   "tail_share_of_budget": 0.0781,
+   "top_only_per_cell_seg": 94.39,
+   "span_mode_per_cell_seg": 86.39,
+   "span_frac_of_cell_seg": 0.0848,
+   "tail_floor_binds": false,
+   "keep_floor": 0.007813,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 36864
+  },
+  {
+   "n": 32768,
+   "keep": 0.1,
+   "cells": 288,
+   "body_tokens": 32764,
+   "ntail": 128,
+   "ncomp": 32636,
+   "nseg": 16,
+   "slots_total": 9436032,
+   "budget": 943603,
+   "tail_slots": 36864,
+   "span_slots": 36864,
+   "forced_slots": 73728,
+   "competing_slots": 869875,
+   "kept_slots": 943603,
+   "kept_frac": 0.1,
+   "span_share_of_budget": 0.0391,
+   "tail_share_of_budget": 0.0391,
+   "top_only_per_cell_seg": 196.77,
+   "span_mode_per_cell_seg": 188.77,
+   "span_frac_of_cell_seg": 0.0407,
+   "tail_floor_binds": false,
+   "keep_floor": 0.007813,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 36864
+  },
+  {
+   "n": 32768,
+   "keep": 0.2,
+   "cells": 288,
+   "body_tokens": 32764,
+   "ntail": 128,
+   "ncomp": 32636,
+   "nseg": 16,
+   "slots_total": 9436032,
+   "budget": 1887206,
+   "tail_slots": 36864,
+   "span_slots": 36864,
+   "forced_slots": 73728,
+   "competing_slots": 1813478,
+   "kept_slots": 1887206,
+   "kept_frac": 0.2,
+   "span_share_of_budget": 0.0195,
+   "tail_share_of_budget": 0.0195,
+   "top_only_per_cell_seg": 401.55,
+   "span_mode_per_cell_seg": 393.55,
+   "span_frac_of_cell_seg": 0.0199,
+   "tail_floor_binds": false,
+   "keep_floor": 0.007813,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 36864
+  },
+  {
+   "n": 32768,
+   "keep": 0.25,
+   "cells": 288,
+   "body_tokens": 32764,
+   "ntail": 128,
+   "ncomp": 32636,
+   "nseg": 16,
+   "slots_total": 9436032,
+   "budget": 2359008,
+   "tail_slots": 36864,
+   "span_slots": 36864,
+   "forced_slots": 73728,
+   "competing_slots": 2285280,
+   "kept_slots": 2359008,
+   "kept_frac": 0.25,
+   "span_share_of_budget": 0.0156,
+   "tail_share_of_budget": 0.0156,
+   "top_only_per_cell_seg": 503.94,
+   "span_mode_per_cell_seg": 495.94,
+   "span_frac_of_cell_seg": 0.0159,
+   "tail_floor_binds": false,
+   "keep_floor": 0.007813,
+   "ratio_penalty": 1.0,
+   "select_agrees": true,
+   "span_slots_in_mask": 36864
+  }
+ ],
+ "structure": {
+  "n4096_k0.03": {
+   "top": {
+    "seg_empty": 1728,
+    "run_token_share": {},
+    "score_mass_kept": 0.0001,
+    "max_gap_tokens": 0.0,
+    "gap_p90_tokens": 0.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "8+": 1.0
+    },
+    "score_mass_kept": 0.0031,
+    "max_gap_tokens": 2183.0,
+    "gap_p90_tokens": 1.0
+   }
+  },
+  "n4096_k0.05": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.4021,
+     "2-3": 0.229,
+     "4-7": 0.1466,
+     "8+": 0.2222
+    },
+    "score_mass_kept": 0.1421,
+    "max_gap_tokens": 2052.3,
+    "gap_p90_tokens": 136.9
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.335,
+     "2-3": 0.1799,
+     "4-7": 0.1147,
+     "8+": 0.3704
+    },
+    "score_mass_kept": 0.1228,
+    "max_gap_tokens": 1741.0,
+    "gap_p90_tokens": 148.0
+   }
+  },
+  "n4096_k0.1": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.3048,
+     "2-3": 0.227,
+     "4-7": 0.1632,
+     "8+": 0.305
+    },
+    "score_mass_kept": 0.3619,
+    "max_gap_tokens": 1033.0,
+    "gap_p90_tokens": 16.7
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2904,
+     "2-3": 0.214,
+     "4-7": 0.1529,
+     "8+": 0.3427
+    },
+    "score_mass_kept": 0.3495,
+    "max_gap_tokens": 965.3,
+    "gap_p90_tokens": 16.7
+   }
+  },
+  "n4096_k0.2": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2316,
+     "2-3": 0.21,
+     "4-7": 0.1666,
+     "8+": 0.3918
+    },
+    "score_mass_kept": 0.6508,
+    "max_gap_tokens": 456.0,
+    "gap_p90_tokens": 7.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2276,
+     "2-3": 0.2046,
+     "4-7": 0.162,
+     "8+": 0.4057
+    },
+    "score_mass_kept": 0.6431,
+    "max_gap_tokens": 466.7,
+    "gap_p90_tokens": 7.0
+   }
+  },
+  "n4096_k0.25": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2068,
+     "2-3": 0.2016,
+     "4-7": 0.1672,
+     "8+": 0.4243
+    },
+    "score_mass_kept": 0.7518,
+    "max_gap_tokens": 375.0,
+    "gap_p90_tokens": 6.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2041,
+     "2-3": 0.1981,
+     "4-7": 0.1634,
+     "8+": 0.4345
+    },
+    "score_mass_kept": 0.7455,
+    "max_gap_tokens": 375.0,
+    "gap_p90_tokens": 6.0
+   }
+  },
+  "n8192_k0.03": {
+   "top": {
+    "seg_empty": 78,
+    "run_token_share": {
+     "1": 0.4016,
+     "2-3": 0.2388,
+     "4-7": 0.1454,
+     "8+": 0.2142
+    },
+    "score_mass_kept": 0.1022,
+    "max_gap_tokens": 4608.3,
+    "gap_p90_tokens": 174.3
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.3082,
+     "2-3": 0.1689,
+     "4-7": 0.1025,
+     "8+": 0.4204
+    },
+    "score_mass_kept": 0.0817,
+    "max_gap_tokens": 2944.0,
+    "gap_p90_tokens": 188.0
+   }
+  },
+  "n8192_k0.05": {
+   "top": {
+    "seg_empty": 6,
+    "run_token_share": {
+     "1": 0.3467,
+     "2-3": 0.2348,
+     "4-7": 0.1586,
+     "8+": 0.2599
+    },
+    "score_mass_kept": 0.2044,
+    "max_gap_tokens": 2865.7,
+    "gap_p90_tokens": 43.9
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.3122,
+     "2-3": 0.2099,
+     "4-7": 0.1393,
+     "8+": 0.3387
+    },
+    "score_mass_kept": 0.1883,
+    "max_gap_tokens": 2562.7,
+    "gap_p90_tokens": 47.7
+   }
+  },
+  "n8192_k0.1": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2907,
+     "2-3": 0.2282,
+     "4-7": 0.1679,
+     "8+": 0.3132
+    },
+    "score_mass_kept": 0.4011,
+    "max_gap_tokens": 1190.0,
+    "gap_p90_tokens": 13.3
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2792,
+     "2-3": 0.2177,
+     "4-7": 0.1593,
+     "8+": 0.3439
+    },
+    "score_mass_kept": 0.3896,
+    "max_gap_tokens": 1173.0,
+    "gap_p90_tokens": 13.3
+   }
+  },
+  "n8192_k0.2": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2271,
+     "2-3": 0.2113,
+     "4-7": 0.1687,
+     "8+": 0.393
+    },
+    "score_mass_kept": 0.6728,
+    "max_gap_tokens": 581.7,
+    "gap_p90_tokens": 7.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2236,
+     "2-3": 0.2071,
+     "4-7": 0.1642,
+     "8+": 0.4051
+    },
+    "score_mass_kept": 0.6652,
+    "max_gap_tokens": 572.7,
+    "gap_p90_tokens": 7.0
+   }
+  },
+  "n8192_k0.25": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2025,
+     "2-3": 0.2012,
+     "4-7": 0.1689,
+     "8+": 0.4274
+    },
+    "score_mass_kept": 0.7697,
+    "max_gap_tokens": 486.0,
+    "gap_p90_tokens": 5.7
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2003,
+     "2-3": 0.198,
+     "4-7": 0.1655,
+     "8+": 0.4362
+    },
+    "score_mass_kept": 0.7633,
+    "max_gap_tokens": 488.3,
+    "gap_p90_tokens": 5.7
+   }
+  },
+  "n16384_k0.03": {
+   "top": {
+    "seg_empty": 74,
+    "run_token_share": {
+     "1": 0.3729,
+     "2-3": 0.2444,
+     "4-7": 0.1593,
+     "8+": 0.2235
+    },
+    "score_mass_kept": 0.1446,
+    "max_gap_tokens": 4893.0,
+    "gap_p90_tokens": 93.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.3161,
+     "2-3": 0.2003,
+     "4-7": 0.1286,
+     "8+": 0.3551
+    },
+    "score_mass_kept": 0.1268,
+    "max_gap_tokens": 3451.0,
+    "gap_p90_tokens": 98.0
+   }
+  },
+  "n16384_k0.05": {
+   "top": {
+    "seg_empty": 3,
+    "run_token_share": {
+     "1": 0.3362,
+     "2-3": 0.24,
+     "4-7": 0.1641,
+     "8+": 0.2597
+    },
+    "score_mass_kept": 0.2391,
+    "max_gap_tokens": 2611.7,
+    "gap_p90_tokens": 27.7
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.3102,
+     "2-3": 0.2174,
+     "4-7": 0.1477,
+     "8+": 0.3247
+    },
+    "score_mass_kept": 0.2244,
+    "max_gap_tokens": 2200.3,
+    "gap_p90_tokens": 29.4
+   }
+  },
+  "n16384_k0.1": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2849,
+     "2-3": 0.2306,
+     "4-7": 0.1683,
+     "8+": 0.3162
+    },
+    "score_mass_kept": 0.4272,
+    "max_gap_tokens": 1127.7,
+    "gap_p90_tokens": 12.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2751,
+     "2-3": 0.2208,
+     "4-7": 0.1607,
+     "8+": 0.3433
+    },
+    "score_mass_kept": 0.4164,
+    "max_gap_tokens": 1170.3,
+    "gap_p90_tokens": 12.0
+   }
+  },
+  "n16384_k0.2": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2234,
+     "2-3": 0.2116,
+     "4-7": 0.1706,
+     "8+": 0.3944
+    },
+    "score_mass_kept": 0.6917,
+    "max_gap_tokens": 560.3,
+    "gap_p90_tokens": 6.7
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2202,
+     "2-3": 0.2076,
+     "4-7": 0.1668,
+     "8+": 0.4055
+    },
+    "score_mass_kept": 0.6845,
+    "max_gap_tokens": 586.7,
+    "gap_p90_tokens": 6.7
+   }
+  },
+  "n16384_k0.25": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.1989,
+     "2-3": 0.2013,
+     "4-7": 0.1694,
+     "8+": 0.4303
+    },
+    "score_mass_kept": 0.7865,
+    "max_gap_tokens": 514.3,
+    "gap_p90_tokens": 5.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.1969,
+     "2-3": 0.1982,
+     "4-7": 0.1663,
+     "8+": 0.4386
+    },
+    "score_mass_kept": 0.7805,
+    "max_gap_tokens": 514.3,
+    "gap_p90_tokens": 5.0
+   }
+  },
+  "n32768_k0.03": {
+   "top": {
+    "seg_empty": 154,
+    "run_token_share": {
+     "1": 0.3501,
+     "2-3": 0.243,
+     "4-7": 0.1614,
+     "8+": 0.2455
+    },
+    "score_mass_kept": 0.1629,
+    "max_gap_tokens": 6434.3,
+    "gap_p90_tokens": 59.3
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.3041,
+     "2-3": 0.2066,
+     "4-7": 0.1354,
+     "8+": 0.3539
+    },
+    "score_mass_kept": 0.1457,
+    "max_gap_tokens": 3422.3,
+    "gap_p90_tokens": 65.0
+   }
+  },
+  "n32768_k0.05": {
+   "top": {
+    "seg_empty": 5,
+    "run_token_share": {
+     "1": 0.3208,
+     "2-3": 0.2372,
+     "4-7": 0.1648,
+     "8+": 0.2773
+    },
+    "score_mass_kept": 0.2553,
+    "max_gap_tokens": 3079.3,
+    "gap_p90_tokens": 22.7
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2975,
+     "2-3": 0.2178,
+     "4-7": 0.1489,
+     "8+": 0.3358
+    },
+    "score_mass_kept": 0.2408,
+    "max_gap_tokens": 2176.0,
+    "gap_p90_tokens": 22.7
+   }
+  },
+  "n32768_k0.1": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.276,
+     "2-3": 0.2275,
+     "4-7": 0.1664,
+     "8+": 0.3301
+    },
+    "score_mass_kept": 0.4408,
+    "max_gap_tokens": 1218.3,
+    "gap_p90_tokens": 11.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.267,
+     "2-3": 0.2184,
+     "4-7": 0.1589,
+     "8+": 0.3557
+    },
+    "score_mass_kept": 0.4301,
+    "max_gap_tokens": 1171.3,
+    "gap_p90_tokens": 11.0
+   }
+  },
+  "n32768_k0.2": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2177,
+     "2-3": 0.2083,
+     "4-7": 0.169,
+     "8+": 0.4049
+    },
+    "score_mass_kept": 0.7026,
+    "max_gap_tokens": 662.0,
+    "gap_p90_tokens": 6.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.2147,
+     "2-3": 0.2045,
+     "4-7": 0.165,
+     "8+": 0.4158
+    },
+    "score_mass_kept": 0.6954,
+    "max_gap_tokens": 662.0,
+    "gap_p90_tokens": 6.0
+   }
+  },
+  "n32768_k0.25": {
+   "top": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.1945,
+     "2-3": 0.1978,
+     "4-7": 0.1675,
+     "8+": 0.4402
+    },
+    "score_mass_kept": 0.7962,
+    "max_gap_tokens": 527.0,
+    "gap_p90_tokens": 5.0
+   },
+   "span": {
+    "seg_empty": 0,
+    "run_token_share": {
+     "1": 0.1925,
+     "2-3": 0.1949,
+     "4-7": 0.1644,
+     "8+": 0.4483
+    },
+    "score_mass_kept": 0.7902,
+    "max_gap_tokens": 527.0,
+    "gap_p90_tokens": 5.0
+   }
+  }
+ },
+ "arithmetic_check": {
+  "rows": 20,
+  "disagreements": 0,
+  "note": "kept_slots from the closed form against int(_select(...).sum())"
+ },
+ "caveats": [
+  "The slot table is exact: it is the code's own integer accounting, verified against _select's mask sum on every row (see arithmetic_check).",
+  "The structure table runs on a stated synthetic score field (score_field: a smoothed log-space random walk plus 6 point spikes per layer, per-head gain and noise), not on KVzap's measured scores: no per-slot score dump exists in this repo and a CPU run of the 8B model to make one is out of scope. It shows what the mask shape does to coverage at a fixed budget; it says nothing about which tokens KVzap would have chosen.",
+  "P is not measured here at all. Nothing in this file is a quality claim.",
+  "v16span.py's selmode=top is asserted bit-identical to v10's _select on the same scores (tests/test_v16_span.py::test_selmode_top_is_v10_bit_for_bit), so the span arm differs from v10 in exactly one thing."
+ ],
+ "counterfactual_tail": [
+  {
+   "n": 4096,
+   "keep": 0.03,
+   "tail": 32,
+   "budget": 35355,
+   "tail_slots": 9216,
+   "span_slots": 4608,
+   "forced_slots": 13824,
+   "competing_slots": 21531,
+   "kept_frac": 0.03,
+   "kept_frac_tail128": 0.035191,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.03,
+   "tail": 64,
+   "budget": 35355,
+   "tail_slots": 18432,
+   "span_slots": 4608,
+   "forced_slots": 23040,
+   "competing_slots": 12315,
+   "kept_frac": 0.03,
+   "kept_frac_tail128": 0.035191,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.05,
+   "tail": 32,
+   "budget": 58925,
+   "tail_slots": 9216,
+   "span_slots": 4608,
+   "forced_slots": 13824,
+   "competing_slots": 45101,
+   "kept_frac": 0.05,
+   "kept_frac_tail128": 0.05,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.05,
+   "tail": 64,
+   "budget": 58925,
+   "tail_slots": 18432,
+   "span_slots": 4608,
+   "forced_slots": 23040,
+   "competing_slots": 35885,
+   "kept_frac": 0.05,
+   "kept_frac_tail128": 0.05,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.1,
+   "tail": 32,
+   "budget": 117850,
+   "tail_slots": 9216,
+   "span_slots": 4608,
+   "forced_slots": 13824,
+   "competing_slots": 104026,
+   "kept_frac": 0.1,
+   "kept_frac_tail128": 0.1,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.1,
+   "tail": 64,
+   "budget": 117850,
+   "tail_slots": 18432,
+   "span_slots": 4608,
+   "forced_slots": 23040,
+   "competing_slots": 94810,
+   "kept_frac": 0.1,
+   "kept_frac_tail128": 0.1,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.2,
+   "tail": 32,
+   "budget": 235699,
+   "tail_slots": 9216,
+   "span_slots": 4608,
+   "forced_slots": 13824,
+   "competing_slots": 221875,
+   "kept_frac": 0.2,
+   "kept_frac_tail128": 0.2,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.2,
+   "tail": 64,
+   "budget": 235699,
+   "tail_slots": 18432,
+   "span_slots": 4608,
+   "forced_slots": 23040,
+   "competing_slots": 212659,
+   "kept_frac": 0.2,
+   "kept_frac_tail128": 0.2,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.25,
+   "tail": 32,
+   "budget": 294624,
+   "tail_slots": 9216,
+   "span_slots": 4608,
+   "forced_slots": 13824,
+   "competing_slots": 280800,
+   "kept_frac": 0.25,
+   "kept_frac_tail128": 0.25,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 4096,
+   "keep": 0.25,
+   "tail": 64,
+   "budget": 294624,
+   "tail_slots": 18432,
+   "span_slots": 4608,
+   "forced_slots": 23040,
+   "competing_slots": 271584,
+   "kept_frac": 0.25,
+   "kept_frac_tail128": 0.25,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.03,
+   "tail": 32,
+   "budget": 70744,
+   "tail_slots": 9216,
+   "span_slots": 9216,
+   "forced_slots": 18432,
+   "competing_slots": 52312,
+   "kept_frac": 0.03,
+   "kept_frac_tail128": 0.03,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.03,
+   "tail": 64,
+   "budget": 70744,
+   "tail_slots": 18432,
+   "span_slots": 9216,
+   "forced_slots": 27648,
+   "competing_slots": 43096,
+   "kept_frac": 0.03,
+   "kept_frac_tail128": 0.03,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.05,
+   "tail": 32,
+   "budget": 117907,
+   "tail_slots": 9216,
+   "span_slots": 9216,
+   "forced_slots": 18432,
+   "competing_slots": 99475,
+   "kept_frac": 0.05,
+   "kept_frac_tail128": 0.05,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.05,
+   "tail": 64,
+   "budget": 117907,
+   "tail_slots": 18432,
+   "span_slots": 9216,
+   "forced_slots": 27648,
+   "competing_slots": 90259,
+   "kept_frac": 0.05,
+   "kept_frac_tail128": 0.05,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.1,
+   "tail": 32,
+   "budget": 235814,
+   "tail_slots": 9216,
+   "span_slots": 9216,
+   "forced_slots": 18432,
+   "competing_slots": 217382,
+   "kept_frac": 0.1,
+   "kept_frac_tail128": 0.1,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.1,
+   "tail": 64,
+   "budget": 235814,
+   "tail_slots": 18432,
+   "span_slots": 9216,
+   "forced_slots": 27648,
+   "competing_slots": 208166,
+   "kept_frac": 0.1,
+   "kept_frac_tail128": 0.1,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.2,
+   "tail": 32,
+   "budget": 471629,
+   "tail_slots": 9216,
+   "span_slots": 9216,
+   "forced_slots": 18432,
+   "competing_slots": 453197,
+   "kept_frac": 0.2,
+   "kept_frac_tail128": 0.2,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.2,
+   "tail": 64,
+   "budget": 471629,
+   "tail_slots": 18432,
+   "span_slots": 9216,
+   "forced_slots": 27648,
+   "competing_slots": 443981,
+   "kept_frac": 0.2,
+   "kept_frac_tail128": 0.2,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.25,
+   "tail": 32,
+   "budget": 589536,
+   "tail_slots": 9216,
+   "span_slots": 9216,
+   "forced_slots": 18432,
+   "competing_slots": 571104,
+   "kept_frac": 0.25,
+   "kept_frac_tail128": 0.25,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 8192,
+   "keep": 0.25,
+   "tail": 64,
+   "budget": 589536,
+   "tail_slots": 18432,
+   "span_slots": 9216,
+   "forced_slots": 27648,
+   "competing_slots": 561888,
+   "kept_frac": 0.25,
+   "kept_frac_tail128": 0.25,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.03,
+   "tail": 32,
+   "budget": 141523,
+   "tail_slots": 9216,
+   "span_slots": 18432,
+   "forced_slots": 27648,
+   "competing_slots": 113875,
+   "kept_frac": 0.03,
+   "kept_frac_tail128": 0.03,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.03,
+   "tail": 64,
+   "budget": 141523,
+   "tail_slots": 18432,
+   "span_slots": 18432,
+   "forced_slots": 36864,
+   "competing_slots": 104659,
+   "kept_frac": 0.03,
+   "kept_frac_tail128": 0.03,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.05,
+   "tail": 32,
+   "budget": 235872,
+   "tail_slots": 9216,
+   "span_slots": 18432,
+   "forced_slots": 27648,
+   "competing_slots": 208224,
+   "kept_frac": 0.05,
+   "kept_frac_tail128": 0.05,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.05,
+   "tail": 64,
+   "budget": 235872,
+   "tail_slots": 18432,
+   "span_slots": 18432,
+   "forced_slots": 36864,
+   "competing_slots": 199008,
+   "kept_frac": 0.05,
+   "kept_frac_tail128": 0.05,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.1,
+   "tail": 32,
+   "budget": 471744,
+   "tail_slots": 9216,
+   "span_slots": 18432,
+   "forced_slots": 27648,
+   "competing_slots": 444096,
+   "kept_frac": 0.1,
+   "kept_frac_tail128": 0.1,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.1,
+   "tail": 64,
+   "budget": 471744,
+   "tail_slots": 18432,
+   "span_slots": 18432,
+   "forced_slots": 36864,
+   "competing_slots": 434880,
+   "kept_frac": 0.1,
+   "kept_frac_tail128": 0.1,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.2,
+   "tail": 32,
+   "budget": 943488,
+   "tail_slots": 9216,
+   "span_slots": 18432,
+   "forced_slots": 27648,
+   "competing_slots": 915840,
+   "kept_frac": 0.2,
+   "kept_frac_tail128": 0.2,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.2,
+   "tail": 64,
+   "budget": 943488,
+   "tail_slots": 18432,
+   "span_slots": 18432,
+   "forced_slots": 36864,
+   "competing_slots": 906624,
+   "kept_frac": 0.2,
+   "kept_frac_tail128": 0.2,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.25,
+   "tail": 32,
+   "budget": 1179360,
+   "tail_slots": 9216,
+   "span_slots": 18432,
+   "forced_slots": 27648,
+   "competing_slots": 1151712,
+   "kept_frac": 0.25,
+   "kept_frac_tail128": 0.25,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 16384,
+   "keep": 0.25,
+   "tail": 64,
+   "budget": 1179360,
+   "tail_slots": 18432,
+   "span_slots": 18432,
+   "forced_slots": 36864,
+   "competing_slots": 1142496,
+   "kept_frac": 0.25,
+   "kept_frac_tail128": 0.25,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.03,
+   "tail": 32,
+   "budget": 283081,
+   "tail_slots": 9216,
+   "span_slots": 36864,
+   "forced_slots": 46080,
+   "competing_slots": 237001,
+   "kept_frac": 0.03,
+   "kept_frac_tail128": 0.03,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.03,
+   "tail": 64,
+   "budget": 283081,
+   "tail_slots": 18432,
+   "span_slots": 36864,
+   "forced_slots": 55296,
+   "competing_slots": 227785,
+   "kept_frac": 0.03,
+   "kept_frac_tail128": 0.03,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.05,
+   "tail": 32,
+   "budget": 471802,
+   "tail_slots": 9216,
+   "span_slots": 36864,
+   "forced_slots": 46080,
+   "competing_slots": 425722,
+   "kept_frac": 0.05,
+   "kept_frac_tail128": 0.05,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.05,
+   "tail": 64,
+   "budget": 471802,
+   "tail_slots": 18432,
+   "span_slots": 36864,
+   "forced_slots": 55296,
+   "competing_slots": 416506,
+   "kept_frac": 0.05,
+   "kept_frac_tail128": 0.05,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.1,
+   "tail": 32,
+   "budget": 943603,
+   "tail_slots": 9216,
+   "span_slots": 36864,
+   "forced_slots": 46080,
+   "competing_slots": 897523,
+   "kept_frac": 0.1,
+   "kept_frac_tail128": 0.1,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.1,
+   "tail": 64,
+   "budget": 943603,
+   "tail_slots": 18432,
+   "span_slots": 36864,
+   "forced_slots": 55296,
+   "competing_slots": 888307,
+   "kept_frac": 0.1,
+   "kept_frac_tail128": 0.1,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.2,
+   "tail": 32,
+   "budget": 1887206,
+   "tail_slots": 9216,
+   "span_slots": 36864,
+   "forced_slots": 46080,
+   "competing_slots": 1841126,
+   "kept_frac": 0.2,
+   "kept_frac_tail128": 0.2,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.2,
+   "tail": 64,
+   "budget": 1887206,
+   "tail_slots": 18432,
+   "span_slots": 36864,
+   "forced_slots": 55296,
+   "competing_slots": 1831910,
+   "kept_frac": 0.2,
+   "kept_frac_tail128": 0.2,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.25,
+   "tail": 32,
+   "budget": 2359008,
+   "tail_slots": 9216,
+   "span_slots": 36864,
+   "forced_slots": 46080,
+   "competing_slots": 2312928,
+   "kept_frac": 0.25,
+   "kept_frac_tail128": 0.25,
+   "tail_floor_binds": false
+  },
+  {
+   "n": 32768,
+   "keep": 0.25,
+   "tail": 64,
+   "budget": 2359008,
+   "tail_slots": 18432,
+   "span_slots": 36864,
+   "forced_slots": 55296,
+   "competing_slots": 2303712,
+   "kept_frac": 0.25,
+   "kept_frac_tail128": 0.25,
+   "tail_floor_binds": false
+  }
+ ],
+ "deliverable": {
+  "asked_for": "kvhack/solutions/v16.py with KVH_SELMODE=span",
+  "shipped": "kvhack/solutions/v16span.py",
+  "why": "a concurrent sibling agent (ds-COV: notes/cov2/, reports/cov2.json) is writing kvhack/solutions/v16.py in this same worktree and overwrote the span version at 13:33 while it was being tested. Rather than be a second writer on one file, the span selector ships as v16span.py: a byte-copy of solutions/v10.py with only _select replaced and _spans added. The diff applies to either file.",
+  "files": [
+   "kvhack/solutions/v16span.py",
+   "kvhack/tools/span_slots.py",
+   "kvhack/tests/test_v16_span.py",
+   "reports/span.json"
+  ],
+  "env": "KVH_SELMODE=span|top, KVH_SPAN=8, KVH_SPANSEG=2048, KVH_SPANAGG=all|layer"
+ },
+ "verdict": {
+  "answer": "yes at keep 0.03, but not for the reason #783 has it: there the span is 0.39 % of a full-length keep and therefore redundant insurance, here it is 13 % of a 3 % keep and therefore the only representation of its stretch. The mechanism survives the transplant; the public P 99.87 does not transfer as evidence for it.",
+  "weight_of_the_mechanism": "[here] 8 tokens per 2048 is 0.39 % of the sequence; at keep 0.03 the span takes 13.02 % of the budget (1/(256*keep), the same at every n from 8192 to 32768), so the span carries 33x the relative weight it has in #783",
+  "affordable": "[here] the span is carved out of the budget, not added: the kept fraction stays exactly 3.00 % at n >= 8192, and only n=4096 rises (3.00 -> 3.52 %) because the forced set there is larger than the budget on its own",
+  "load_bearing_at_4096": "[here] at n=4096 and keep 0.03 the budget (35,355 slots) is below the forced tail (36,864), so v10's selector keeps exactly the tail and nothing else -- 0 of 3,964 competing tokens -- and the span's 4,608 slots are the first and only representation the prompt body gets",
+  "structural_change": "[here] at n=16384 and keep 0.03 one cell keeps 45.4 tokens in a 2048-token segment under top mode and 37.4 free + 8 span under span mode, so 17.6 % of that segment's budget now goes to one guaranteed contiguous run instead of 8 more scattered singletons",
+  "coverage": "[M] on the stated synthetic score field, top mode leaves 3.2-6.8 % of cell-segments with no kept token and a worst gap of 4,608-6,434 tokens at keep 0.03 (n 8192-32768); span mode leaves none and cuts the worst gap to 2,944-3,451 tokens. The counts depend on how clustered the score field is, which is the one thing this field cannot be trusted about",
+  "cost": "[M] retained score mass falls 12.3 % at n=16384 keep 0.03, 6.1 % at 0.05, 2.5 % at 0.10 and 0.8 % at 0.25: on this field the mass cost tracks the budget share, so the span buys coverage at roughly the price of the rows it displaces",
+  "cheaper_knob": "[here] the tail, not the span, is the larger forced cost at low keep: 36,864 slots against the span's 18,432 at n=16384. Dropping TAIL 128 -> 32 (sgoina use 32) frees 27,648 slots at every n and makes keep 0.03 reachable at n=4096 with 21,531 slots (60.9 % of the budget) left to the ranking, so it should be tried before or with the span",
+  "not_shown": "[idea] whether any of this moves P. No P is measured here; the span's effect on the leaderboard is untested, and at keep 0.03 the 8-token run competes with 45 scattered slots that KVzap chose on purpose, so the sign is not obvious"
+ },
+ "versions": {
+  "commit": "c6a269e (base) + the four untracked files listed in deliverable.files",
+  "selector": "kvhack/solutions/v16span.py, KVH_SELMODE=span, KVH_SPAN=8, KVH_SPANSEG=2048, KVH_SPANAGG=all",
+  "tool": "kvhack/tools/span_slots.py --seeds 0,1,2",
+  "tests": "kvhack/tests/test_v16_span.py, 9 passed"
+ }
+}
