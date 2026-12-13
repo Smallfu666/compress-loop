@@ -24,6 +24,7 @@ LIMIT = 100 << 20
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--assets", required=True)
+    ap.add_argument("--src", default="", help="solution to pack (default: kvhack/solutions/p1_pca.py)")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--target", default="983", help="the B/token point to bake as TARGET (983 / 819 / 700)")
     ap.add_argument("--rk", type=int, default=0, help="bake the coded K rank (default: the source constant)")
@@ -36,7 +37,7 @@ def main():
     n = os.path.getsize(a.assets)
     if n > LIMIT:
         raise SystemExit(f"assets.pt is {n} B, over the judge's {LIMIT} B limit")
-    src = open(SRC).read()
+    src = open(a.src or SRC).read()
     if src.count('TARGET = "983"') != 1:
         raise SystemExit("cannot locate the TARGET constant in solutions/p1_pca.py")
     text = src.replace('TARGET = "983"', f'TARGET = "{a.target}"')
@@ -44,15 +45,13 @@ def main():
     # point, the ranks and the assets path stay readable from the environment with the header constant as the default,
     # so one frozen compress.py serves 983 / 819 / 700 and rk up to the stored basis.
     log = 'os.environ.get("KVH_PCA_LOG", "") or None'
-    if text.count(log) != 1:
-        raise SystemExit("cannot locate the KVH_PCA_LOG lookup in solutions/p1_pca.py")
-    text = text.replace(log, "None")
+    if text.count(log) == 1:
+        text = text.replace(log, "None")
     for name, val in (("RK", a.rk), ("RV", a.rv)):
         if val:
-            old = f"{name} = {'1024' if name == 'RK' else '512'}"
-            if text.count(old) != 1:
+            text, k = re.subn(rf"(?m)^{name} = \d+$", f"{name} = {val}", text)
+            if k != 1:
                 raise SystemExit(f"cannot locate the {name} constant")
-            text = text.replace(old, f"{name} = {val}")
     if a.f:
         raw = 'fv = os.environ.get("KVH_PCA_F", "")'
         if text.count(raw) != 1:
@@ -64,7 +63,9 @@ def main():
     if "sys.path" in text:
         raise SystemExit("a sys.path change is left in compress.py")
     reads = set(re.findall(r'os\.environ\.get\("(KVH_\w+)"', text))
-    if reads - {"KVH_PCA_ASSETS", "KVH_PCA_RK", "KVH_PCA_RV", "KVH_PCA_F", "KVH_PCA_TARGET", "KVH_PCA_FK", "KVH_PCA_FV"}:
+    allowed = {"KVH_PCA_ASSETS", "KVH_PCA_RK", "KVH_PCA_RV", "KVH_PCA_F", "KVH_PCA_TARGET", "KVH_PCA_FK",
+               "KVH_PCA_FV", "KVH_H_MODE", "KVH_H_Q", "KVH_H_RK_LO", "KVH_H_RV_LO", "KVH_H_F_LO"}
+    if reads - allowed:
         raise SystemExit(f"unexpected environment reads in compress.py: {sorted(reads)}")
     if vals:
         raise SystemExit(f"this packer takes no KVH_* pairs (the file reads them at run time): {sorted(vals)}")
