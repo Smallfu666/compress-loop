@@ -342,8 +342,10 @@ CPU, no GPU, in seconds to a minute each:
   assets file** (an 84 MB predictor refitted on our two captures) with a synthetic cache, at n = 256, 1000 and 4097;
 * the results were consistent with the code: `B64` decoded bit-identically at every length and shrank the archive at
   n ≥ 1000 (+1.76 % at 1000 on that stand-in); at n = 256 the 6400-row table cost more than it saved, and the
-  verdict correctly failed the run (`archive did not shrink`). `L8` at n = 1000 and 4097 was byte-identical to the
-  reference, as expected where the length rule is flat; `L8B64` at n = 1000 was byte-identical to `B64`.
+  verdict correctly failed the run (`archive did not shrink`). `L8` was byte-identical to the reference at n = 1000,
+  where the rule is flat, and differed at n = 4097 exactly as the rule intends: 9 fewer kept slots, 448 fewer bytes
+  (0.004 %), 15 of 108 tensors off, reported as a per-layer mismatch (layer 0, `k`, max |diff| 0.31). `L8B64` at
+  n = 1000 was byte-identical to `B64`.
 
 Not exercised: the model prefill paths (`harness`, `text`, `random`), any GPU code path, and the assets gate on the
 real file. Those are the parts most likely to need one small fix on your side; if something fails there, send us the
@@ -375,6 +377,11 @@ one-item difference.
 **Byte growth at short lengths is expected, not a bug.** The bigger table is a fixed cost (~740 KB raw, ~30 KB after
 zlib) and at n = 1000 the payload is small. Do not reject `B64` for a boundary-length growth unless it also happens at
 4096, 8192 and 16384.
+
+**A worked boundary number.** On our stand-in assets, `L8` against the reference at n = 4097 kept 9 slots fewer of
+236,909 (0.20078 → 0.20077) and wrote 448 bytes fewer. That is what the top of the length rule looks like: a rounding
+change, not a behaviour change. Expect the same shape at 4097 on the real assets, and a real difference only from
+8192 upward.
 
 ---
 
