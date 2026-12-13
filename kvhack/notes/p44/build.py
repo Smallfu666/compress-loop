@@ -16,6 +16,7 @@ for a, b in [("class KVCompressor:", "class _Archive:"), ("TAIL = int('128')", "
     assert text.count(a) == 1
     text = text.replace(a, b)
 wrapper = Path(__file__).with_name("selector.py.in").read_text()
+wrapper = "\n" + Path(__file__).with_name("graph.py").read_text() + "\n" + wrapper
 for mode, steps in (("direct", 0), ("graph", 4)):
     code = text + wrapper.replace("@STEPS@", str(steps))
     compile(code, "compress.py", "exec")
