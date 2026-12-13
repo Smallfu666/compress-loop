@@ -13,6 +13,11 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export KVH_DATA=/work/$USER/p1-pca145/ruler
 C=out/p1_pca145/compress.py
 ls -l "$C" || { echo NO_COMPRESS; exit 1; }
+# assets.pt is not in git: take the one the fit job left on /work and check it is the frozen file
+cp /work/$USER/p1-pca145/assets.pt out/p1_pca145/assets.pt || { echo NO_ASSETS; exit 1; }
+S=$(sha256sum out/p1_pca145/assets.pt | cut -d' ' -f1)
+echo "assets sha256 $S"
+[ "$S" = ed3f11a2e6980aca7282b68612efca7efaf3189bf2cd994b4387b3514c634678 ] || { echo ASSETS_SHA_MISMATCH; exit 1; }
 
 python -c 'import torch,sys;f,t=torch.cuda.mem_get_info();print("gpu free %.1f of %.1f GiB"%(f/2**30,t/2**30));sys.exit(3 if f < 24*2**30 else 0)' \
   || { echo GATE_GPU_BUSY; exit 3; }
