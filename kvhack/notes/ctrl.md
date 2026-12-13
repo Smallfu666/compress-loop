@@ -70,7 +70,9 @@ identity-priced estimate; if it stops early every arm keeps the same item prefix
 ## Result — the ruler passes
 
 Two jobs, **6.24 SU** of the 10 SU cap (331 s + 102 s of 1-GPU H200 allocation), 26 items, verdict
-`reports/ctrl_positive.json`.
+`reports/ctrl_positive.json`. Versions: job `1027135` from `592f7c9a0b1a` (20 items) and job `1027216` from
+`501d8037713a` (the 6 it missed); the only code difference between the two trees is the item-cap rule and the
+`--ids` flag, not the arms.
 
 | arm | selector | keep | ratio | bits/kept value | **P** |
 |---|---|---:|---:|---:|---:|
@@ -78,30 +80,32 @@ Two jobs, **6.24 SU** of the 10 SU cap (331 s + 102 s of 1-GPU H200 allocation),
 | `rand25` | uniform noise | 0.2502 | 26.14x | 2.45 | **19.21** |
 | `identity` | none | — | — | — | **100.00** |
 
-- **The known-good method is detected: P 99.59, 0.26 below the participant-reported official 99.85.** Per task,
-  every one of the 13 RULER tasks is at 1.000 except `cwe` at 0.917. One item lost (`cwe-2`), one gained (`cwe-3`).
-- **The negative control is 80.4 points below it** at the same keep, the same codec and the same forced tail, and
-  the two arms cost the same in bytes (2.38 vs 2.45 bits per kept value), so the 80-point gap is the selector and
+- **[here]** The known-good method is detected: **P 99.59**, 0.41 below identity and 0.26 below the **[R]**
+  participant-reported official 99.85 (`public_contest_recon.md` @ `51d4f62`) — 0.1 of one item of 24.2 base score,
+  so no local-vs-official offset needs to be carried. Per task, all 13 RULER tasks are at 1.000 except `cwe` at
+  0.917; one item lost (`cwe-2`), one gained (`cwe-3`).
+- **[here]** The negative control is **80.4 points** below it at the same keep, the same codec and the same forced
+  tail, and the two arms cost the same in bytes (2.38 vs 2.45 bits per kept value), so the gap is the selector and
   nothing else. The slice is not too easy to fail.
-- **The identity cross-check agreed 1/1 in each job**: `harness.run_item` with `solutions/identity.py` reproduces
-  the committed baseline `pred` on the item it checked, so the decode path is the harness's own.
-- The control sits at **2.38 bits per kept value, coarser than the public arm's INT4**, at a higher ratio (26.86x).
-  The per-head KLT carries it; this is the selector being measured, not a generous coder.
+- **[here]** The identity cross-check agreed **1/1 in each job**: `harness.run_item` with `solutions/identity.py`
+  reproduces the committed baseline `pred` on the item it checked, so the decode path is the harness's own.
+- **[here]** The control sits at **2.38 bits per kept value, coarser than the public arm's INT4**, at a higher ratio
+  (26.86x). The per-head KLT carries it; this is the selector being measured, not a generous coder.
 
 Verdict under the rule fixed above: **`kvzap25 P ≥ 95` → the ruler detects a known-good method; the 23 negative
 verdicts stand.** They are verdicts about ideas, not about a blind instrument.
 
-What this does **not** show: nothing about any individual low-keep verdict. It says the instrument can see a
-success; it does not certify that every negative it reported is correct, and it says nothing about whether a
-selector that works at keep 0.25 keeps working at 0.03.
+What this does **not** show **[here]**: nothing about any individual low-keep verdict. It says this instrument, on
+this slice and metric, can see a success; it does not certify that every negative it reported is correct, and it
+says nothing about whether a selector that works at keep 0.25 keeps working at 0.03.
 
 ### The 6-item gap, recorded rather than hidden
 
-The first job stopped at **20 of 26** items. Its item cap was sized from the first item, which pays warmup and is
-the largest in the set (22 136 tokens, 19.8 s against a 9–10 s median), so it capped itself at 20 while the loop
-budget was still two thirds unused. The cap now follows a running median (`501d803`), and a top-up job ran exactly
-the 6 items the first one missed — the two `niah_single`/`vt`/`qa` round-2 items, base score 6.0 of 24.2, i.e. the
-six that could have flipped the verdict had they all failed. The table above is the full registered slice; the
+**[here]** The first job stopped at **20 of 26** items. Its item cap was sized from the first item, which pays warmup
+and is the largest in the set (22 136 tokens, 19.8 s against a 9–10 s median), so it capped itself at 20 while the
+loop budget was still two thirds unused. The cap now follows a running median (`501d803`), and a top-up job ran
+exactly the 6 items the first one missed — the `niah_single`/`vt`/`qa` round-2 items, base score 6.0 of 24.2, i.e.
+the six that could have flipped the verdict had they all failed. The table above is the full registered slice; the
 20-item partial reading was P 99.45 / 20.05, so the top-up moved nothing.
 
 Two jobs rather than one re-run of 26: repeating all 26 would have cost another ~5.7 SU and the period has 15.6 SU

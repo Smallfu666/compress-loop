@@ -133,7 +133,6 @@
  },
  "runs": [
   {
-   "job_id": 1027135,
    "items": 20,
    "per_cell": {
     "kvzap25": 125.6,
@@ -144,10 +143,11 @@
    "harness_identity_agreement": {
     "agree": 1,
     "of": 1
-   }
+   },
+   "sha": "592f7c9a0b1a",
+   "job_id": 1027135
   },
   {
-   "job_id": 1027216,
    "items": 6,
    "per_cell": {
     "kvzap25": 29.4,
@@ -158,21 +158,38 @@
    "harness_identity_agreement": {
     "agree": 1,
     "of": 1
-   }
+   },
+   "sha": "501d8037713a",
+   "job_id": 1027216
   }
  ],
  "spend": {
   "gpu_s": 374.4,
   "su": 6.24,
   "cap_su": 10.0,
-  "note": "two 1-GPU H200 jobs, 331 s + 102 s of allocation (60 SU per GPU-hour); SU = gpu_s / 60"
+  "note": "two 1-GPU H200 jobs, 331 s + 102 s of allocation at 60 SU per GPU-hour; SU = gpu_s / 60"
  },
+ "versions": [
+  {
+   "job_id": 1027135,
+   "sha": "592f7c9a0b1a07974d7e08665d56cea62aa34e76",
+   "items": 20,
+   "note": "ran the 20 items its first-item cap allowed"
+  },
+  {
+   "job_id": 1027216,
+   "sha": "501d8037713ac77d521a592f5e250bd5508372f3",
+   "items": 6,
+   "note": "the same arms on the 6 items job 1027135 did not reach; the only code change between the two trees is the item-cap rule and the --ids flag, not the arms"
+  }
+ ],
  "reading": {
-  "pass_": "kvzap25 P 99.59 >= 95: the ruler registers a method the public record scores 99.85, on the same 26 RULER s16 items and the same metric that produced tonight's 23 negative verdicts",
-  "margin": "0.26 P below the participant-reported local 99.86 and 0.26 below the official 99.85, i.e. within one item of it; no local-vs-official offset needs to be carried",
-  "negative_control": "rand25 P 19.21 with the same keep budget, the same codec and the same forced tail: the slice separates a learned selector from noise by 80.4 points, so the pass is not the slice being too easy",
-  "coder": "the control is at 26.86x with 2.38 bits per kept value, i.e. coarser than the public arm's INT4; the per-head KLT carries it, so this is the selector being measured, not a generous coder",
-  "what_it_does_not_show": "nothing about any individual low-keep verdict: it says the instrument can see a success, not that every negative it reported is correct",
-  "the_6_item_gap": "the first job stopped at 20 items because its item cap was sized from the first item, which pays warmup and is the largest in the set; the top-up job ran exactly the 6 it missed, so the table is the full registered slice"
+  "pass_": "[here] kvzap25 P 99.59 >= 95 on 26 RULER s16 items (commits 592f7c9 + 501d803): the ruler registers a method the public record scores 99.85, on the same items and metric that produced tonight's 23 negative verdicts",
+  "margin": "[here] 99.59 is 0.41 P below identity and 0.26 below the [R] participant-reported official 99.85 (notes/public_contest_recon.md @ 51d4f62), i.e. 0.1 of one item of 24.2 base score; no local-vs-official offset needs to be carried",
+  "negative_control": "[here] rand25 P 19.21 at the same keep budget, the same codec and the same forced tail: the slice separates a learned selector from noise by 80.4 points, so the pass is not the slice being too easy",
+  "coder": "[here] the control runs at 26.86x with 2.38 bits per kept value, coarser than the public arm's INT4; the per-head KLT carries it, so the selector is what is being measured, not a generous coder",
+  "identity": "[here] identity is 100.00 by construction (the committed baseline rows), and harness.run_item with solutions/identity.py reproduced the committed baseline pred 1/1 in each job, so the decode path is the harness's own",
+  "what_it_does_not_show": "[here] nothing about any individual low-keep verdict. It says this instrument, on this slice and metric, can see a success; it does not certify that every negative it reported is correct, nor that a selector that works at keep 0.25 works at keep 0.03",
+  "the_6_item_gap": "[here] job 1027135 stopped at 20 of 26 because its item cap was sized from the first item, which pays warmup and is the largest in the set (22136 tokens, 19.8 s against a 9-10 s median); the top-up job 1027216 ran exactly the 6 it missed, so the table is the full registered slice. The 20-item partial reading was P 99.45 for kvzap25 and 20.05 for rand25, so the top-up moved nothing"
  }
 }
