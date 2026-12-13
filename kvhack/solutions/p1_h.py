@@ -40,6 +40,8 @@ Q = 0.25
 RK_LO = 128
 RV_LO = 64
 F_LO = 6.0
+MIN_TOP = 0     # floor on the number of top-level body tokens (a short item cannot live on 900 rows)
+TAIL = 0        # last positions forced into the top level, as v10's tail window
 
 THETA = 1_000_000.0
 GSTRIDE = 2048
@@ -139,6 +141,8 @@ class KVCompressor:
         self.rk_lo = int(os.environ.get("KVH_H_RK_LO", "") or RK_LO)
         self.rv_lo = int(os.environ.get("KVH_H_RV_LO", "") or RV_LO)
         self.f_lo = float(os.environ.get("KVH_H_F_LO", "") or F_LO)
+        self.min_top = int(os.environ.get("KVH_H_MIN_TOP", "") or MIN_TOP)
+        self.tail = int(os.environ.get("KVH_H_TAIL", "") or TAIL)
         if self.mode not in ("drop", "tier"):
             raise ValueError("KVH_H_MODE must be drop or tier")
         self.w = a.get("w")
@@ -197,9 +201,11 @@ class KVCompressor:
         S = self._scores(kv)
         body = torch.arange(1, n, device=dev)
         nbody = max(int(body.numel()), 1)
-        m = min(nbody, max(1, int(round(self.q * nbody))))
+        m = min(nbody, max(1, int(round(self.q * nbody)), self.min_top))
         order = body[S[1:].argsort(descending=True)]
         top = order[:m]
+        if self.tail > 0:  # the tail window always gets the top rate, as v10 forces its last rows
+            top = torch.cat([top, torch.arange(max(1, n - self.tail), n, device=dev)]).unique()
         if nbody >= 4:  # the first positions carry the attention sink; always in the top level
             top = torch.cat([torch.arange(1, min(5, n), device=dev), top]).unique()
         keep = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -275,6 +281,8 @@ class KVCompressor:
         segs, grps, at = [], [], 0
         for t in range(len(ranks)):
             nk = rows[t].numel()
+            if nk == 0:
+                continue
             for mm in range(len(mats)):
                 r = ranks[t][mm]
                 md = modes_all[at:at + r]

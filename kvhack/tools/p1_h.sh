@@ -81,6 +81,21 @@ elif [ "$MODE" = h2c ]; then
   echo "IDENT4K rc=$? rows=$(wc -l < out/ident_4k.jsonl) $(date +%H:%M:%S)"
   run c_q25lo128f2_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=2.0
   run c_q33lo128f3top17764_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=0.33 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0 KVH_PCA_F=1.7764
+elif [ "$MODE" = h2d ]; then
+  T="KVH_H_MODE=tier"
+  # 4k first: this is the set that collapsed. q=1.0 is the uniform C7 fallback the controller proposed.
+  echo "== 4k identity =="
+  python kvhack/harness.py kvhack/solutions/identity.py --lengths 4096 --per-task 1 --skip 8 --revision $REV \
+    --out out/ident_4k.jsonl > out/ident_4k.log 2>&1
+  echo "IDENT4K rc=$? rows=$(wc -l < out/ident_4k.jsonl) $(date +%H:%M:%S)"
+  run d_uniform_4k     4096 out/ident_4k.jsonl $T KVH_H_Q=1.0  KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  run d_q25min2k_4k    4096 out/ident_4k.jsonl $T KVH_H_Q=0.25 KVH_H_MIN_TOP=2048 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  run d_q25min2kt64_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=0.25 KVH_H_MIN_TOP=2048 KVH_H_TAIL=64 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  run d_q50t64_4k      4096 out/ident_4k.jsonl $T KVH_H_Q=0.50 KVH_H_TAIL=64 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  # 16k controls for the same knobs
+  run d_q25t64_16k     16384 "" $T KVH_H_Q=0.25 KVH_H_TAIL=64 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  run d_q25min2kt64_16k 16384 "" $T KVH_H_Q=0.25 KVH_H_MIN_TOP=2048 KVH_H_TAIL=64 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  cp "$A" out/assets_merged.pt
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
