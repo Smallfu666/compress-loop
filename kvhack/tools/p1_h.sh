@@ -56,6 +56,31 @@ if [ "$MODE" = h1 ]; then
   run h1q25_4k 4096 out/ident_4k.jsonl $D KVH_H_Q=0.25
   run h1q33_4k 4096 out/ident_4k.jsonl $D KVH_H_Q=0.33
   run h1q40_4k 4096 out/ident_4k.jsonl $D KVH_H_Q=0.40
+elif [ "$MODE" = h2b ]; then
+  T="KVH_H_MODE=tier"
+  run b_q25lo64f3_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32 KVH_H_F_LO=3.0
+  run b_q25lo128f3_16k 16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  run b_q33lo64f3_16k  16384 "" $T KVH_H_Q=0.33 KVH_H_RK_LO=64  KVH_H_RV_LO=32 KVH_H_F_LO=3.0
+  run b_q20lo128f3_16k 16384 "" $T KVH_H_Q=0.20 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  echo "== 4k identity =="
+  python kvhack/harness.py kvhack/solutions/identity.py --lengths 4096 --per-task 1 --skip 8 --revision $REV \
+    --out out/ident_4k.jsonl > out/ident_4k.log 2>&1
+  echo "IDENT4K rc=$? rows=$(wc -l < out/ident_4k.jsonl) $(date +%H:%M:%S)"
+  run b_q25lo128f3_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
+  run b_q33lo64f3_4k  4096 out/ident_4k.jsonl $T KVH_H_Q=0.33 KVH_H_RK_LO=64  KVH_H_RV_LO=32 KVH_H_F_LO=3.0
+  cp "$A" out/assets_merged.pt   # hand the merged assets back with the results
+elif [ "$MODE" = h2c ]; then
+  T="KVH_H_MODE=tier"
+  run c_q25lo128f2_16k 16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=2.0
+  run c_q25lo64f2_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32 KVH_H_F_LO=2.0
+  run c_q33lo128f3top17764_16k 16384 "" $T KVH_H_Q=0.33 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0 KVH_PCA_F=1.7764
+  run c_q50lo64f3_16k  16384 "" $T KVH_H_Q=0.50 KVH_H_RK_LO=64  KVH_H_RV_LO=32 KVH_H_F_LO=3.0
+  echo "== 4k identity =="
+  python kvhack/harness.py kvhack/solutions/identity.py --lengths 4096 --per-task 1 --skip 8 --revision $REV \
+    --out out/ident_4k.jsonl > out/ident_4k.log 2>&1
+  echo "IDENT4K rc=$? rows=$(wc -l < out/ident_4k.jsonl) $(date +%H:%M:%S)"
+  run c_q25lo128f2_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=2.0
+  run c_q33lo128f3top17764_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=0.33 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0 KVH_PCA_F=1.7764
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
