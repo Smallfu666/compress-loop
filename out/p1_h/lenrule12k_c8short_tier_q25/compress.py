@@ -21,6 +21,7 @@ KVH_PCA_ASSETS.
 import math
 import os
 import re
+import zlib
 
 import torch
 import torch.nn.functional as F
@@ -377,6 +378,70 @@ def _unpack_bits(packed, n):
     return bits[:n].to(torch.bool)
 
 
+def _raw(t):
+    return t.detach().cpu().contiguous().numpy().tobytes()
+
+
+def _pack_rans(rans, modes):
+    """Header (tables, alphabet, used map, states, escapes, modes) zlib'd; words raw.
+
+    The alphabet/used arrays are sized ngroups for the coder's convenience but only the groups that carry a symbol
+    exist, so they ship as an index list plus one byte of alphabet each.
+    """
+    alpha = rans["alpha"].cpu().contiguous().to(torch.uint8)
+    used = rans["used"].cpu().contiguous().to(torch.uint8)
+    u = used.nonzero().flatten().to(torch.int32)
+    head = _raw(u) + _raw(alpha[u.long()]) + _raw(rans["states"].to(torch.int32))
+    head += _raw(rans["esc"].to(torch.int16)) + _raw(modes.to(torch.uint8))
+    tab = _raw(rans["freq"].to(torch.int16))
+    return {"m": [int(rans["n"]), int(alpha.numel()), int(u.numel()), int(rans["states"].numel()),
+                  int(rans["esc"].numel()), int(modes.numel()), int(len(tab))],
+            "h": torch.frombuffer(bytearray(zlib.compress(head, 9)), dtype=torch.uint8),
+            "t": torch.frombuffer(bytearray(zlib.compress(tab, 9)), dtype=torch.uint8),
+            "w": rans["words"].to(torch.int16).cpu().contiguous()}
+
+
+def _unpack_rans(p, dev):
+    n, ng, nu, ns, ne, nm, nt = [int(x) for x in p["m"]]
+    head = zlib.decompress(p["h"].numpy().tobytes())
+    at = 0
+    u = torch.frombuffer(bytearray(head[at:at + 4 * nu]), dtype=torch.int32).long()
+    at += 4 * nu
+    al = torch.frombuffer(bytearray(head[at:at + nu]), dtype=torch.uint8)
+    at += nu
+    states = torch.frombuffer(bytearray(head[at:at + 4 * ns]), dtype=torch.int32)
+    at += 4 * ns
+    esc = torch.frombuffer(bytearray(head[at:at + 2 * ne]), dtype=torch.int16) if ne \
+        else torch.zeros(0, dtype=torch.int16)
+    at += 2 * ne
+    modes = torch.frombuffer(bytearray(head[at:at + nm]), dtype=torch.uint8) if nm \
+        else torch.zeros(0, dtype=torch.uint8)
+    alpha = torch.zeros(ng, dtype=torch.uint8)
+    used = torch.zeros(ng, dtype=torch.uint8)
+    alpha[u] = al
+    used[u] = 1
+    freq = torch.frombuffer(bytearray(zlib.decompress(p["t"].numpy().tobytes())), dtype=torch.int16) if nt \
+        else torch.zeros(0, dtype=torch.int16)
+    if freq.numel() * 2 != nt:
+        raise ValueError("corrupt rANS table")
+    rans = {"n": n, "freq": freq.to(dev), "alpha": alpha.to(dev), "used": used.to(dev),
+            "states": states.to(dev), "words": p["w"].to(dev), "esc": esc.to(dev)}
+    return rans, modes.to(dev)
+
+
+def _pack_sink(sink):
+    s = sink.detach().cpu().contiguous()
+    return {"m": [int(x) for x in s.shape],
+            "z": torch.frombuffer(bytearray(zlib.compress(s.view(torch.int16).numpy().tobytes(), 9)),
+                                  dtype=torch.uint8)}
+
+
+def _unpack_sink(p):
+    shape = tuple(int(x) for x in p["m"])
+    raw = zlib.decompress(p["z"].numpy().tobytes())
+    return torch.frombuffer(bytearray(raw), dtype=torch.int16).view(torch.bfloat16).reshape(shape)
+
+
 def dequant(mat):
     u = mat["Uq"].float() * mat["Us"].float()[None, :]
     return {"off": mat["off"].float(), "scale": mat["scale"].float(), "U": u}
@@ -417,6 +482,7 @@ class KVCompressor:
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
         self.w = a.get("w")
         self.b = a.get("b")
+        self.ref = None
         
         self.mats = []
         for b in range(len(self.blocks)):
@@ -432,6 +498,7 @@ class KVCompressor:
         self._dev_cache = None
         self.tok = tokenizer
         self.protect = bool(int(os.environ.get("KVH_H_PROTECT", "0") or 0)) and content_mask is not None
+        self.slim = bool(int(os.environ.get("KVH_H_SLIM", "0") or 0))
         self.seen = {}
 
     def _mats(self, dev):
@@ -569,10 +636,15 @@ class KVCompressor:
         sym = torch.cat(syms)
         grp = torch.cat(grps)
         rans = rans_encode(sym, grp, self.ngroups)
-        obj = {"n": n, "mode": self.mode, "steps": torch.tensor(steps, dtype=torch.float32),
-               "ranks": torch.tensor(ranks, dtype=torch.int32), "modes": torch.cat(modes).cpu(),
-               "rans": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in rans.items()},
-               "sink": sink.cpu()}
+        if self.slim:
+            obj = {"n": n, "mode": self.mode, "steps": torch.tensor(steps, dtype=torch.float32),
+                   "ranks": torch.tensor(ranks, dtype=torch.int32),
+                   "rp": _pack_rans(rans, torch.cat(modes).cpu()), "sink": _pack_sink(sink.cpu())}
+        else:
+            obj = {"n": n, "mode": self.mode, "steps": torch.tensor(steps, dtype=torch.float32),
+                   "ranks": torch.tensor(ranks, dtype=torch.int32), "modes": torch.cat(modes).cpu(),
+                   "rans": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in rans.items()},
+                   "sink": sink.cpu()}
         obj.update({k: (v.cpu() if torch.is_tensor(v) else v) for k, v in extra.items()})
         return obj
 
@@ -584,7 +656,13 @@ class KVCompressor:
         mode = c["mode"]
         steps = [[float(x) for x in row] for row in c["steps"]]
         ranks = [[int(x) for x in row] for row in c["ranks"]]
-        sink = c["sink"].to(dev)
+        slim = "rp" in c
+        if slim:
+            rans, modes_all = _unpack_rans(c["rp"], dev)
+            sink = _unpack_sink(c["sink"]).to(dev)
+        else:
+            sink = c["sink"].to(dev)
+            modes_all = c["modes"].to(dev)
         L, H, d = sink.shape[1], sink.shape[2], sink.shape[3]
         keep = _unpack_bits(c["keep"].to(dev), n)
         cos, sin = rope_cos_sin(n, d, dev)
@@ -597,7 +675,6 @@ class KVCompressor:
             rest[keep] = False
             rows = [keep.nonzero().squeeze(1), rest.nonzero().squeeze(1)]
             out_len, target = n, rows
-        modes_all = c["modes"].to(dev)
         segs, grps, at = [], [], 0
         for t in range(len(ranks)):
             nk = rows[t].numel()
@@ -610,7 +687,8 @@ class KVCompressor:
                 s1, s2, g = _streams(md, nk, (t * 4 + mm) * 2 * GSTRIDE)
                 segs.append((t, mm, s1, s2, g.numel(), r, steps[t][1 if mm % 2 else 0], nk))
                 grps.append(g)
-        rans = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in c["rans"].items()}
+        if not slim:
+            rans = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in c["rans"].items()}
         sym = rans_decode(rans, torch.cat(grps)).to(dev).to(torch.int32)
         K = torch.empty(L, out_len, H, d, dtype=torch.bfloat16, device=dev)
         V = torch.empty(L, out_len, H, d, dtype=torch.bfloat16, device=dev)

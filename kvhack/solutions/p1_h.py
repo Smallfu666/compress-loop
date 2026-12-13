@@ -244,8 +244,8 @@ class KVCompressor:
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
         self.w = a.get("w")
         self.b = a.get("b")
-        # -- refcheck diagnostic (stripped when packing) --
         self.ref = None
+        # -- refcheck diagnostic (stripped when packing) --
         refp = os.environ.get("KVH_H_REF", "")
         if self.mode == "refcheck":
             import importlib.util

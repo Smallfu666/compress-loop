@@ -482,6 +482,7 @@ class KVCompressor:
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
         self.w = a.get("w")
         self.b = a.get("b")
+        self.ref = None
         
         self.mats = []
         for b in range(len(self.blocks)):

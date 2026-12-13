@@ -20,9 +20,12 @@ KVH_PCA_ASSETS.
 """
 import math
 import os
+import re
+import zlib
 
 import torch
 import torch.nn.functional as F
+
 
 _PREC = 12
 _M = 1 << _PREC
@@ -216,6 +219,65 @@ def rans_decode(obj, grp):
     return out
 
 
+DIGIT = re.compile(r"[0-9]")
+JOINED = re.compile(r"[0-9A-Za-z][-:/._][0-9A-Za-z]")
+JUNK = {"-", ":"}  # a bare separator inside an id; '.' is excluded, it is 20 % of any context on its own
+FWD = 25           # value tokens after a payload position; the answer is read out of these
+BACK = 2           # so a number split over three tokens is covered whole
+
+
+def _pattern(toks, n):
+    pat = [False] * n
+    for i in range(1, n):  # position 0 is the attention sink and is not a body row in most codecs
+        s = toks[i].replace("\u0120", " ").replace("\u010a", "\n").strip()
+        if s and (DIGIT.search(s) or JOINED.search(s) or s in JUNK):
+            pat[i] = True
+    return pat
+
+
+def _spread(must, n, back, fwd):
+    """bool list -> bool list where every True covers [i-back, i+fwd]."""
+    cum = [0]
+    for p in must:
+        cum.append(cum[-1] + int(p))
+    out = [False] * n
+    for i in range(n):
+        if must[i]:
+            lo, hi = max(0, i - back), min(n, i + fwd + 1)
+            for j in range(lo, hi):
+                out[j] = True
+    return out
+
+
+def content_mask(tokenizer, input_ids, n, fwd=FWD, back=BACK, bigram=True):
+    """[n] bool: positions to force into the precise tier. `input_ids` is the [1, n] (or [n]) context ids."""
+    dev = input_ids.device if torch.is_tensor(input_ids) else torch.device("cpu")
+    ids = [int(x) for x in torch.as_tensor(input_ids).reshape(-1).tolist()[:n]]
+    if len(ids) < n:
+        ids += [0] * (n - len(ids))
+    toks = tokenizer.convert_ids_to_tokens(ids)
+    pat = _pattern(toks, n)
+    tc = collections.Counter(ids)
+    rare = [i >= 1 and tc[ids[i]] <= 1 for i in range(n)]
+    if bigram:
+        bc = collections.Counter((ids[i], ids[i + 1]) for i in range(n - 1))
+        novel = [False] * n
+        for i in range(1, n - 1):
+            if bc[(ids[i], ids[i + 1])] <= 1 and bc[(ids[i - 1], ids[i])] <= 1:
+                novel[i] = True
+        rare = [rare[i] or novel[i] for i in range(n)]
+    must = [pat[i] and rare[i] for i in range(n)]
+    out = _spread(must, n, back, fwd)
+    out[0] = False
+    return torch.tensor(out, dtype=torch.bool, device=dev)
+
+
+def guard_size(tokenizer, input_ids, n, **kw):
+    """(guarded positions, payload positions) without building the mask: the number to quote as the ratio price."""
+    g = content_mask(tokenizer, input_ids, n, **kw)
+    return int(g.sum()), 0
+
+
 TARGET = "983"
 RK = 1280
 RV = 1024
@@ -226,7 +288,8 @@ RV_LO = 64
 F_LO = 6.0
 MIN_TOP = 0     # floor on the number of top-level body tokens (a short item cannot live on 900 rows)
 TAIL = 0        # last positions forced into the top level, as v10's tail window
-UNIFORM_BELOW = 6144  # short items go straight to the uniform C7 rate: a coarse tail hurts them far more
+UNIFORM_BELOW = 6144  # short items go straight to the uniform rate: a coarse tail hurts them far more
+F_SHORT = 0.0      # step for those short items (0 = the top-level step)
 
 THETA = 1_000_000.0
 GSTRIDE = 2048
@@ -315,6 +378,70 @@ def _unpack_bits(packed, n):
     return bits[:n].to(torch.bool)
 
 
+def _raw(t):
+    return t.detach().cpu().contiguous().numpy().tobytes()
+
+
+def _pack_rans(rans, modes):
+    """Header (tables, alphabet, used map, states, escapes, modes) zlib'd; words raw.
+
+    The alphabet/used arrays are sized ngroups for the coder's convenience but only the groups that carry a symbol
+    exist, so they ship as an index list plus one byte of alphabet each.
+    """
+    alpha = rans["alpha"].cpu().contiguous().to(torch.uint8)
+    used = rans["used"].cpu().contiguous().to(torch.uint8)
+    u = used.nonzero().flatten().to(torch.int32)
+    head = _raw(u) + _raw(alpha[u.long()]) + _raw(rans["states"].to(torch.int32))
+    head += _raw(rans["esc"].to(torch.int16)) + _raw(modes.to(torch.uint8))
+    tab = _raw(rans["freq"].to(torch.int16))
+    return {"m": [int(rans["n"]), int(alpha.numel()), int(u.numel()), int(rans["states"].numel()),
+                  int(rans["esc"].numel()), int(modes.numel()), int(len(tab))],
+            "h": torch.frombuffer(bytearray(zlib.compress(head, 9)), dtype=torch.uint8),
+            "t": torch.frombuffer(bytearray(zlib.compress(tab, 9)), dtype=torch.uint8),
+            "w": rans["words"].to(torch.int16).cpu().contiguous()}
+
+
+def _unpack_rans(p, dev):
+    n, ng, nu, ns, ne, nm, nt = [int(x) for x in p["m"]]
+    head = zlib.decompress(p["h"].numpy().tobytes())
+    at = 0
+    u = torch.frombuffer(bytearray(head[at:at + 4 * nu]), dtype=torch.int32).long()
+    at += 4 * nu
+    al = torch.frombuffer(bytearray(head[at:at + nu]), dtype=torch.uint8)
+    at += nu
+    states = torch.frombuffer(bytearray(head[at:at + 4 * ns]), dtype=torch.int32)
+    at += 4 * ns
+    esc = torch.frombuffer(bytearray(head[at:at + 2 * ne]), dtype=torch.int16) if ne \
+        else torch.zeros(0, dtype=torch.int16)
+    at += 2 * ne
+    modes = torch.frombuffer(bytearray(head[at:at + nm]), dtype=torch.uint8) if nm \
+        else torch.zeros(0, dtype=torch.uint8)
+    alpha = torch.zeros(ng, dtype=torch.uint8)
+    used = torch.zeros(ng, dtype=torch.uint8)
+    alpha[u] = al
+    used[u] = 1
+    freq = torch.frombuffer(bytearray(zlib.decompress(p["t"].numpy().tobytes())), dtype=torch.int16) if nt \
+        else torch.zeros(0, dtype=torch.int16)
+    if freq.numel() * 2 != nt:
+        raise ValueError("corrupt rANS table")
+    rans = {"n": n, "freq": freq.to(dev), "alpha": alpha.to(dev), "used": used.to(dev),
+            "states": states.to(dev), "words": p["w"].to(dev), "esc": esc.to(dev)}
+    return rans, modes.to(dev)
+
+
+def _pack_sink(sink):
+    s = sink.detach().cpu().contiguous()
+    return {"m": [int(x) for x in s.shape],
+            "z": torch.frombuffer(bytearray(zlib.compress(s.view(torch.int16).numpy().tobytes(), 9)),
+                                  dtype=torch.uint8)}
+
+
+def _unpack_sink(p):
+    shape = tuple(int(x) for x in p["m"])
+    raw = zlib.decompress(p["z"].numpy().tobytes())
+    return torch.frombuffer(bytearray(raw), dtype=torch.int16).view(torch.bfloat16).reshape(shape)
+
+
 def dequant(mat):
     u = mat["Uq"].float() * mat["Us"].float()[None, :]
     return {"off": mat["off"].float(), "scale": mat["scale"].float(), "U": u}
@@ -350,10 +477,12 @@ class KVCompressor:
         self.min_top = int(os.environ.get("KVH_H_MIN_TOP", "") or MIN_TOP)
         self.tail = int(os.environ.get("KVH_H_TAIL", "") or TAIL)
         self.uniform_below = int(os.environ.get("KVH_H_UNIFORM_BELOW", "") or UNIFORM_BELOW)
+        self.f_short = float(os.environ.get("KVH_H_F_SHORT", "") or F_SHORT)
         if self.mode not in ("drop", "tier", "drop_ref", "refcheck"):
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
         self.w = a.get("w")
         self.b = a.get("b")
+        self.ref = None
         
         self.mats = []
         for b in range(len(self.blocks)):
@@ -367,6 +496,9 @@ class KVCompressor:
                                   "Ulo": d["U"][:, :(self.rk_lo if j == 0 else self.rv_lo)].contiguous()})
         self.ngroups = 2 * len(self.mats) * 2 * GSTRIDE
         self._dev_cache = None
+        self.tok = tokenizer
+        self.protect = bool(int(os.environ.get("KVH_H_PROTECT", "0") or 0)) and content_mask is not None
+        self.slim = bool(int(os.environ.get("KVH_H_SLIM", "0") or 0))
         self.seen = {}
 
     def _mats(self, dev):
@@ -411,7 +543,8 @@ class KVCompressor:
         S = self._scores(kv)  # [layers, heads, n]
         body = torch.arange(1, n, device=dev)
         nbody = max(int(body.numel()), 1)
-        q = 1.0 if (self.uniform_below and n <= self.uniform_below) else self.q
+        short = bool(self.uniform_below and n <= self.uniform_below)
+        q = 1.0 if short else self.q
         m = min(nbody, max(1, int(round(q * nbody)), self.min_top))
         if self.mode in ("drop_ref", "refcheck"):
             # ref20's own mask at the same keep fraction: count how many (layer, token) pairs a token wins
@@ -431,6 +564,17 @@ class KVCompressor:
                       f"kept_ref={int(ref.sum())} kept_mine={int(mine.sum())} "
                       f"topq_layer_count mean={float(count[top].mean()):.1f} max={float(count.max()):.0f}", flush=True)
         else:
+            if self.protect and isinstance(info, dict) and info.get("input_ids") is not None:
+                g = content_mask(self.tok, info["input_ids"], n)
+                prot = g.nonzero().squeeze(1)
+                prot = prot[prot > 0]
+                if prot.numel() > m:
+                    prot = prot[:m]
+                order = body[S[:, :, 1:].amax(1).amax(0).argsort(descending=True)]
+                rest = order[~g[order]]
+                top = torch.cat([prot, rest[:max(0, m - prot.numel())]])
+                if os.environ.get("KVH_H_DIAG", ""):
+                    print(f"PROTECT n={n} guarded={int(prot.numel())} of budget {m}", flush=True)
             if os.environ.get("KVH_H_DIAG", ""):
                 # how much of the token axis does "any layer selects it" cover, at ref20's own keep fractions?
                 nb = n - REF_SINK
@@ -442,8 +586,9 @@ class KVCompressor:
                     parts.append(f"keep={kf:.2f} union={100.0 * float(uni.float().mean()):.1f}% "
                                  f"union_n={int(uni.sum())} maxlayers={int(cnt.max())}")
                 print(f"UNION n={n} " + " | ".join(parts), flush=True)
-            order = body[S[:, :, 1:].amax(1).amax(0).argsort(descending=True)]
-            top = order[:m]
+            if not (self.protect and isinstance(info, dict) and info.get("input_ids") is not None):
+                order = body[S[:, :, 1:].amax(1).amax(0).argsort(descending=True)]
+                top = order[:m]
         if self.tail > 0:  # the tail window always gets the top rate, as v10 forces its last rows
             top = torch.cat([top, torch.arange(max(1, n - self.tail), n, device=dev)]).unique()
         if nbody >= 4:  # the first positions carry the attention sink; always in the top level
@@ -453,7 +598,8 @@ class KVCompressor:
         if self.mode in ("drop", "drop_ref", "refcheck"):
             rows = [keep.nonzero().squeeze(1)]
             ranks = [[self.rk, self.rv, self.rk, self.rv]]
-            steps = [[self.fk, self.fv]]
+            fs = self.f_short if (short and self.f_short) else None
+            steps = [[fs or self.fk, fs or self.fv]]
         else:
             rest = torch.ones(n, dtype=torch.bool, device=dev)
             rest[0] = False
@@ -461,7 +607,8 @@ class KVCompressor:
             rows = [keep.nonzero().squeeze(1), rest.nonzero().squeeze(1)]
             ranks = [[self.rk, self.rv, self.rk, self.rv],
                      [self.rk_lo, self.rv_lo, self.rk_lo, self.rv_lo]]
-            steps = [[self.fk, self.fv], [self.f_lo, self.f_lo]]
+            fs = self.f_short if (short and self.f_short) else None
+            steps = [[fs or self.fk, fs or self.fv], [self.f_lo, self.f_lo]]
         extra = {"keep": _pack_bits(keep)}
         syms, grps, modes = [], [], []
         for t, rr in enumerate(rows):
@@ -489,10 +636,15 @@ class KVCompressor:
         sym = torch.cat(syms)
         grp = torch.cat(grps)
         rans = rans_encode(sym, grp, self.ngroups)
-        obj = {"n": n, "mode": self.mode, "steps": torch.tensor(steps, dtype=torch.float32),
-               "ranks": torch.tensor(ranks, dtype=torch.int32), "modes": torch.cat(modes).cpu(),
-               "rans": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in rans.items()},
-               "sink": sink.cpu()}
+        if self.slim:
+            obj = {"n": n, "mode": self.mode, "steps": torch.tensor(steps, dtype=torch.float32),
+                   "ranks": torch.tensor(ranks, dtype=torch.int32),
+                   "rp": _pack_rans(rans, torch.cat(modes).cpu()), "sink": _pack_sink(sink.cpu())}
+        else:
+            obj = {"n": n, "mode": self.mode, "steps": torch.tensor(steps, dtype=torch.float32),
+                   "ranks": torch.tensor(ranks, dtype=torch.int32), "modes": torch.cat(modes).cpu(),
+                   "rans": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in rans.items()},
+                   "sink": sink.cpu()}
         obj.update({k: (v.cpu() if torch.is_tensor(v) else v) for k, v in extra.items()})
         return obj
 
@@ -504,7 +656,13 @@ class KVCompressor:
         mode = c["mode"]
         steps = [[float(x) for x in row] for row in c["steps"]]
         ranks = [[int(x) for x in row] for row in c["ranks"]]
-        sink = c["sink"].to(dev)
+        slim = "rp" in c
+        if slim:
+            rans, modes_all = _unpack_rans(c["rp"], dev)
+            sink = _unpack_sink(c["sink"]).to(dev)
+        else:
+            sink = c["sink"].to(dev)
+            modes_all = c["modes"].to(dev)
         L, H, d = sink.shape[1], sink.shape[2], sink.shape[3]
         keep = _unpack_bits(c["keep"].to(dev), n)
         cos, sin = rope_cos_sin(n, d, dev)
@@ -517,7 +675,6 @@ class KVCompressor:
             rest[keep] = False
             rows = [keep.nonzero().squeeze(1), rest.nonzero().squeeze(1)]
             out_len, target = n, rows
-        modes_all = c["modes"].to(dev)
         segs, grps, at = [], [], 0
         for t in range(len(ranks)):
             nk = rows[t].numel()
@@ -530,7 +687,8 @@ class KVCompressor:
                 s1, s2, g = _streams(md, nk, (t * 4 + mm) * 2 * GSTRIDE)
                 segs.append((t, mm, s1, s2, g.numel(), r, steps[t][1 if mm % 2 else 0], nk))
                 grps.append(g)
-        rans = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in c["rans"].items()}
+        if not slim:
+            rans = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in c["rans"].items()}
         sym = rans_decode(rans, torch.cat(grps)).to(dev).to(torch.int32)
         K = torch.empty(L, out_len, H, d, dtype=torch.bfloat16, device=dev)
         V = torch.empty(L, out_len, H, d, dtype=torch.bfloat16, device=dev)
