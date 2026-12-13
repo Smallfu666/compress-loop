@@ -13,7 +13,8 @@ from notes.p101.replay import ROOT, OUT, REV, complete, files, harness
 
 CASES = ((4097, "prose"), (16384, "repeat"), (6144, "noise"), (8191, "repeat"),
          (6145, "prose"), (8193, "noise"), (4096, "repeat"), (12293, "prose"),
-         (8192, "prose"), (6143, "repeat"), (16383, "noise"), (4097, "prose"))
+         (8192, "prose"), (6143, "repeat"), (16383, "noise"), (3651, "prose"),
+         (11999, "noise"), (12000, "repeat"), (12001, "prose"), (4097, "prose"))
 SOURCES = {
     "standard": ("p82-fit", "p82-audit", "9bf1a185f23ade56b84573e3a236b0bf49a7751dc21837cfe19596912404fe79"),
     "high": ("p82-rate", "p82-raudit", "710db9f1eb34afd899dde3d4920514709ea8e1d51bf34cd900487a5dff472832"),
