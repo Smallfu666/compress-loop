@@ -58,13 +58,18 @@ def main():
             raise SystemExit("cannot locate the KVH_PCA_F lookup")
         text = text.replace(raw, f'fv = "{a.f}"')
     used = {"TARGET": a.target}
+    # the refcheck diagnostic imports the ref20 codec by path: it never belongs in a submitted file
+    if "# -- refcheck diagnostic (stripped when packing) --" in text:
+        head, rest = text.split("# -- refcheck diagnostic (stripped when packing) --", 1)
+        text = head + rest.split("# -- end refcheck --", 1)[1]
     text = pack_v10.inline_codec(text, open(CODEC).read())
     text = pack_v10.drop_unused(text)
     if "sys.path" in text:
         raise SystemExit("a sys.path change is left in compress.py")
     reads = set(re.findall(r'os\.environ\.get\("(KVH_\w+)"', text))
     allowed = {"KVH_PCA_ASSETS", "KVH_PCA_RK", "KVH_PCA_RV", "KVH_PCA_F", "KVH_PCA_TARGET", "KVH_PCA_FK",
-               "KVH_PCA_FV", "KVH_H_MODE", "KVH_H_Q", "KVH_H_RK_LO", "KVH_H_RV_LO", "KVH_H_F_LO"}
+               "KVH_PCA_FV", "KVH_H_MODE", "KVH_H_Q", "KVH_H_RK_LO", "KVH_H_RV_LO", "KVH_H_F_LO",
+               "KVH_H_MIN_TOP", "KVH_H_TAIL", "KVH_H_UNIFORM_BELOW", "KVH_H_DIAG", "KVH_H_REF"}
     if reads - allowed:
         raise SystemExit(f"unexpected environment reads in compress.py: {sorted(reads)}")
     if vals:

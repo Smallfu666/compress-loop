@@ -26,11 +26,18 @@ import sys
 import torch
 import torch.nn.functional as F
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 try:
     import tcoder
 except ImportError:  # the judge loads this file by path
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import tcoder
+
+try:  # S2's content guard: needle payloads win the top-level budget
+    from r4s2_mask import content_mask
+except ImportError:
+    content_mask = None
 
 TARGET = "983"
 RK = 1280
@@ -170,6 +177,7 @@ class KVCompressor:
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
         self.w = a.get("w")
         self.b = a.get("b")
+        # -- refcheck diagnostic (stripped when packing) --
         self.ref = None
         refp = os.environ.get("KVH_H_REF", "")
         if self.mode == "refcheck":
@@ -180,6 +188,7 @@ class KVCompressor:
             r = object.__new__(m.KVCompressor)
             r.w, r.b, r.unit, r.keep, r.score, r.seen = self.w, self.b, "layer", self.q, "kvzap", {}
             self.ref = r
+        # -- end refcheck --
         self.mats = []
         for b in range(len(self.blocks)):
             for j in (0, 1):
@@ -192,6 +201,8 @@ class KVCompressor:
                                   "Ulo": d["U"][:, :(self.rk_lo if j == 0 else self.rv_lo)].contiguous()})
         self.ngroups = 2 * len(self.mats) * 2 * GSTRIDE
         self._dev_cache = None
+        self.tok = tokenizer
+        self.protect = bool(int(os.environ.get("KVH_H_PROTECT", "0") or 0)) and content_mask is not None
         self.seen = {}
 
     def _mats(self, dev):
@@ -256,6 +267,17 @@ class KVCompressor:
                       f"kept_ref={int(ref.sum())} kept_mine={int(mine.sum())} "
                       f"topq_layer_count mean={float(count[top].mean()):.1f} max={float(count.max()):.0f}", flush=True)
         else:
+            if self.protect and isinstance(info, dict) and info.get("input_ids") is not None:
+                g = content_mask(self.tok, info["input_ids"], n)
+                prot = g.nonzero().squeeze(1)
+                prot = prot[prot > 0]
+                if prot.numel() > m:
+                    prot = prot[:m]
+                order = body[S[:, :, 1:].amax(1).amax(0).argsort(descending=True)]
+                rest = order[~g[order]]
+                top = torch.cat([prot, rest[:max(0, m - prot.numel())]])
+                if os.environ.get("KVH_H_DIAG", ""):
+                    print(f"PROTECT n={n} guarded={int(prot.numel())} of budget {m}", flush=True)
             if os.environ.get("KVH_H_DIAG", ""):
                 # how much of the token axis does "any layer selects it" cover, at ref20's own keep fractions?
                 nb = n - REF_SINK
@@ -267,8 +289,9 @@ class KVCompressor:
                     parts.append(f"keep={kf:.2f} union={100.0 * float(uni.float().mean()):.1f}% "
                                  f"union_n={int(uni.sum())} maxlayers={int(cnt.max())}")
                 print(f"UNION n={n} " + " | ".join(parts), flush=True)
-            order = body[S[:, :, 1:].amax(1).amax(0).argsort(descending=True)]
-            top = order[:m]
+            if not (self.protect and isinstance(info, dict) and info.get("input_ids") is not None):
+                order = body[S[:, :, 1:].amax(1).amax(0).argsort(descending=True)]
+                top = order[:m]
         if self.tail > 0:  # the tail window always gets the top rate, as v10 forces its last rows
             top = torch.cat([top, torch.arange(max(1, n - self.tail), n, device=dev)]).unique()
         if nbody >= 4:  # the first positions carry the attention sink; always in the top level

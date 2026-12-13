@@ -150,6 +150,18 @@ elif [ "$MODE" = h2h ]; then
   run h_tier16k 16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0 KVH_H_UNIFORM_BELOW=6144
   run h_tier4k  4096 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0 KVH_H_UNIFORM_BELOW=6144
   cp "$A" out/assets_merged.pt
+elif [ "$MODE" = h2i ]; then
+  T="KVH_H_MODE=tier"
+  P="KVH_H_PROTECT=1"
+  export KVH_H_DIAG=1
+  echo "== canary 8 (16k/4k mix) =="
+  run i_canary 16384,4096 "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0 \
+    KVH_H_UNIFORM_BELOW=6144 --tasks niah_single_3,niah_multikey_1,niah_multikey_2,cwe,vt,niah_multiquery
+  run i_q25p_16k 16384 "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
+  run i_q25p_4k  4096  "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
+  run i_q33p_16k 16384 "" $T $P KVH_H_Q=0.33 KVH_H_RK_LO=64 KVH_H_RV_LO=32 KVH_H_F_LO=6.0
+  run i_q25p_8k  8192  "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
+  cp "$A" out/assets_merged.pt
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
