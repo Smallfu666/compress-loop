@@ -183,6 +183,13 @@ elif [ "$MODE" = h2m ]; then
   run m_q50_lo256_f45 16384 "" $T KVH_H_Q=0.50 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
   run m_q60_lo512_f30 16384 "" $T KVH_H_Q=0.60 KVH_H_RK_LO=512 KVH_H_RV_LO=256 KVH_H_F_LO=3.0
   run m_q60_lo256_f45 16384 "" $T KVH_H_Q=0.60 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
+elif [ "$MODE" = h2n ]; then
+  T="KVH_H_MODE=tier"
+  P="KVH_H_PROTECT=1"
+  export KVH_H_DIAG=1
+  run n_q25p_16k  16384 "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
+  run n_q20p_16k  16384 "" $T $P KVH_H_Q=0.20 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
+  run n_q25p_lo256_16k 16384 "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
