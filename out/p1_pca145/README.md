@@ -68,6 +68,13 @@ job: the same 13 items at a near-lossless step (`KVH_PCA_F=0.14`, the `pckvfine`
 - Built by `kvhack/tools/p1_fit.py` (fit, step solve) and `kvhack/tools/p1_pack.py` (freeze); runner
   `kvhack/tools/p1_all.sh`. Branch `search/p1-pca145`, from `origin/research/ivan-sink`.
 
+## Sibling: `out/p1_pca145_b3/`
+
+The same assets, packed with the header at rk 1280 / rv 768 and f = 1.1369 (about 1219 B/token): RULER 16k P **99.23**
+at **97.67x** on the same 13 items, one loss (`cwe` 0.90). Neither more K rank alone (P 82.31 at 139.18x) nor a finer
+step alone (P 75.38 at 122.60x) gets there; V rank 768 *and* the finer step together do. This is the file that goes to
+the 129-item panel.
+
 ## Known limits
 
 - RULER 16k P 74.62 (13 items, one per task) — the open risk, and the reason the family was never packaged before.

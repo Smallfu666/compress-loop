@@ -26,6 +26,9 @@ def main():
     ap.add_argument("--assets", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--target", default="983", help="the B/token point to bake as TARGET (983 / 819 / 700)")
+    ap.add_argument("--rk", type=int, default=0, help="bake the coded K rank (default: the source constant)")
+    ap.add_argument("--rv", type=int, default=0, help="bake the coded V rank (default: the source constant)")
+    ap.add_argument("--f", default="", help="bake a raw step instead of a step-table lookup")
     ap.add_argument("pairs", nargs="*", help="KVH_PCA_*=value")
     a = ap.parse_args()
     vals = dict(p.split("=", 1) for p in a.pairs)
@@ -44,6 +47,17 @@ def main():
     if text.count(log) != 1:
         raise SystemExit("cannot locate the KVH_PCA_LOG lookup in solutions/p1_pca.py")
     text = text.replace(log, "None")
+    for name, val in (("RK", a.rk), ("RV", a.rv)):
+        if val:
+            old = f"{name} = {'1024' if name == 'RK' else '512'}"
+            if text.count(old) != 1:
+                raise SystemExit(f"cannot locate the {name} constant")
+            text = text.replace(old, f"{name} = {val}")
+    if a.f:
+        raw = 'fv = os.environ.get("KVH_PCA_F", "")'
+        if text.count(raw) != 1:
+            raise SystemExit("cannot locate the KVH_PCA_F lookup")
+        text = text.replace(raw, f'fv = "{a.f}"')
     used = {"TARGET": a.target}
     text = pack_v10.inline_codec(text, open(CODEC).read())
     text = pack_v10.drop_unused(text)
