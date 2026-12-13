@@ -162,6 +162,19 @@ elif [ "$MODE" = h2i ]; then
   run i_q33p_16k 16384 "" $T $P KVH_H_Q=0.33 KVH_H_RK_LO=64 KVH_H_RV_LO=32 KVH_H_F_LO=6.0
   run i_q25p_8k  8192  "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
   cp "$A" out/assets_merged.pt
+elif [ "$MODE" = h2k ]; then
+  T="KVH_H_MODE=tier"
+  echo "== 8k identity =="
+  python kvhack/harness.py kvhack/solutions/identity.py --lengths 8192 --per-task 1 --skip 8 --revision $REV \
+    --out out/ident_8k.jsonl > out/ident_8k.log 2>&1
+  echo "IDENT8K rc=$? rows=$(wc -l < out/ident_8k.jsonl) $(date +%H:%M:%S)"
+  run k_q35_lo256_f45 8192 out/ident_8k.jsonl $T KVH_H_Q=0.35 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
+  run k_q35_lo512_f45 8192 out/ident_8k.jsonl $T KVH_H_Q=0.35 KVH_H_RK_LO=512 KVH_H_RV_LO=256 KVH_H_F_LO=4.5
+  run k_q25_lo256_f45 8192 out/ident_8k.jsonl $T KVH_H_Q=0.25 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
+  run k_q35_lo256_f30 8192 out/ident_8k.jsonl $T KVH_H_Q=0.35 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=3.0
+  run k_q50_lo256_f45 8192 out/ident_8k.jsonl $T KVH_H_Q=0.50 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
+  run k_q25_lo512_f30 8192 out/ident_8k.jsonl $T KVH_H_Q=0.25 KVH_H_RK_LO=512 KVH_H_RV_LO=256 KVH_H_F_LO=3.0
+  cp "$A" out/assets_merged.pt
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
