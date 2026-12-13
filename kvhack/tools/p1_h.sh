@@ -126,6 +126,19 @@ elif [ "$MODE" = h2f ]; then
   run f_q45_4k    4096 out/ident_4k.jsonl $R KVH_H_Q=0.45
   run f_tq30lo64_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=0.30 KVH_H_RK_LO=64 KVH_H_RV_LO=32 KVH_H_F_LO=6.0
   cp "$A" out/assets_merged.pt
+elif [ "$MODE" = h2g ]; then
+  T="KVH_H_MODE=tier"
+  # how coarse can a uniform item be at 4k before the needles go, and does the length rule keep 16k intact?
+  echo "== 4k identity =="
+  python kvhack/harness.py kvhack/solutions/identity.py --lengths 4096 --per-task 1 --skip 8 --revision $REV \
+    --out out/ident_4k.jsonl > out/ident_4k.log 2>&1
+  echo "IDENT4K rc=$? rows=$(wc -l < out/ident_4k.jsonl) $(date +%H:%M:%S)"
+  run g_u2204_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=1.0 KVH_PCA_F=2.2204
+  run g_u2536_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=1.0 KVH_PCA_F=2.5362
+  run g_u3104_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=1.0 KVH_PCA_F=3.1036
+  run g_rule_16k 16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0 KVH_H_UNIFORM_BELOW=6144
+  run g_u2536_16k 16384 "" $T KVH_H_Q=1.0 KVH_PCA_F=2.5362
+  cp "$A" out/assets_merged.pt
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
