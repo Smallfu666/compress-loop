@@ -50,7 +50,7 @@ def check_reference():
             dest = torch.where(outer[l, h])[0]
             # Counts here are 32, 331 and 132. First and last ordinals are included.
             k[l, h, dest] = codec.rope(raw[l, h, src[0]], cos[dest, 0], sin[dest, 0]).bfloat16()
-            v[l, h, dest] = v[l, h, src[-1]]
+            v[l, h, dest] = v[l, h, src[-1]].clone()
             wanted.append((l, h, 4 + count, dest))
         pairs.append((k[l:l+1], v[l:l+1]))
         decoded.append((keys[None], vals[None], valid[None]))
