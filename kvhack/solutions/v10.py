@@ -966,7 +966,7 @@ class KVCompressor:
 
     def __init__(self, model, tokenizer):
         self.score = os.environ.get("KVH_SCORE", "kvzap")
-        if self.score not in ("kvzap", "kvzip", "kvzip+", "kvzip+gm", "union", "ea"):
+        if self.score not in ("kvzap", "kvzip", "kvzip+", "kvzip+gm", "union", "uniongm", "ea"):
             raise ValueError("KVH_SCORE must be kvzap, kvzip, kvzip+ or union")
         self.model, self.tok = model, tokenizer
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
@@ -1089,7 +1089,7 @@ class KVCompressor:
         if self.score == "ea":
             self.seen[int(layer_idx)] = self._ea_scores(queries, keys, values)
             return
-        if self.score not in ("kvzap", "union"):
+        if self.score not in ("kvzap", "union", "uniongm"):
             return
         # KVzap's linear head reads one token's hidden state alone, so the score can be taken here instead of
         # keeping 36 layers of hidden states (4.8 GB at 16k) alive until compress().
@@ -1611,6 +1611,16 @@ class KVCompressor:
             if self.score == "union":
                 # A slot is kept when either selector ranks it high: KVzip holds RULER, KVzap holds MRCR (#71).
                 scores = torch.maximum(_pct(self._scores(kv)), _pct(self._recon_scores(kv, info)))
+            elif self.score == "uniongm":
+                # #148: KVzap (LongBench) or KVzip+ GQA-mean (RULER), by global rank fraction
+                zs = _pct(self._scores(kv))
+                self.score = "kvzip+gm"
+                try:
+                    rs = self._recon_scores(kv, info)
+                finally:
+                    self.score = "uniongm"
+                scores = torch.maximum(zs, _pct(rs))
+                del zs, rs
             else:
                 scores = self._scores(kv) if self.score in ("kvzap", "ea") else self._recon_scores(kv, info)
             mask = self._select(scores, nsink, nbody, ntail)
