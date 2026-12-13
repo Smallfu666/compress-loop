@@ -1,4 +1,5 @@
 """Run the exact frozen codecs on non-benchmark contexts and decode in reverse order."""
+import io
 import json
 from pathlib import Path
 import random
@@ -81,7 +82,10 @@ def encode():
             obj = encoder.compress(kv, queries, dict(input_ids=torch.tensor([seq], device="cuda"),
                                                       context_length=n, query_window=encoder.query_window))
             stream = clean_record(index, name)
-            torch.save(obj, stream)
+            buf = io.BytesIO()
+            torch.save(obj, buf)
+            stream.write_bytes(buf.getvalue())
+            del buf
             del kv, queries, obj
             decoded = decoder.decompress(torch.load(stream, weights_only=True))
             torch.cuda.synchronize()
