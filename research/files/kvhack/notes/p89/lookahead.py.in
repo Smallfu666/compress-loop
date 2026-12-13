@@ -1,0 +1,70 @@
+
+
+import transformers
+
+
+class KVCompressor(Readout):
+    def __init__(self,model,tokenizer):
+        super().__init__(model,tokenizer)
+        self.model = model
+        self.lead = None if tokenizer is None else tokenizer(
+            "\nContinue the passage from this starting point, in the original wording.<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",add_special_tokens=False).input_ids
+
+    def lookahead(self,kv,seq,n):
+        # Simulate four independent continuations in a single masked pass.
+        d = seq.device
+        left = (torch.arange(4,device=d)*2+1)*(n-320)//8
+        prefix = torch.tensor(self.lead,device=d).expand(4,-1)
+        spans = seq[0,left[:,None]+torch.arange(40,device=d)]
+        requests = torch.cat((prefix,spans),1)
+        width = requests.shape[1]
+        ids = requests.reshape(1,-1)
+        m = ids.numel()
+        i = torch.arange(m,device=d)
+        part = i//width
+        local = (part[:,None]==part[None,:]).tril()
+        mask = torch.zeros((1,1,m,n+m),device=d,dtype=kv[0][0].dtype)
+        mask[0,0,:,n:].masked_fill_(~local,torch.finfo(mask.dtype).min)
+        pos = (i%width+n)[None]
+        state = transformers.DynamicCache()
+        for layer,(k,v) in enumerate(kv):
+            state.update(k,v,layer)
+        result = [None]*len(kv)
+        take = (torch.arange(4,device=d)[:,None]*width+width-32+torch.arange(32,device=d)).flatten()
+        def collect(attn,args,kwargs):
+            hidden = kwargs["hidden_states"][:,take]
+            cos,sin = (t[:,None,take] for t in kwargs["position_embeddings"])
+            q = attn.q_norm(attn.q_proj(hidden).view(1,128,32,128)).transpose(1,2)
+            rot = torch.cat((-q[...,64:],q[...,:64]),-1)
+            result[attn.layer_idx] = q*cos+rot*sin
+        handles = []
+        try:
+            for layer in self.model.model.layers:
+                handles.append(layer.self_attn.register_forward_pre_hook(collect,with_kwargs=True))
+            self.model.model(input_ids=ids,position_ids=pos,attention_mask=mask,past_key_values=state,use_cache=True)
+        finally:
+            for h in handles:
+                h.remove()
+        return result
+
+    @torch.no_grad()
+    def compress(self,kv,queries,info):
+        base = Predictive.compress(self,kv,queries,info)
+        rank = self.rank(base)
+        if rank==0:
+            return base,None
+        n = base[0][0]
+        future = self.lookahead(kv,info["input_ids"].to(kv[0][0].device),n)
+        decoded = Predictive.decompress(self,base)
+        samples,errors = [],[]
+        for ref,rec,q,u in zip(kv,decoded,queries,future):
+            t,_ = self.read(ref,q,n-256)
+            p,x = self.read(rec,q,n-256)
+            tf,_ = self.read(ref,u,n)
+            pf,xf = self.read(rec,u,n)
+            samples.append(torch.cat((x,xf),1))
+            errors.append(torch.cat((t-p,tf-pf),1))
+        del decoded,future
+        a,b = self.fit(torch.cat(samples),torch.cat(errors),rank)
+        return base,(a.cpu(),b.cpu())

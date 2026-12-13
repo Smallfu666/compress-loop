@@ -1,0 +1,17 @@
+
+
+class KVCompressor(Frozen):
+    def __init__(self,model,tokenizer):
+        super().__init__(model,tokenizer)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
+        self.integer = torch.load(path,map_location="cuda",weights_only=True)[0]["integer"]
+
+    def quantized(self,codes,n):
+        q,step = super().quantized(codes,n)
+        q[:1536].sub_(predict(q,self.integer))
+        return q,step
+
+    def symbols(self,archive):
+        q = super().symbols(archive).int()
+        q[:1536].add_(predict(q,self.integer))
+        return q

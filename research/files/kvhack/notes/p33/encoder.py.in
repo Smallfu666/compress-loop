@@ -1,0 +1,99 @@
+
+
+_P33_KEEP = 0.11
+_P33_QUERIES = 64  # prompt queries spread uniformly over positions 128..n-33, as notes/p33/probe.py takes them
+
+
+def _p33_times(n, device):
+    return torch.linspace(128, n - 33, _P33_QUERIES, device=device).round().long()
+
+
+def _p33_top(score, count):
+    """Per row, the `count` highest scores; ties fall as argsort orders them, as in the probe."""
+    idx = score.argsort(-1, descending=True)
+    ranked = torch.arange(score.shape[-1], device=score.device)[None] < count
+    return torch.zeros_like(score, dtype=torch.bool).scatter_(1, idx, ranked)
+
+
+def _p33_outputs(q, k, v, t):
+    """Causal logits [H, R, n] and attention outputs of the saved queries; row r is time t[r // group]."""
+    h, n, d = k.shape
+    x = q.reshape(h, -1, len(t), d).transpose(1, 2).reshape(h, -1, d).float() * d ** -0.5
+    valid = torch.arange(n, device=t.device)[None] <= t.repeat_interleave(q.shape[0] // h)[:, None]
+    logits = (x @ k.float().mT).masked_fill_(~valid[None], -torch.inf)
+    return logits, logits.softmax(-1) @ v
+
+
+def _p33_restore(k, v, q, t, keep, s, nsink, ntail):
+    """One layer: the kept mask after the free quarter of each head's body budget is restored by summed gain.
+
+    k, v: [H, n, d]; q: [query_heads, 64, d] saved post-RoPE queries at times t; keep: [H, n] codec mask with
+    sinks and tail; s: [H, n] codec scores. Each head keeps the same number of rows, sinks and tail included.
+    """
+    h, n, d = k.shape
+    v = v.float()
+    pos = torch.arange(n, device=k.device)
+    forced = (pos < nsink) | (pos >= n - ntail)
+    body = keep & ~forced
+    budget = body.sum(-1, keepdim=True)
+    spare = budget // 4
+    core = _p33_top(s.masked_fill(~body, -torch.inf), budget - spare) | forced
+    logits, target = _p33_outputs(q, k, v, t)
+    restricted = logits.masked_fill(~core[:, None], -torch.inf)
+    b = restricted.softmax(-1) @ v
+    err = target - b
+    # Weight a single added row would take, and the squared error change it would cause, for every query.
+    alpha = (logits - restricted.logsumexp(-1, keepdim=True)).sigmoid()
+    del logits, restricted, target
+    dot = err @ v.mT - (err * b).sum(-1, keepdim=True)
+    diff2 = (b.square().sum(-1, keepdim=True) + v.square().sum(-1)[:, None] - 2 * (b @ v.mT)).clamp_min_(0)
+    rank = (alpha * (2 * dot - alpha * diff2)).sum(1)
+    del alpha, dot, diff2, err, b
+    # Without positive evidence the codec's own score decides.
+    key = torch.where(rank > 0, rank, 1e-8 * (s.sigmoid() - 1))
+    return core | _p33_top(key.masked_fill(core, -torch.inf), spare)
+
+
+class KVCompressor(_Codec):
+    def __init__(self, model, tokenizer):
+        super().__init__(model, tokenizer)
+        self.keep = _P33_KEEP
+        self._p33_q = {}
+        self._p33_t = None
+        self._p33_n = None
+
+    @torch.no_grad()
+    def observe_prefill(self, layer_idx, hidden_states, queries, keys, values):
+        super().observe_prefill(layer_idx, hidden_states, queries, keys, values)
+        # Keep only the 64 selection queries of each layer, not the whole prompt's.
+        n = queries.shape[2]
+        if n <= 161:
+            return
+        if self._p33_n != n or self._p33_t.device != queries.device:
+            self._p33_t, self._p33_n = _p33_times(n, queries.device), n
+        self._p33_q[int(layer_idx)] = queries[0][:, self._p33_t].clone()
+
+    def _scores(self, kv):
+        S = super()._scores(kv)
+        L, H, n = S.shape
+        nsink, nbody = min(SINK, n), max(n - SINK, 0)
+        ntail = min(TAIL, nbody)
+        t = self._p33_t
+        if (self.unit != "head" or self.score != "kvzap" or nbody <= ntail or n - 33 <= 128 or t is None
+                or self._p33_n != n or sorted(self._p33_q) != list(range(L))):
+            return S
+        keep = F.pad(self._select(S, nsink, nbody, ntail), (nsink, 0), value=True)
+        chosen = torch.stack([_p33_restore(K[0], V[0], self._p33_q[l], t, keep[l], S[l], nsink, ntail)
+                              for l, (K, V) in enumerate(kv)])
+        # Chosen slots outrank all others, so _select returns exactly `chosen` (same count as the codec's mask);
+        # inside each group the codec's order is kept for the settings that read scores after selection.
+        return torch.where(chosen, S + (S.amax() - S.amin() + 1), S)
+
+    @torch.no_grad()
+    def compress(self, kv, queries, info):
+        try:
+            return super().compress(kv, queries, info)
+        finally:
+            self._p33_q.clear()
+            self._p33_t = self._p33_n = None
+            self.seen.clear()

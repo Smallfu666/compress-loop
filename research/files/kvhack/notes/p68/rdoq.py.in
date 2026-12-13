@@ -1,0 +1,79 @@
+    # Lagrange multipliers in units of step**2 per bit. High-rate theory gives ln(2)/6 = .116; zero is plain rounding.
+    MU = (0., .06, .12, .18, .25)
+
+    @staticmethod
+    def offsets(cols, device):
+        # Columns share a histogram in bands of GROUP, as in the rANS stream.
+        return (torch.arange(cols, device=device) // GROUP * 255)[None, :]
+
+    @staticmethod
+    def entropy(q):
+        # Bits per row under the per-band empirical distribution, the same proxy as bits().
+        rows, cols = q.shape
+        idx = (q.clamp(-127, 127) + 127).long() + Base.offsets(cols, q.device)
+        p = torch.bincount(idx.flatten(), minlength=cols // GROUP * 255).view(-1, 255).float() / (rows * GROUP)
+        return float(-(p * p.clamp_min(1e-12).log2()).sum()) * GROUP
+
+    @staticmethod
+    def levels(t, mu, rounds=2):
+        # t holds coefficients divided by the step. Each value takes the nearest level, one level toward zero, or
+        # zero, whichever has the lowest squared error plus mu times its code length in its band's histogram.
+        near = t.round()
+        if mu <= 0:
+            return near
+        rows, cols = t.shape
+        offset = Base.offsets(cols, t.device)
+        choices = (near - near.sign(), torch.zeros_like(near))
+        q = near
+        for _ in range(rounds):
+            idx = (q.clamp(-127, 127) + 127).long() + offset
+            count = torch.bincount(idx.flatten(), minlength=cols // GROUP * 255).float()
+            cost = -(count / (rows * GROUP)).clamp_min(1 / 4096).log2()
+            del idx, count
+            q = near
+            best = (t - near).square() + mu * cost[(near.clamp(-127, 127) + 127).long() + offset]
+            for c in choices:
+                j = (t - c).square() + mu * cost[(c.clamp(-127, 127) + 127).long() + offset]
+                take = j < best
+                q = torch.where(take, c, q)
+                best = torch.where(take, j, best)
+                del j, take
+            del best, cost
+        return q
+
+    def trial(self, sample, step, mu):
+        # K first, then V against the K levels that are actually sent.
+        rate, error = 0., 0.
+        for k, v, cross in sample:
+            qk = self.levels(k / step, mu)
+            r = v - (qk * step) @ cross
+            qv = self.levels(r / step, mu)
+            error += float((k - qk * step).square().sum() + (r - qv * step).square().sum())
+            rate += self.entropy(qk) + self.entropy(qv)
+        return rate, error
+
+    def quantized(self, codes, n):
+        stride = max(1, (n-1)//1536)
+        sample = [(k[::stride], v[::stride], cross) for k, v, cross in codes]
+        budget = 8 * (352 - 171000/n)
+        best = None
+        for mu in self.MU:
+            lo, hi = .05, 32.
+            for _ in range(10):
+                mid = (lo * hi)**.5
+                if self.trial(sample, mid, mu)[0] > budget:
+                    lo = mid
+                else:
+                    hi = mid
+            # Each multiplier gets its own step at the same budget; keep the one with the smallest coefficient error.
+            error = self.trial(sample, hi, mu)[1]
+            if best is None or error < best[0]:
+                best = (error, mu, hi)
+        del sample
+        _, mu, step = best
+        q = []
+        for k, v, cross in codes:
+            qk = self.levels(k / step, mu)
+            q.extend((qk, self.levels((v - (qk * step) @ cross) / step, mu)))
+        return torch.cat(q, 1).T.contiguous().to(torch.int32), step
+

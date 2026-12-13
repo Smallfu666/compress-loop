@@ -1,0 +1,61 @@
+import transformers
+
+
+class KVCompressor(Readout):
+    def __init__(self,model,tokenizer):
+        super().__init__(model,tokenizer)
+        self.model = model
+        self.prompt = None if tokenizer is None else tokenizer(
+            "\nCopy the passage exactly starting with the following excerpt.<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",add_special_tokens=False).input_ids
+
+    def stimulus(self,seq,left,right):
+        # Independent, evenly spaced excerpts. No real question has been supplied.
+        w = len(self.prompt)+24
+        m = right-left
+        count = max(1,min(12,m//256))
+        starts = left+torch.arange(count,device=seq.device)*m//count+m//(2*count)
+        head = torch.tensor(self.prompt,device=seq.device).expand(count,-1)
+        body = seq[starts[:,None]+torch.arange(24,device=seq.device)]
+        ids = torch.cat((head,body),1).reshape(1,-1)
+        idx = torch.arange(ids.numel(),device=seq.device)
+        g = idx//w
+        causal = (g[:,None]==g[None,:]).tril()
+        mask = torch.zeros((1,1,len(idx),1+m+len(idx)),device=seq.device,dtype=torch.bfloat16)
+        mask[0,0,:,1+m:].masked_fill_(~causal,torch.finfo(mask.dtype).min)
+        start = torch.arange(count,device=seq.device)*w+w-9
+        target = (start[:,None]+torch.arange(8,device=seq.device)).flatten()
+        return ids,(idx%w+right)[None],mask,target
+
+    def response(self,cache,request):
+        ids,pos,mask,target = request
+        state = transformers.DynamicCache()
+        for l in range(36):
+            state.update(cache[2*l],cache[2*l+1],l)
+        out = self.model.model(input_ids=ids,position_ids=pos,attention_mask=mask,
+                               past_key_values=state,use_cache=True)
+        h = out.last_hidden_state[0,target]
+        return self.model.lm_head(h).float().log_softmax(-1)
+
+    @torch.no_grad()
+    def compress(self,kv,queries,info):
+        n = kv[0][0].size(2)
+        prompt = self.stimulus(info["input_ids"][0],1,n)
+        def scores(cache):
+            return self.response([x for pair in cache for x in pair],prompt)
+        teacher = scores(kv)
+        gold = teacher.argmax(-1)
+        trials = []
+        for primary,limit in ((326,486),(660,794)):
+            obj = super().compress(kv,queries,dict(primary=primary,limit=limit))
+            lp = scores(super().decompress(obj))
+            loss = (teacher.exp()*(teacher-lp)).sum(-1).mean()
+            count = (gold==lp.argmax(-1)).sum()
+            trials.append((float(loss),int(count),obj))
+        lo,hi = trials
+        chosen = 0 if lo[1]+1>=hi[1] and lo[0]<=hi[0]+.025 else 1
+        return chosen,trials[chosen][2]
+
+    @torch.no_grad()
+    def decompress(self,packet):
+        return super().decompress(packet[1])

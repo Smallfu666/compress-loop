@@ -1,0 +1,48 @@
+
+
+class KVCompressor(Quantized):
+    query_window = 64
+
+    @staticmethod
+    def calibration(original, decoded, queries):
+        # The prefix ends before all fit queries. Exclude the exact sink as well.
+        q = queries[0,:,::2].reshape(8,-1,128).float() * (128**-.5)
+        x = original[0,:,1:-128].float()
+        y = decoded[0,:,1:-128].float()
+        logits = q @ x.transpose(1,2)
+        estimate = q @ y.transpose(1,2)
+        p = logits.softmax(-1)
+        r = estimate.softmax(-1)
+        mean = (r*estimate).sum(-1,keepdim=True)
+        centered = estimate-mean
+        gradient = ((p-r)*centered).sum(-1).mean(-1)
+        curvature = (r*centered.square()).sum(-1).mean(-1)
+        scale = 1+(gradient/(curvature+.5)).clamp(-.07,.07)
+        del p,r,mean,centered
+        error = logits.logsumexp(-1)-(estimate*scale[:,None,None]).logsumexp(-1)
+        # A shared translation on the non-sink keys changes the logits by q dot bias.
+        low = torch.cat((q[:,:,40:64],q[:,:,104:128]),2)
+        t = low.transpose(1,2)/low.size(1)
+        ridge = torch.eye(48,device=q.device)[None]*.025
+        bias = torch.linalg.solve(t @ low+ridge,t @ error.clamp(-1,1)[:,:,None])[:,:,0]
+        bias /= bias.square().sum(-1,keepdim=True).sqrt().clamp_min(1.)
+        return torch.cat((scale[:,None],bias),1)
+
+    @torch.no_grad()
+    def compress(self, kv, queries, info):
+        base = super().compress(kv, queries, info)
+        rec = super().decompress(base)
+        params = [self.calibration(x[0],y[0],q) for x,y,q in zip(kv,rec,queries)]
+        assert len(params)==36
+        return base, torch.stack(params).half().cpu()
+
+    @torch.no_grad()
+    def decompress(self, archive):
+        base, params = archive
+        decoded = super().decompress(base)
+        for (key,_),z in zip(decoded,params.cuda().float()):
+            y = key[0,:,1:].float()*z[:,:1,None]
+            y[:,:,40:64] += z[:,None,1:25]
+            y[:,:,104:] += z[:,None,25:]
+            key[0,:,1:] = y
+        return decoded

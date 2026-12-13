@@ -1,0 +1,30 @@
+    def predict(self,late):
+        w,x,y = self.reverse
+        return (late-x) @ w + y
+
+    def levels(self,codes,step):
+        k,v,cross = codes[1]
+        qk = (k/step).round()
+        qv = ((v-(qk*step)@cross)/step).round()
+        late = torch.cat((qk,qv),1)
+        pred = self.predict(late*step)
+        k,v,cross = codes[0]
+        k0 = pred[:,:RK]
+        qk = ((k-k0)/step).round()
+        qv = ((v-(qk*step+k0)@cross-pred[:,RK:])/step).round()
+        return torch.cat((qk,qv,late),1)
+
+    def quantized(self,codes,n):
+        stride = max(1,(n-1)//1536)
+        sample = [(k[::stride],v[::stride],b) for k,v,b in codes]
+        budget = 8*(352-171000/n)
+        lo,hi = .05,32.
+        for _ in range(10):
+            mid = (lo*hi)**.5
+            symbols = self.levels(sample,mid).T.contiguous()
+            if bits(symbols,1.)>budget:
+                lo = mid
+            else:
+                hi = mid
+        return self.levels(codes,hi).T.contiguous().int(),hi
+

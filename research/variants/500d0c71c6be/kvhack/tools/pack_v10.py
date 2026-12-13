@@ -1,0 +1,241 @@
+"""Pack v10 into the two files a submission may carry: compress.py and assets.pt.
+
+Usage: python tools/pack_v10.py --klt klt_v1.pt --kvzap assets_kvzap.pt --unit layer --fit all \
+           --out-dir out/v10 [--sens sens.pt] [--pred weights.pt [--pred-previous-layer]] [KVH_KEEP=0.2 ...]
+
+compress.py is solutions/v10.py with the rANS codec inlined and every KVH_* lookup replaced by the value given on
+the command line (the source default otherwise); the output may not read the environment, import a second module or
+add to sys.path, so the judge can load it by path.  assets.pt holds the KVzap scorer as it is, plus the fitted basis
+as int8 with one scale per column: 72 MiB for a 36-layer 1024-wide basis instead of the ~300 MiB fp16 file.
+"""
+import argparse
+import ast
+import hashlib
+import os
+import re
+import sys
+
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIMIT = 100 << 20  # the judge's assets.pt limit
+ALLOWED = {"json", "math", "os", "sys", "zlib", "torch", "torch.nn.functional"}
+ENV = re.compile(r'os\.environ\.get\("(KVH_\w+)", "([^"]*)"\)')
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def quantise(basis):
+    """fp16 basis [layers, 2, (heads), dim, dim] -> int8 q and one fp32 scale per column."""
+    b = basis.float()
+    scale = b.abs().amax(-2, keepdim=True).clamp_min(1e-30) / 127
+    q = (b / scale).round().clamp(-127, 127).to(torch.int8)
+    return q, scale.squeeze(-2)
+
+
+def bake(text, vals):
+    """Replace os.environ.get("KVH_*", "default") with the given value, or the default."""
+    used = set()
+
+    def sub(m):
+        used.add(m.group(1))
+        return repr(vals.get(m.group(1), m.group(2)))
+
+    text = ENV.sub(sub, text)
+    unknown = set(vals) - used
+    if unknown:
+        raise SystemExit(f"not a KVH_* lookup in solutions/v10.py: {sorted(unknown)}")
+    if "os.environ" in text:
+        raise SystemExit("an environment lookup is left in compress.py")
+    return text, used
+
+
+def codec_body(src):
+    """solutions/tcoder.py without its module docstring and imports, encode/decode renamed for the flat namespace."""
+    tree = ast.parse(src)
+    lines = src.splitlines(keepends=True)
+    drop = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)) or \
+                (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+            drop.update(range(node.lineno - 1, node.end_lineno))
+    body = "".join(l for i, l in enumerate(lines) if i not in drop)
+    body = body.replace("def encode(", "def rans_encode(").replace("def decode(", "def rans_decode(")
+    return body.strip("\n") + "\n\n"
+
+
+def inline_codec(text, codec_src):
+    """Swap the `import tcoder` block for the codec's own source."""
+    tree = ast.parse(text)
+    cut = None
+    for node in tree.body:
+        if isinstance(node, ast.Try) and len(node.body) == 1 and isinstance(node.body[0], ast.Import) and \
+                node.body[0].names[0].name == "tcoder":
+            cut = (node.lineno, node.end_lineno)
+    if cut is None:
+        raise SystemExit("solutions/v10.py no longer has the `import tcoder` block")
+    lines = text.splitlines(keepends=True)
+    text = "".join(lines[:cut[0] - 1]) + codec_body(codec_src) + "".join(lines[cut[1]:])
+    text = text.replace("tcoder.encode(", "rans_encode(").replace("tcoder.decode(", "rans_decode(")
+    if "import tcoder" in text or "tcoder.encode" in text or "tcoder.decode" in text:
+        raise SystemExit("a tcoder reference is left in compress.py")
+    return text
+
+
+def check_imports(text, *, replay=False):
+    tree = ast.parse(text)
+    mods = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            mods.add(node.module or "")
+    # Reconstruction uses the same Transformers cache class as the judge's Qwen model.
+    bad = mods - (ALLOWED | {"transformers"} if replay else ALLOWED)
+    if bad:
+        raise SystemExit(f"compress.py imports outside the allowed set: {sorted(bad)}")
+    return mods
+
+
+def drop_unused(text):
+    """Remove a plain `import x` whose name never appears as `x.` in the rest of the file."""
+    lines = text.splitlines(keepends=True)
+    for node in reversed(ast.parse(text).body):
+        if not isinstance(node, ast.Import):
+            continue
+        rest = "".join(l for i, l in enumerate(lines) if not node.lineno - 1 <= i < node.end_lineno)
+        if all(not re.search(rf"(?<![\w.]){re.escape(a.asname or a.name)}\.", rest) for a in node.names):
+            lines[node.lineno - 1:node.end_lineno] = []
+    return "".join(lines)
+
+
+def parse_args(argv, *, sensitivity=False):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--klt", required=True, help="basis file with lay_all/lay_kept/head_all/head_kept")
+    p.add_argument("--kvzap", required=True, help="KVzap weights file with w and b")
+    p.add_argument("--unit", required=True, choices=("layer", "head"))
+    p.add_argument("--fit", required=True, choices=("all", "kept"))
+    p.add_argument("--out-dir", required=True)
+    if sensitivity:
+        p.add_argument("--sens", help="sens.py output with mult [layers, 2] in K, V order")
+        p.add_argument("--pred", help="fit_pred.py output to embed and enable")
+        p.add_argument("--pred-previous-layer", action="store_true", help="pack the fit that uses the previous layer")
+    p.add_argument("overrides", nargs="*", metavar="KVH_NAME=value")
+    return p.parse_args(argv)
+
+
+def load_pred(args, var):
+    sys.path.insert(0, os.path.join(HERE, ".."))
+    from solutions.v10 import pred_sources
+
+    if args.unit != "head" or args.fit != "all":
+        raise SystemExit("--pred requires the head_all basis used for calibration")
+    bundle = torch.load(args.pred, map_location="cpu", weights_only=True)
+    for asset in ("klt", "kvzap"):
+        if sha256(getattr(args, asset)) != bundle[asset + "_sha256"]:
+            raise SystemExit(f"predictor was fitted with a different {asset} asset")
+    mode = "previous" if args.pred_previous_layer else "independent"
+    pred = bundle["variants"].get(mode)
+    if pred is None or pred["previous"] != args.pred_previous_layer or pred["order"] not in ("VK", "KV"):
+        raise SystemExit(f"predictor file needs a fitted {mode} variant")
+    layers, _, heads, dim = var.shape
+    keys = {(l, j, h) for l in range(layers) for j in range(2) for h in range(heads)}
+    if set(pred["cols"]) != keys:
+        raise SystemExit("predictor column maps do not match the basis")
+    for key, cols in pred["cols"].items():
+        if (cols.ndim != 1 or cols.dtype != torch.long or (cols < 0).any() or (cols >= dim).any()
+                or (cols.diff() <= 0).any()):
+            raise SystemExit(f"invalid predictor columns for {key}")
+    expected = set()
+    for key in keys:
+        sources = pred_sources(key, pred["order"], pred["previous"])
+        if sources:
+            expected.add(key)
+            rows = 1 + sum(len(pred["cols"][s]) + 1 for s in sources)
+            w = pred["weights"].get(key)
+            if (w is None or w.shape != (rows, len(pred["cols"][key])) or w.dtype != torch.float16
+                    or not w.isfinite().all()):
+                raise SystemExit(f"invalid predictor weights for {key}")
+    if set(pred["weights"]) != expected:
+        raise SystemExit("unexpected predictor weight blocks")
+    return pred
+
+
+def main(argv=None):
+    a = parse_args(sys.argv[1:] if argv is None else argv, sensitivity=True)
+    vals = {}
+    for pair in a.overrides:
+        if "=" not in pair:
+            raise SystemExit(f"expected KVH_NAME=value, got {pair!r}")
+        k, v = pair.split("=", 1)
+        vals[k] = v
+    if vals.pop("KVH_LOG", "") != "":
+        print("KVH_LOG is fixed to the empty string in the packed file", file=sys.stderr)
+    vals.pop("KVH_DUMP", None)
+    if vals.get("KVH_PRED", str(int(bool(a.pred)))) != str(int(bool(a.pred))):
+        raise SystemExit("KVH_PRED must agree with --pred")
+    if a.pred_previous_layer and not a.pred:
+        raise SystemExit("--pred-previous-layer requires --pred")
+
+    key = f"{'head' if a.unit == 'head' else 'lay'}_{a.fit}"
+    store = torch.load(a.klt, map_location="cpu", weights_only=True)
+    if key not in store:
+        raise SystemExit(f"{a.klt} has no {key!r}; it holds {sorted(store)}")
+    basis, var = store[key]
+    if basis.shape[-1] != basis.shape[-2]:
+        raise SystemExit(f"{a.klt}:{key} is {tuple(basis.shape)}, the transform needs square matrices")
+    q, scale = quantise(basis)
+
+    kv = torch.load(a.kvzap, map_location="cpu", weights_only=True)
+    if kv["w"].shape[0] != q.shape[0]:
+        raise SystemExit(f"{a.kvzap} scores {kv['w'].shape[0]} layers but {a.klt} has {q.shape[0]}")
+    assets = dict(w=kv["w"], b=kv["b"], q=q, scale=scale, var=var.float(), unit=a.unit)
+    if a.pred:
+        assets["pred"] = load_pred(a, var)
+        vals["KVH_PRED"] = "1"
+    if a.sens:
+        mult = torch.load(a.sens, map_location="cpu", weights_only=True).get("mult")
+        if not isinstance(mult, torch.Tensor) or mult.shape != (q.shape[0], 2) or mult.is_complex():
+            raise SystemExit(f"{a.sens}: expected a real mult tensor of shape ({q.shape[0]}, 2)")
+        mult = mult.float().contiguous()
+        if not (mult.isfinite() & (mult > 0)).all():
+            raise SystemExit(f"{a.sens}: mult must contain only finite positive step multipliers")
+        assets["mult"] = mult
+
+    os.makedirs(a.out_dir, exist_ok=True)
+    dst = os.path.join(a.out_dir, "assets.pt")
+    torch.save(assets, dst)
+    size = os.path.getsize(dst)
+    err = float(((q.float() * scale.unsqueeze(-2)).double() - basis.double()).abs().max())
+    print(f"wrote {dst} sha256={sha256(dst)} size={size} "
+          f"({size / (1 << 20):.1f} MiB, limit {LIMIT / (1 << 20):.0f} MiB) unit={a.unit} fit={a.fit} "
+          f"q={tuple(q.shape)} max_abs_error={err:.2e}")
+    if size > LIMIT:
+        raise SystemExit(f"{dst} is {size} bytes, over the {LIMIT}-byte limit")
+
+    src = open(os.path.join(HERE, "..", "solutions", "v10.py")).read()
+    before, local = src.split("            # Begin local symbol dump\n")
+    _, after = local.split("            # End local symbol dump\n")
+    src = before + after
+    codec = open(os.path.join(HERE, "..", "solutions", "tcoder.py")).read()
+    text, used = bake(src, vals)
+    text = inline_codec(text, codec)
+    text = drop_unused(text)
+    if "sys.path" in text:
+        raise SystemExit("a sys.path change is left in compress.py")
+    mods = check_imports(text, replay=True)
+    out = os.path.join(a.out_dir, "compress.py")
+    with open(out, "w") as f:
+        f.write(text)
+    print(f"wrote {out} sha256={sha256(out)} size={os.path.getsize(out)} "
+          f"imports={sorted(mods)} baked={ {k: vals.get(k, 'default') for k in sorted(used)} }")
+
+
+if __name__ == "__main__":
+    main()
