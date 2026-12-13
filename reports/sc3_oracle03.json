@@ -1,0 +1,432 @@
+{
+ "issue": "sc3: what is the oracle upper bound on P at keep .03",
+ "agent": "ds-SC3",
+ "date": "2026-12-13",
+ "branch": "research/ds-latent",
+ "gpu_su_spent": 0,
+ "source": {
+  "run": "research-ds-lead/.runs/gpu-1027045",
+  "job": "1027045",
+  "sha": "6187bb0",
+  "items": 26,
+  "n_range": [
+   12649,
+   22366
+  ],
+  "protocol": "agnostic:mask=normal, Qwen3-8B@b968826d, RULER 16k, --skip 2 --per-task 2",
+  "codec": "v10 unit=head fit=all, KVzap selection, step 2.0/1.9, tailstep 0.5, rANS"
+ },
+ "answer": {
+  "question": "at keep .03, what P does a perfect selector reach",
+  "P_oracle_lo": 81.7,
+  "P_oracle_hi": 94.6,
+  "P_measured_k03": 30.03,
+  "P_measured_k18": 89.46,
+  "one_line": "the ceiling is ~82-95, not ~40: 3% keep is not information-starved. What we spend at keep .03 is wrong, not what we rank: 45% of the bytes buy the last 128 tokens, and 0 of 26 answers are there",
+  "construction": "P = 100 * sum(score) / sum(base); retrieval tasks (niah*, vt) set to their identity score, the rest held at k03 (lo) or at k18 (hi)",
+  "why_lo_is_a_bound": "P_lo sets only the 18 retrieval items (niah*, vt) to their uncompressed score and holds the other 8 at their measured keep .03 score. An oracle selector can afford to keep those answer spans: 383 body rows per head are free, a needle span of <=10 tokens in all 36 layers x 8 heads costs 2880 of 110304 body rows (2.6%), and keep .18 proves the same body rows at 1.01 bits/value carry the needle (14 of 16 niah items score 1.0 there). So P_lo needs no coding gain and no better non-retrieval behaviour.",
+  "why_hi_is_optimistic": "P_hi additionally assumes the counting tasks (cwe/fwe) and qa reach their keep .18 scores at 2.25% coverage, which is not argued anywhere. Truth is between; the 8 non-retrieval items are 4.9 of 24.2 of the denominator."
+ },
+ "measured": {
+  "keep_18": {
+   "P": 89.46,
+   "ratio": 87.89,
+   "bytes_per_token": 1677.7,
+   "body_rows_per_head": 2918.0,
+   "body_coverage": 0.1725,
+   "tail_byte_share": 0.101,
+   "bits_per_value": 1.01
+  },
+  "keep_03": {
+   "P": 30.03,
+   "ratio": 393.63,
+   "bytes_per_token": 374.6,
+   "body_rows_per_head": 383.0,
+   "body_coverage": 0.0225,
+   "tail_row_share": 0.255,
+   "tail_byte_share": 0.451,
+   "body_byte_share": 0.523,
+   "sink_byte_share": 0.024,
+   "bits_per_value": 1.35
+  },
+  "by_task": {
+   "niah_single_1": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 2.0,
+    "k03": 2.0
+   },
+   "niah_single_2": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 2.0,
+    "k03": 0.0
+   },
+   "niah_single_3": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 2.0,
+    "k03": 1.0
+   },
+   "niah_multikey_1": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 1.0,
+    "k03": 0.0
+   },
+   "niah_multikey_2": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 2.0,
+    "k03": 0.0
+   },
+   "niah_multikey_3": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 2.0,
+    "k03": 0.0
+   },
+   "niah_multivalue": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 1.75,
+    "k03": 0.25
+   },
+   "niah_multiquery": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 2.0,
+    "k03": 0.25
+   },
+   "vt": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 2.0,
+    "k03": 2.0
+   },
+   "cwe": {
+    "n": 2,
+    "base": 1.2,
+    "k18": 0.9,
+    "k03": 0.1
+   },
+   "fwe": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 2.0,
+    "k03": 1.67
+   },
+   "qa_1": {
+    "n": 2,
+    "base": 2.0,
+    "k18": 1.0,
+    "k03": 0.0
+   },
+   "qa_2": {
+    "n": 2,
+    "base": 1.0,
+    "k18": 1.0,
+    "k03": 0.0
+   }
+  }
+ },
+ "byte_model": {
+  "form": "nbytes = (kept_rows - 288*ntail)*x + 288*ntail*y + sink, sink = 288*4*2*128*0.5 B (4-bit v8 sink)",
+  "body_bytes_per_row": 30.25,
+  "tail_bytes_per_row": 76.5,
+  "tail_over_body": 2.53,
+  "fit_points": 52,
+  "median_abs_residual_frac": 0.008,
+  "falsification": {
+   "one_cost_model_median_residual_frac": 0.18,
+   "two_cost_model_median_residual_frac": 0.008,
+   "note": "the tail term is identified by n varying 12.6k-22.4k at a fixed 128 forced tail rows, not only by the two keep levels; dropping it costs 18% median residual against 0.8%"
+  }
+ },
+ "answer_depth": {
+  "retrieval_items": 18,
+  "retrieval_answers_inside_forced_tail": 0,
+  "note": "the answer literal is located in each RULER context and tokenised; 0 of the 18 retrieval answers sit in the last 128 context tokens, i.e. the 45% of bytes spent there at keep .03 contains no answer for any item of this set",
+  "rows": [
+   {
+    "id": "16384-niah_single_1-2",
+    "task": "niah_single_1",
+    "depth_frac": 0.121,
+    "in_tail": false,
+    "k03": 1.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_single_1-3",
+    "task": "niah_single_1",
+    "depth_frac": 0.765,
+    "in_tail": false,
+    "k03": 1.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_single_2-2",
+    "task": "niah_single_2",
+    "depth_frac": 0.204,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_single_2-3",
+    "task": "niah_single_2",
+    "depth_frac": 0.222,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_single_3-2",
+    "task": "niah_single_3",
+    "depth_frac": 0.503,
+    "in_tail": false,
+    "k03": 1.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_single_3-3",
+    "task": "niah_single_3",
+    "depth_frac": 0.175,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_multikey_1-2",
+    "task": "niah_multikey_1",
+    "depth_frac": 0.684,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_multikey_1-3",
+    "task": "niah_multikey_1",
+    "depth_frac": 0.425,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 0.0
+   },
+   {
+    "id": "16384-niah_multikey_2-2",
+    "task": "niah_multikey_2",
+    "depth_frac": 0.975,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_multikey_2-3",
+    "task": "niah_multikey_2",
+    "depth_frac": 0.192,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_multikey_3-2",
+    "task": "niah_multikey_3",
+    "depth_frac": 0.145,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_multikey_3-3",
+    "task": "niah_multikey_3",
+    "depth_frac": 0.011,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_multivalue-2",
+    "task": "niah_multivalue",
+    "depth_frac": 0.077,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_multivalue-3",
+    "task": "niah_multivalue",
+    "depth_frac": 0.303,
+    "in_tail": false,
+    "k03": 0.25,
+    "k18": 0.75
+   },
+   {
+    "id": "16384-niah_multiquery-2",
+    "task": "niah_multiquery",
+    "depth_frac": 0.093,
+    "in_tail": false,
+    "k03": 0.25,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-niah_multiquery-3",
+    "task": "niah_multiquery",
+    "depth_frac": 0.344,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-vt-2",
+    "task": "vt",
+    "depth_frac": 0.053,
+    "in_tail": false,
+    "k03": 1.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-vt-3",
+    "task": "vt",
+    "depth_frac": 0.068,
+    "in_tail": false,
+    "k03": 1.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-cwe-2",
+    "task": "cwe",
+    "depth_frac": 0.057,
+    "in_tail": false,
+    "k03": 0.1,
+    "k18": 0.2
+   },
+   {
+    "id": "16384-cwe-3",
+    "task": "cwe",
+    "depth_frac": 0.056,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 0.7
+   },
+   {
+    "id": "16384-fwe-2",
+    "task": "fwe",
+    "depth_frac": 0.002,
+    "in_tail": false,
+    "k03": 0.6666666666666666,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-fwe-3",
+    "task": "fwe",
+    "depth_frac": 0.002,
+    "in_tail": false,
+    "k03": 1.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-qa_1-2",
+    "task": "qa_1",
+    "depth_frac": 0.727,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 0.0
+   },
+   {
+    "id": "16384-qa_1-3",
+    "task": "qa_1",
+    "depth_frac": 0.575,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   },
+   {
+    "id": "16384-qa_2-2",
+    "task": "qa_2",
+    "depth_frac": 0.006,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 0.0
+   },
+   {
+    "id": "16384-qa_2-3",
+    "task": "qa_2",
+    "depth_frac": 0.7,
+    "in_tail": false,
+    "k03": 0.0,
+    "k18": 1.0
+   }
+  ]
+ },
+ "projection_same_bytes": {
+  "rule": "keep the measured bytes per head, move them from the forced tail into freely selected body rows",
+  "budget_bytes_per_head": 21378.0,
+  "arms": {
+   "as_deployed_tail128_step0.5x": {
+    "tail_rows": 128,
+    "tail_bytes_per_row": 76.50039188384463,
+    "body_rows_per_head": 383.0,
+    "body_coverage": 0.0239,
+    "gain_vs_deployed": 0.0
+   },
+   "tail128_tailstep_1.0": {
+    "tail_rows": 128,
+    "tail_bytes_per_row": 30.24861893370512,
+    "body_rows_per_head": 578.7,
+    "body_coverage": 0.0362,
+    "gain_vs_deployed": 0.511
+   },
+   "tail16_tailstep_0.5": {
+    "tail_rows": 16,
+    "tail_bytes_per_row": 76.50039188384463,
+    "body_rows_per_head": 666.3,
+    "body_coverage": 0.0416,
+    "gain_vs_deployed": 0.74
+   },
+   "tail16_tailstep_1.0": {
+    "tail_rows": 16,
+    "tail_bytes_per_row": 30.24861893370512,
+    "body_rows_per_head": 690.7,
+    "body_coverage": 0.0432,
+    "gain_vs_deployed": 0.803
+   }
+  }
+ },
+ "verdict": {
+  "against_the_decision_table": "row 3 fires: a combination above 70 is reachable at keep .03, so 3% keep is feasible and worth a selector -- but the measured 30.03 is not evidence about the selector, because 45% of the budget is spent before the selector runs",
+  "does_uniform_beating_kvzap_matter": "predicted no, and untested here: the budget is global over (layer, head, token), so a token that scores high is kept in many heads at once, which is what a needle needs; a uniform stride keeps each token in ~2.4% of the 288 (layer, head) slots, so it should lose on niah and tie on the counting tasks. If the requested arm shows uniform >= KVzap, that prediction is wrong and KVzap is actively harmful",
+  "what_to_do_first": "the tail, not the scorer: tailstep 1.0 alone buys +51% freely selectable rows at identical bytes (383 -> 579 per head, coverage 2.39% -> 3.62%), tail 16 at step 0.5 buys +74%. Both are one env var, and both are testable in the same job as the uniform control",
+  "overlap_with_team": "#137 (geometric coverage at 5.5% row budget) and #140 (stratified sample + inverse-probability multiplicities) are building coverage selectors at .055/.11 and score teacher attention SSE, not P at .03. This report measures neither; it bounds P and prices the budget. No duplicate work, and no claim here competes with theirs. Not reported to them."
+ },
+ "gpu_request": {
+  "su": 4,
+  "why": "the oracle bound above is an inference from the keep .18 measurement, the codec byte model and the answer positions; one arm turns the inference into a measurement and one arm tests the harmful hypothesis",
+  "arms": [
+   {
+    "name": "tail128_step1.0",
+    "change": "KVH_TAILSTEP=1.0 (env only, no code change)",
+    "predicts": "P > 30.03, body coverage 2.39% -> 3.62% at identical bytes"
+   },
+   {
+    "name": "tail16_step0.5",
+    "change": "KVH_TAIL=16 in solutions/v10.py (new env lookup, solution-side)",
+    "predicts": "P > tail128_step1.0 if the tail is waste; lower if local continuity matters"
+   },
+   {
+    "name": "stride_top3",
+    "change": "KVH_SEL=stride in solutions/v10.py: every 33rd body row instead of the KVzap top 3%",
+    "predicts": "worse than KVzap on niah, about equal on cwe/fwe (my prediction; the brief's decision table needs the opposite to call KVzap harmful)"
+   }
+  ],
+  "item_set": "the 18 retrieval items (niah_single_1/2/3, niah_multikey_1/2/3, niah_multivalue, niah_multiquery, vt; --skip 2 --per-task 2 --lengths 16384 --tasks ...), same item hashes as the r18 run",
+  "cost": "r18 ran 26 items per arm in ~5 min of GPU; 18 items ~3.5 min per arm, 3 arms ~10.5 SU > cap, so the request is 2 arms (tail128_step1.0 + stride_top3) at ~3.6 SU each = 7.2 SU, or 1 arm if the cap is hard",
+  "not_requested": "the oracle arm itself: it needs the answer token positions inside compress(), which needs a harness hook (item id in info) and a reviewed PR to shared tooling. The P_lo above stands without it"
+ },
+ "caveats": [
+  "P_lo/P_hi are bounds of a construction, not measurements: they are computed from the keep .18 scores of the same 26 items plus the structure of the task set.",
+  "26 items, 4 points of P per item, one item set, one model revision; cross-job values are not comparable.",
+  "the byte model is a two-parameter mean-cost model with 0.8% median residual; per-item entropy varies with content, so the 45% tail share is a mean, not a per-item guarantee.",
+  "the tail is the last 128 tokens of the *context* (the question is fed afterwards in agnostic mode), so it is not protecting the answer prefix or the question.",
+  "cwe/fwe/qa answer literals are counts or derived spans; 'found in context' there means the first occurrence of the number, not a needle. The in_tail=0 result is asserted only for the 18 retrieval items."
+ ]
+}
