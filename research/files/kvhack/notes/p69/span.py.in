@@ -1,0 +1,56 @@
+    @staticmethod
+    def modes(ids):
+        seq = ids.reshape(-1).tolist()
+        seen,repeat = set(),[]
+        for i in range(1,len(seq)):
+            key = tuple(seq[max(0,i-5):i+1])
+            repeat.append(i>=5 and key in seen)
+            seen.add(key)
+        return torch.tensor(repeat,dtype=torch.bool,device=ids.device)
+
+    @staticmethod
+    def labels(mode):
+        return (groups(len(mode))*2 + mode.int().repeat(COLS))
+
+    def quantized(self,codes,n,mode):
+        rough = torch.cat([a for k,v,c in codes for a in (k,v-k@c)],1)
+        steps = []
+        for sel,target in ((~mode,710),(mode,250)):
+            x = rough[sel]
+            if not len(x):
+                steps.append(1.)
+                continue
+            sample = x[::max(1,len(x)//1536)].T.contiguous()
+            budget = 8*(target-171000/n)
+            lo,hi = .05,64.
+            for _ in range(10):
+                mid = (lo*hi)**.5
+                if bits(sample,mid)>budget:
+                    lo = mid
+                else:
+                    hi = mid
+            steps.append(hi)
+        del rough
+        step = torch.tensor(steps,device=mode.device)[mode.long(),None]
+        q = []
+        for k,v,c in codes:
+            qk = (k/step).round()
+            q.extend((qk,((v-(qk*step)@c)/step).round()))
+        return torch.cat(q,1).T.contiguous().int(),steps
+
+    @torch.no_grad()
+    def compress(self,kv,queries,info):
+        n = kv[0][0].shape[2]
+        sink = torch.stack([t[0,:,0] for pair in kv for t in pair]).cpu()
+        mode = self.modes(info["input_ids"])
+        assert len(mode)==n-1
+        q,steps = self.quantized(self.analyze(kv),n,mode)
+        assert int(q.abs().max())<32768
+        stream = encode(q.flatten(),self.labels(mode),2*(COLS//GROUP),streams=32768 if n>=10000 else 16384)
+        return n,steps,sink,{k:v.cpu() if torch.is_tensor(v) else v for k,v in stream.items()},mode.cpu()
+
+    def symbols(self,archive):
+        n,_,_,stream,mode = archive
+        rans = {k:v.cuda() if torch.is_tensor(v) else v for k,v in stream.items()}
+        return decode(rans,self.labels(mode.cuda())).view(COLS,n-1)
+

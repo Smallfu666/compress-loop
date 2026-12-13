@@ -1,0 +1,68 @@
+
+
+class KVCompressor(Predictive):
+    def __init__(self,model,tokenizer):
+        super().__init__(model,tokenizer)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
+        self.salience = torch.load(path,map_location="cuda",weights_only=True)[0]["salience"]
+
+    @staticmethod
+    def room(archive):
+        base,extra = archive
+        tensors = [base[2],*extra]+[v for v in base[3].values() if torch.is_tensor(v)]
+        used = sum(x.numel()*x.element_size() for x in tensors)
+        # Header margin plus int32 id, FP16 scale, and 64 packed octets per 128-element repair.
+        return max(0,(base[0]*726-used-8192)//70)
+
+    @staticmethod
+    def head_views(kv):
+        return [t[0] for pair in kv for t in pair]
+
+    @staticmethod
+    def groups(ids,n):
+        layer = ids.long()//(8*n)
+        offsets = ids.long()%(8*n)
+        sizes = torch.bincount(layer,minlength=72).tolist()
+        start = 0
+        for idx,size in enumerate(sizes):
+            if size:
+                sl = slice(start,start+size)
+                yield idx,sl,offsets[sl]//n,offsets[sl]%n
+                start += size
+
+    @torch.no_grad()
+    def compress(self,kv,queries,info):
+        base = super().compress(kv,queries,info)
+        n = base[0][0]
+        count = self.room(base)
+        original = self.head_views(kv)
+        approx = self.head_views(super().decompress(base))
+        axes,diagonal = self.salience
+        scores = []
+        for l,(x,y) in enumerate(zip(original,approx)):
+            e = x.float()-y.float()
+            impact = (e @ axes[l]).square_().sum(2)
+            impact.add_((e.square_()*diagonal[l,:,None,:]).sum(2))
+            impact[:,0] = -1
+            scores.append(impact)
+            del e
+        ids = torch.cat(scores).flatten().topk(count).indices.sort().values
+        error = torch.empty((count,128),device=ids.device)
+        for i,sl,h,t in self.groups(ids,n):
+            error[sl] = original[i][h,t].float()-approx[i][h,t].float()
+        scale = (error.abs().amax(1)/7).clamp_min(1e-6).half()
+        q = ((error/scale[:,None].float()).round().clamp_(-7,7)+7).byte()
+        octets = q[:,0::2] | (q[:,1::2]<<4)
+        return base,(ids.int().cpu(),scale.cpu(),octets.cpu())
+
+    @torch.no_grad()
+    def decompress(self,archive):
+        base,packet = archive
+        ids,scale,octets = (x.cuda() for x in packet)
+        out = super().decompress(base)
+        dst = self.head_views(out)
+        q = torch.stack((octets & 15,octets >> 4),2).flatten(1)
+        error = (q.float()-7)*scale[:,None].float()
+        for i,sl,h,t in self.groups(ids,base[0][0]):
+            dst[i][h,t] = (dst[i][h,t].float()+error[sl]).bfloat16()
+        return out

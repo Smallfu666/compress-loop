@@ -2,6 +2,12 @@
 
 三人自由探索同一個目標：Qwen3-8B KV cache compression。正式題目以 [kvhack/](kvhack/) 為研究入口，舊的 CPU practice judge 暫停使用。
 
+## 2026 年 12 月 13 日比賽封存
+
+榜上版本為 **#1434 · 120.2740× · P97.5163**。固定標籤為 `kvhack-2026-12-13-final`。
+
+[官方成績與驗證限制](research/RESULTS.md) · [研究總覽與復原方式](research/README.md) · [154 個原分支的完整版本](research/BRANCHES.md)
+
 ## 開始研究
 
 ```bash

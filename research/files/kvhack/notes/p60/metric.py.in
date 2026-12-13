@@ -1,0 +1,9 @@
+
+    def transform(self, x, block, kind, inverse):
+        axes, gains = self.transforms[block][kind]
+        rows = x.view(len(x),144,128).transpose(0,1)
+        if inverse:
+            y = (rows / gains[:,None]) @ axes.transpose(1,2)
+        else:
+            y = (rows @ axes) * gains[:,None]
+        return y.transpose(0,1).reshape(len(x),-1)

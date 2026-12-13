@@ -1,0 +1,11 @@
+class KVCompressor(_Archive):
+    def __init__(self, model, tokenizer):
+        super().__init__(model, tokenizer)
+        self.keep = .055
+
+    @torch.no_grad()
+    def observe_prefill(self, layer_idx, hidden_states, queries, keys, values):
+        if keys.shape[2] <= SINK:
+            self.seen[layer_idx] = keys[0, :, :, 0].float().clone()
+        else:
+            self.seen[layer_idx] = _graph_score(queries[0], keys[0], @STEPS@)

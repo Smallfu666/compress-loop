@@ -1,0 +1,74 @@
+
+
+class KVCompressor(Frozen):
+    query_window = 128
+    selected = 112
+
+    @staticmethod
+    def centroids(e, label):
+        # Mean error of each group, [heads, 2, 128], and group sizes [heads, 2]; an empty group gets a zero mean.
+        w = label.float()
+        ones = (w[:, None, :] @ e)[:, 0]
+        count = torch.stack((w.size(1) - w.sum(1), w.sum(1)), 1)
+        mean = torch.stack((e.sum(1) - ones, ones), 1) / count.clamp_min(1)[..., None]
+        return mean, count
+
+    @staticmethod
+    def cluster(e, m):
+        # Two groups per head under the metric m of this prefix's queries. e is [heads, n-1, 128].
+        x = e - e.mean(1, keepdim=True)
+        cov = x.transpose(1, 2) @ x
+        v = torch.ones(e.size(0), e.size(2), 1, device=e.device)
+        # Leading direction of the error spread measured in m: power iteration on cov @ m.
+        for _ in range(8):
+            v = cov @ (m @ v)
+            v = v / v.norm(dim=1, keepdim=True).clamp_min(1e-30)
+        label = (x @ (m @ v))[..., 0] > 0
+        del x, cov, v
+        for _ in range(3):
+            mean, _ = KVCompressor.centroids(e, label)
+            mm = mean @ m
+            # Distance in m up to the shared term e'me: c'mc - 2 e'mc.
+            d = (mm * mean).sum(-1)[:, None, :] - 2 * (e @ mm.transpose(1, 2))
+            label = d[..., 1] < d[..., 0]
+            del mm, d
+        mean, count = KVCompressor.centroids(e, label)
+        # With group means, the drop in summed squared logit error is size * c'mc per group.
+        gain = (count / e.size(1) * ((mean @ m) * mean).sum(-1)).sum(1)
+        return mean, label, gain
+
+    @torch.no_grad()
+    def compress(self, kv, queries, info):
+        archive = super().compress(kv, queries, info)
+        approx = super().decompress(archive)
+        means, labels, gains = [], [], []
+        for l in range(len(kv)):
+            e = kv[l][0][0, :, 1:].float() - approx[l][0][0, :, 1:].float()
+            approx[l] = None
+            q = queries[l][0].reshape(8, -1, 128).float()
+            m = q.transpose(1, 2) @ q / q.size(1)
+            mean, label, gain = self.cluster(e, m)
+            means.append(mean)
+            labels.append(label)
+            gains.append(gain)
+            del e, q, m
+        del approx
+        top = torch.cat(gains).topk(self.selected).indices.sort().values
+        tables = torch.cat(means)[top].half().cpu()
+        bit = torch.cat(labels)[top].view(self.selected // 8, 8, -1).to(torch.uint8)
+        weight = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.uint8, device=bit.device)
+        bits = (bit * weight[None, :, None]).sum(1).to(torch.uint8).T.contiguous().cpu()
+        return archive, (top.to(torch.int16).cpu(), tables, bits)
+
+    @torch.no_grad()
+    def decompress(self, obj):
+        archive, (indices, tables, bits) = obj
+        out = super().decompress(archive)
+        packed = bits.cuda()
+        shift = torch.arange(8, dtype=torch.uint8, device=packed.device)
+        label = ((packed[:, :, None] >> shift) & 1).flatten(1).long()
+        tables = tables.cuda().float()
+        for s, idx in enumerate(indices.tolist()):
+            row = out[idx // 8][0][0, idx % 8, 1:]
+            row.copy_(row.float() + tables[s][label[:, s]])
+        return out

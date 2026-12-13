@@ -1,0 +1,73 @@
+
+
+class KVCompressor(Base):
+    # Fixed by single-head interventions on random records and calibration text.
+    heads = (120, 53, 37, 112, 21, 23, 14, 26)
+
+    def __init__(self, model, tokenizer):
+        super().__init__(model, tokenizer)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
+        raw = torch.load(path, weights_only=True, map_location="cuda")
+        self.side = raw[0].get("side")
+        self.enabled = self.side is not None
+
+    def collect(self, layers):
+        # Compute one vector per original position, independent of all future questions.
+        n = layers[0][0].size(2)
+        cos, sin = rope_cos_sin(n, 128, layers[0][0].device)
+        data = []
+        for h in self.heads:
+            k,v = layers[18+h//8]
+            x = k[0,h%8,1:].float()[:,None]
+            data.append(rope(x,cos[1:],sin[1:],inverse=True)[:,0])
+            data.append(v[0,h%8,1:].float())
+        return torch.cat(data,1)
+
+    @staticmethod
+    def pack(x):
+        # Four scalar reconstruction levels, fitted to the actual projected columns.
+        m = x.mean(0)
+        s = (x-m).square().mean(0).clamp_min(1e-10).sqrt()
+        q = ((x-m)>-s).byte() + (x>m).byte() + ((x-m)>s).byte()
+        levels = []
+        for j in range(4):
+            mask = (q==j)
+            levels.append((x*mask).sum(0)/mask.sum(0).clamp_min(1))
+        code = q[:,0::4] | (q[:,1::4]<<2) | (q[:,2::4]<<4) | (q[:,3::4]<<6)
+        return code.cpu(), torch.stack(levels).half().cpu()
+
+    @staticmethod
+    def unpack(pair):
+        x, table = pair
+        x = x.cuda()
+        q = torch.stack([(x>>i)&3 for i in (0,2,4,6)],-1).flatten(1)
+        return table.cuda().float()[q.long(),torch.arange(q.shape[1],device=q.device)[None,:]]
+
+    @torch.no_grad()
+    def compress(self, kv, queries, info):
+        archive = super().compress(kv,queries,info)
+        if not self.enabled:
+            return archive
+        approx = super().decompress(archive)
+        residual = self.collect(kv) - self.collect(approx)
+        del approx
+        mu, scale, u = self.side
+        correction = self.pack(((residual-mu)/scale) @ u.float())
+        return archive, correction
+
+    @torch.no_grad()
+    def decompress(self, archive):
+        if not self.enabled:
+            return super().decompress(archive)
+        base, extra = archive
+        out = super().decompress(base)
+        mu, scale, u = self.side
+        residual = (self.unpack(extra) @ u.float().T)*scale + mu
+        cos, sin = rope_cos_sin(base[0],128,residual.device)
+        correction = residual.view(-1,8,2,128)
+        for i,h in enumerate(self.heads):
+            k,v = out[18+h//8]
+            dk = rope(correction[:,i,0,None],cos[1:],sin[1:])[:,0]
+            k[0,h%8,1:] = k[0,h%8,1:].float()+dk
+            v[0,h%8,1:] = v[0,h%8,1:].float()+correction[:,i,1]
+        return out

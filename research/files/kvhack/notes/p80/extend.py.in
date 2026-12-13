@@ -1,0 +1,20 @@
+
+
+class KVCompressor(Predictive):
+    def __init__(self,model,tokenizer):
+        super().__init__(model,tokenizer)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
+        raw = torch.load(path,map_location="cpu",weights_only=True)
+        self.lifting = tuple(tuple(w.cuda() for w in pair) for pair in raw[0]["lifting"])
+        del raw
+
+    def quantized(self,codes,n):
+        # The early half is predicted from the untouched late half first, then the late half is lifted.
+        q,step = super().quantized(codes,n)
+        return lift(q,self.lifting),step
+
+    def symbols(self,archive):
+        # Undo the lifting first, so the early prediction sees the same late half as the encoder did.
+        q = lift(Base.symbols(self,archive).int(),self.lifting,inverse=True)
+        q[:1536].add_(predict(q,self.integer))
+        return q

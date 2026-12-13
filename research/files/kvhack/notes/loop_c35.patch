@@ -1,0 +1,606 @@
+diff --git a/kvhack/solutions/v10.py b/kvhack/solutions/v10.py
+index eae305c..3de55f3 100644
+--- a/kvhack/solutions/v10.py
++++ b/kvhack/solutions/v10.py
+@@ -10,7 +10,7 @@ with one scale per column, which is re-orthonormalised after loading, and option
+ Env, frozen to literals in the packed file:
+ KVH_KEEP, KVH_STEP_K, KVH_STEP_V, KVH_TAILSTEP, KVH_RND, KVH_SHRINK, KVH_ROWNORM, KVH_NORM_K, KVH_NORM_V,
+ KVH_TIERS, KVH_SCORE, KVH_PRED, KVH_CTX_TABLES, KVH_CTX_BUCKETS, KVH_CTX_SCALE_BUCKETS, KVH_CTX_PASSES,
+-KVH_CTX_MODEL, KVH_SIDE, KVH_PACK2, KVH_ASSETS, KVH_LOG.
++KVH_CTX_MODEL, KVH_CTX_LEX, KVH_SIDE, KVH_PACK2, KVH_ASSETS, KVH_LOG.
+ """
+ import json
+ import math
+@@ -35,6 +35,7 @@ CTX_U_BUCKETS = int(os.environ.get("KVH_CTX_BUCKETS", "8"))
+ CTX_SCALE_BUCKETS = int(os.environ.get("KVH_CTX_SCALE_BUCKETS", "1"))
+ CTX_BUCKETS = CTX_U_BUCKETS * CTX_SCALE_BUCKETS
+ CTX_GROUPS = NGRP * CTX_BUCKETS
++LEX_BUCKETS = 4  # No match, negative, zero, positive.
+ CTX_726 = (False, 8, 1)  # previous layer, prediction buckets, scale buckets
+ CTX_ALPHA = 31  # 63 signed symbols and one int16 escape
+ CTX_SYMBOLS = 2 * CTX_ALPHA + 2
+@@ -415,6 +416,8 @@ def _unpack2_blob(blob):
+         elif obj.get("pred") == "ctx":
+             _, u_buckets, scale_buckets = obj.get("ctx_spec", CTX_726)
+             groups = NGRP * u_buckets * scale_buckets
++            if "lex" in obj:
++                groups *= LEX_BUCKETS
+             end = groups * 4
+             rans["sizes"] = tables[:end].view(torch.int32)
+             if tables.numel() > end:
+@@ -594,6 +597,60 @@ def _ctx_visit_order(rec, passes):
+     return torch.cat([rows[a:b][part] for a, _, b in rec["spans"] for part, _ in _ctx_passes(passes)])
+ 
+ 
++def _lex_classes(values, info, nsink):
++    length = values.shape[2]
++    ids = info.get("input_ids") if info is not None else None
++    if length <= nsink + 1:
++        return None, None
++    if ids is None:
++        tokens = values[0, :, nsink:].transpose(0, 1).contiguous().view(torch.uint8).cpu()
++    else:
++        tokens = torch.as_tensor(ids).flatten().cpu()
++        if tokens.numel() != length:
++            raise ValueError("lexical input_ids must match the cache length")
++        tokens = tokens[nsink:]
++    _, inverse, counts = torch.unique(tokens, dim=0, return_inverse=True, return_counts=True)
++    repeated = counts > 1
++    if not repeated.any():
++        return None, None
++    # Zero means singleton. At most half of the positions can name distinct repeated tokens.
++    labels = (repeated.cumsum(0) * repeated)[inverse]
++    raw = labels.to(torch.int16 if len(labels) <= 65535 else torch.int32)
++    payload = torch.frombuffer(bytearray(zlib.compress(raw.numpy().tobytes(), 1)), dtype=torch.uint8)
++    return labels.to(values.device), payload.to(values.device)
++
++
++def _lex_read(payload, length):
++    raw = bytearray(zlib.decompress(payload.cpu().numpy().tobytes()))
++    labels = torch.frombuffer(raw, dtype=torch.int16 if length <= 65535 else torch.int32)
++    if len(labels) != length:
++        raise ValueError("wrong lexical class count")
++    return labels.to(device=payload.device, dtype=torch.long)
++
++
++def _lex_layout(layout, labels, passes):
++    # K and V share a mask. Search all heads of a layer together, using only anchors from earlier passes.
++    width = len(labels) + 1
++    for key_rec, value_rec in layout:
++        rows = key_rec["rows"]
++        token = labels[rows]
++        group = key_rec["head"] * width + token
++        keys = group * width + rows
++        index = torch.arange(len(rows), device=rows.device)
++        refs = torch.full_like(rows, -1)
++        for part, gap in _ctx_passes(passes):
++            if not gap:
++                continue
++            anchors = torch.cat([index[start:end:2 * gap] for start, _, end in key_rec["spans"]])
++            targets = torch.cat([index[start:end][part] for start, _, end in key_rec["spans"]])
++            ordered, perm = keys[anchors].sort()
++            before = torch.searchsorted(ordered, keys[targets]) - 1
++            source = anchors[perm[before]]
++            match = (before >= 0) & (token[targets] != 0) & (group[source] == group[targets])
++            refs[targets] = torch.where(match, source, -1)
++        key_rec["lex"] = value_rec["lex"] = refs
++
++
+ def _ctx_refine(ids, decoded, prediction, step, gap, weights):
+     stride = 2 * gap
+     right = decoded[stride::stride]
+@@ -618,9 +675,9 @@ def _ctx_symbol(s):
+     return torch.where(v.abs() <= CTX_ALPHA, v + CTX_ALPHA, CTX_SYMBOLS - 1)
+ 
+ 
+-def _ctx_counts(sym, groups):
++def _ctx_counts(sym, groups, num_groups=CTX_GROUPS):
+     index = groups.int() * CTX_SYMBOLS + _ctx_symbol(sym)
+-    return torch.bincount(index.flatten().long(), minlength=CTX_GROUPS * CTX_SYMBOLS).view(CTX_GROUPS, CTX_SYMBOLS)
++    return torch.bincount(index.flatten().long(), minlength=num_groups * CTX_SYMBOLS).view(num_groups, CTX_SYMBOLS)
+ 
+ 
+ def _ctx_freq(counts, fixed):
+@@ -648,18 +705,19 @@ def _ctx_order(groups, boundaries):
+     return ids.int(), perm, bounds
+ 
+ 
+-def _ctx_encode(symbols, groups, fixed):
++def _ctx_encode(symbols, groups, fixed, num_groups=CTX_GROUPS):
+     # Group queues retain the order of visits within each table. Only their total lengths go on the wire.
+     dev = symbols[0].device
+-    num_groups = fixed.shape[0] if fixed is not None else CTX_GROUPS
++    if fixed is not None:
++        num_groups = fixed.shape[0]
+     id_type = torch.int32 if num_groups >= 32767 else torch.int16
+     boundaries = torch.arange(num_groups + 1, dtype=id_type, device=dev)
+     sizes = torch.zeros(num_groups, dtype=torch.int32, device=dev)
+-    counts = sizes.new_zeros((CTX_GROUPS, CTX_SYMBOLS), dtype=torch.int64) if fixed is None else None
++    counts = sizes.new_zeros((num_groups, CTX_SYMBOLS), dtype=torch.int64) if fixed is None else None
+     blocks = []
+     for sym, group in zip(symbols, groups):
+         if counts is not None:
+-            counts += _ctx_counts(sym, group)
++            counts += _ctx_counts(sym, group, num_groups)
+         ids, perm, bounds = _ctx_order(group, boundaries)
+         blocks.append((sym[perm], ids, sizes - bounds[:-1]))
+         sizes += bounds.diff()
+@@ -991,6 +1049,13 @@ class KVCompressor:
+         self.ctx_passes = int(os.environ.get("KVH_CTX_PASSES", "1"))
+         if self.ctx_passes not in (1, 2, 3) or (self.ctx_passes > 1 and not self.ctx_pred):
+             raise ValueError("KVH_CTX_PASSES expects 1, or 2/3 with KVH_PRED=ctx")
++        lex = os.environ.get("KVH_CTX_LEX", "0")
++        if lex not in ("0", "1"):
++            raise ValueError("KVH_CTX_LEX expects 0 or 1")
++        self.ctx_lex = lex == "1"
++        if self.ctx_lex and (self.ctx_passes == 1 or CTX_MODEL != "archive"
++                             or os.environ.get("KVH_CTX_TABLES", "archive") != "archive"):
++            raise ValueError("KVH_CTX_LEX=1 requires KVH_PRED=ctx with archive tables and 2 or 3 passes")
+         self.lossless_pred = self.int_pred or self.ctx_pred
+         self.ctx_freq = None
+         if pred_mode in ("1", "int", "ctx"):
+@@ -1351,6 +1416,11 @@ class KVCompressor:
+                 if gap:
+                     weights = self._pred["ctx_temporal"][l, j, h, gap - 1]
+                     _ctx_refine(ids, coeff[a:b], prediction, step[a:b], gap, weights)
++                    if "lex" in rec:
++                        source = rec["lex"][a:b][part]
++                        # A missing reference reads the first anchor, never an undecoded row.
++                        sign = coeff.index_select(0, source.clamp_min(a)).sign().short() + 2
++                        ids[part].add_(sign.masked_fill_(source[:, None] < 0, 0) * CTX_GROUPS)
+                 if symbols is None:
+                     live = cmask[a:b][part]
+                     q = torch.zeros_like(coeff[a:b][part])
+@@ -1455,6 +1525,11 @@ class KVCompressor:
+                 scores = self._scores(kv) if self.score == "kvzap" else self._recon_scores(kv, info)
+             mask = self._select(scores, nsink, nbody, ntail)
+             layout = self._layout(mask, ntail, steps, tstep, H, var)
++            lex = None
++            if self.ctx_lex:
++                labels, lex = _lex_classes(kv[0][1], info, nsink)
++                if labels is not None:
++                    _lex_layout(layout, labels, self.ctx_passes)
+             if self.lossless_pred:
+                 dec_steps, dec_tail = self._read_steps(header)
+                 if (steps, tstep) != (dec_steps, dec_tail):
+@@ -1610,6 +1685,8 @@ class KVCompressor:
+             if any(part.numel() for part in syms):
+                 if CTX_MODEL == "param":
+                     rans = _param_encode(syms, grps, self._ctx_freq, self.param_cost)
++                elif lex is not None:
++                    rans = _ctx_encode(syms, grps, None, CTX_GROUPS * LEX_BUCKETS)
+                 elif self.ctx_pred:
+                     rans = _ctx_encode(syms, grps, self._ctx_freq)
+                 else:
+@@ -1633,6 +1710,8 @@ class KVCompressor:
+                     obj["ctx_spec"] = self.ctx_spec
+                 if self.ctx_passes > 1:
+                     obj["ctx_passes"] = self.ctx_passes
++                if lex is not None:
++                    obj["lex"] = lex
+                 if any(part.numel() for part in wide_parts):
+                     obj["pred_wide"] = torch.cat(wide_parts)
+             if self.tiers:
+@@ -1671,6 +1750,8 @@ class KVCompressor:
+                         q, group = next(streams)
+                         if self.ctx_pred:
+                             group = (group // (PARAM_GROUP_STRIDE if CTX_MODEL == "param" else CTX_BUCKETS)).byte()
++                            if lex is not None:
++                                group %= NGRP
+                         live = self._code_mask(rec).cpu()
+                         if self.ctx_passes > 1:
+                             visit = _ctx_visit_order(rec, self.ctx_passes).cpu()
+@@ -1742,6 +1823,10 @@ class KVCompressor:
+         mask = _decode_mask2(c["mask"], nrows, nbody, ntail)
+         mask = mask.view(L, H, nbody) if self.unit == "head" else mask.view(L, nbody)
+         layout = self._layout(mask, ntail, steps, tstep, H, var)
++        if "lex" in c:
++            if not self.ctx_lex or c.get("pred") != "ctx":
++                raise ValueError("archive requires KVH_CTX_LEX=1")
++            _lex_layout(layout, _lex_read(c["lex"], nbody), self.ctx_passes)
+         if "tiers" in c:
+             hi, lo, packed = c["tiers"]
+             self._apply_tiers(layout, var, steps, hi, lo, packed=packed)
+diff --git a/kvhack/tools/pack_v10.py b/kvhack/tools/pack_v10.py
+index 72d7dfa..e1ef913 100644
+--- a/kvhack/tools/pack_v10.py
++++ b/kvhack/tools/pack_v10.py
+@@ -5,6 +5,7 @@ Usage: python tools/pack_v10.py --klt klt_v1.pt --kvzap assets_kvzap.pt --unit l
+ 
+ For fixed ctx tables use a fit_pred.py --ctx-from bundle with --pred, KVH_PRED=ctx and KVH_CTX_TABLES=fixed.
+ For KVH_CTX_PASSES=2 or 3 use --pred with a fit_pred.py --ctx-temporal bundle.
++KVH_CTX_LEX=1 adds same-token contexts to those passes with archive tables and no extra weights.
+ 
+ compress.py is solutions/v10.py with the rANS codec inlined and every KVH_* lookup replaced by the value given on
+ the command line (the source default otherwise); the output may not read the environment, import a second module or
+@@ -224,6 +225,11 @@ def main(argv=None):
+     ctx_model = vals.get("KVH_CTX_MODEL", "archive")
+     if ctx_model not in ("archive", "param") or (ctx_model == "param" and (pred_mode, policy) != ("ctx", "archive")):
+         raise SystemExit("KVH_CTX_MODEL=param requires KVH_PRED=ctx and archive table policy")
++    lex = vals.get("KVH_CTX_LEX", "0")
++    if lex not in ("0", "1"):
++        raise SystemExit("KVH_CTX_LEX expects 0 or 1")
++    if lex == "1" and (passes == 1 or policy != "archive" or ctx_model != "archive"):
++        raise SystemExit("KVH_CTX_LEX=1 requires KVH_PRED=ctx with archive tables and 2 or 3 passes")
+     if vals.get("KVH_SIDE", "0") not in ("0", "1"):
+         raise SystemExit("KVH_SIDE expects 0 or 1")
+     if a.ctx_temporal_from and passes == 1:
+diff --git a/kvhack/tests/test_v10_lex.py b/kvhack/tests/test_v10_lex.py
+new file mode 100644
+index 0000000..3f23d32
+--- /dev/null
++++ b/kvhack/tests/test_v10_lex.py
+@@ -0,0 +1,195 @@
++import hashlib
++import math
++
++import pytest
++import torch
++
++from test_pack_v10 import load, pack
++from test_v10_ctx2 import ctx_flags
++from test_v10_ctx5 import previous
++from test_v10_pack2 import check_cache
++from test_v10_pred import D, H, L, case, compress, fit_pred, probe, serialize, standalone_roundtrip, v10
++
++
++ARMS = [(0.20, "0"), (0.18, "row"), (0.16, "row")]
++
++
++def flags(keep, norm):
++    return [*ctx_flags(16, 1), "KVH_CTX_PASSES=3", "KVH_SIDE=1", "KVH_TAIL=128",
++            "KVH_STEP_K=1.6", "KVH_STEP_V=1.5", f"KVH_KEEP={keep}", f"KVH_NORM_K={norm}"]
++
++
++@pytest.mark.parametrize("passes", [2, 3])
++def test_only_earlier_matching_anchors(passes):
++    labels = torch.tensor([1, 2, 1, 0, 2, 3, 1, 2, 3, 1, 1, 2, 0])
++    kept = [[0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11], [], [1, 2, 3, 5, 7, 9, 10, 11, 12]]
++    rows = torch.tensor(sum(kept, []))
++    head = torch.tensor([number for number, positions in enumerate(kept) for _ in positions])
++    spans, expected = [], []
++    for positions in kept:
++        start = len(expected)
++        end = start + len(positions)
++        spans.append((start, max(start, end - 3), end))
++        decoded = set()
++        refs = [-1] * len(positions)
++        for visit, _ in v10._ctx_passes(passes):
++            targets = range(len(positions))[visit]
++            for row in targets:
++                label = labels[positions[row]]
++                refs[row] = max((start + prior for prior in decoded if prior < row and label != 0
++                                 and labels[positions[prior]] == label), default=-1)
++            decoded.update(targets)
++        expected.extend(refs)
++    key = dict(rows=rows, head=head, spans=spans)
++    value = dict(key)
++    v10._lex_layout([(key, value)], labels, passes)
++    assert key["lex"].tolist() == expected and value["lex"] is key["lex"]
++
++
++@pytest.mark.parametrize("keep,norm", ARMS)
++def test_lex_packed_processes(case, previous, tmp_path, keep, norm):
++    _, packed, _, _ = case
++    length = 2048
++    generator = torch.Generator().manual_seed(3501)
++    tokens = torch.randint(64, (1, length), generator=generator)
++    values = torch.randn(H, 64, D, generator=generator)[:, tokens[0]].bfloat16()[None]
++    kv = [(torch.randn(values.shape, generator=generator).bfloat16(), values)]
++    kv.append(tuple(torch.randn(values.shape, generator=generator).bfloat16() for _ in range(2)))
++    scores = {layer: torch.randn(H, length, generator=generator) for layer in range(L)}
++    settings = flags(keep, norm)
++    base = packed("control", previous, settings)
++    mod = packed("lex", previous, [*settings, "KVH_CTX_LEX=1"])
++    control = base.KVCompressor(None, None)
++    ref = compress(control, kv, scores)
++    expected = control.decompress(ref)
++    archive, decoded = standalone_roundtrip(tmp_path / "lex", kv, scores)
++    check_cache(expected, decoded)
++    codec = mod.KVCompressor(None, None)
++    codec.seen = scores.copy()
++    direct = codec.compress(kv, None, {"input_ids": tokens, "context_length": length})
++    check_cache(expected, codec.decompress(direct))
++    wire = mod._unpack2_blob(archive["pack2"])
++    by_id = mod._unpack2_blob(direct["pack2"])
++    assert wire["lex"].nbytes > 0 and by_id["lex"].nbytes > 0
++    for field, data in wire["rans"].items():
++        other = by_id["rans"][field]
++        assert torch.equal(data, other) if isinstance(data, torch.Tensor) else data == other
++    sizes = wire["rans"]["sizes"].view(4, -1)
++    assert (sizes.sum(1) > 0).all()
++    assert torch.equal(sizes.sum(0), base._unpack2_blob(ref["pack2"])["rans"]["sizes"])
++    with pytest.raises(ValueError, match="KVH_CTX_LEX"):
++        control.decompress(archive)
++    codec.seen = scores.copy()
++    unique = codec.compress(kv, None, {"input_ids": torch.arange(length)})
++    assert torch.equal(unique["pack2"], ref["pack2"])
++
++
++def test_c33_fingerprints(case, previous):
++    _, packed, _, _ = case
++    for filename in (previous[1], previous[-1]):
++        assets = torch.load(filename, weights_only=True)
++        pred = assets["variants"]["previous"]
++        for weight in pred["weights"].values():
++            weight.fill_(0.125)
++        if "ctx_temporal" in pred:
++            pred["ctx_temporal"].fill_(0.5)
++        torch.save(assets, filename)
++    length = 2048
++    signs = (torch.arange(length)[:, None] + torch.arange(D)) % 2 * 2 - 1
++    values = signs.expand(1, H, length, D).bfloat16().clone()
++    values[:, :, :4] = 0
++    kv = [(torch.zeros_like(values), values) for _ in range(L)]
++    scores = {layer: (torch.arange(length) * L * H + layer * H + torch.arange(H)[:, None]).float()
++              for layer in range(L)}
++    digests = ["8384e2a1deef6b0c8d7caa7aa80c2a4a5580c767477acf4d8a9ba015e656a6dd",
++               "9964731533307839cd34cd00e6e89f8cc06171c3ba38831bffbffeb3c409b1e4",
++               "2ae354063ef3813d8084fc7aa300702cbd59c9541a1336ac0e904fc65a65f635"]
++    for (keep, norm), digest in zip(ARMS, digests, strict=True):
++        for extra in ([], ["KVH_CTX_LEX=0"]):
++            mod = packed("c33", previous, [*flags(keep, norm), *extra])
++            blob = compress(mod.KVCompressor(None, None), kv, scores)["pack2"]
++            assert hashlib.sha256(blob.numpy().tobytes()).hexdigest() == digest
++
++
++@pytest.mark.parametrize("overrides", [["KVH_CTX_LEX=2"], ["KVH_CTX_PASSES=1"], ["KVH_CTX_TABLES=fixed"],
++                                       ["KVH_CTX_MODEL=param"]])
++def test_lex_packer_rejects_incompatible_modes(case, previous, overrides):
++    with pytest.raises(SystemExit, match="KVH_CTX_LEX"):
++        case[1]("bad", previous, [*flags(0.2, "0"), "KVH_CTX_LEX=1", *overrides])
++
++
++def lexical_sample(seed, length, template_stride, spread):
++    layers, _, heads, dim = spread.shape
++    generator = torch.Generator().manual_seed(seed)
++    projections = torch.Generator().manual_seed(3500)
++    ranks = torch.arange(1, 8193).float()
++    ids = torch.multinomial(ranks.pow(-1.08), length, replacement=True, generator=generator)
++    if template_stride:
++        blocks = ids.view(-1, 8)[::template_stride]
++        templates = torch.randint(512, (16, 8), generator=generator)
++        blocks[:] = templates[torch.randint(16, (len(blocks),), generator=generator)]
++    trig = v10.rope_cos_sin(length, dim, "cpu")
++    positions = torch.arange(length)
++    knots = torch.randn(length // 16 + 2, heads, dim, generator=generator)
++    smooth = torch.lerp(knots[positions // 16], knots[positions // 16 + 1], (positions % 16)[:, None, None] / 16)
++    shared = torch.randn(length, 1, dim, generator=generator)
++    salience = torch.randn(length, generator=generator)
++    kv, scores = [], {}
++    for layer in range(layers):
++        word = torch.randn(len(ranks), heads, dim, generator=projections)[ids]
++        key_word = 0.5 * word + 0.866 * torch.randn(len(ranks), heads, dim, generator=projections)[ids]
++        strength = 0.25 + 0.75 * math.exp(-layer / 3)
++        context = math.sqrt(1 - strength ** 2)
++        local = 0.6 * smooth + 0.45 * shared + 0.72 * torch.randn(word.shape, generator=generator)
++        values = (strength * word + context * local) * spread[layer, 1]
++        keys = (strength * key_word + context * (0.5 * local + 0.35 * smooth
++                                                  + 0.7 * torch.randn(word.shape, generator=generator))) * spread[layer, 0]
++        kv.append(tuple(data.transpose(0, 1)[None].bfloat16() for data in (v10.rope(keys, *trig), values)))
++        scores[layer] = 0.6 * salience + 0.4 * word[:, :, 0].T + torch.randn(heads, length, generator=generator)
++    return kv, scores, ids[None]
++
++
++def test_synthetic_lex_bytes(tmp_path, monkeypatch):
++    layers, heads, dim = 12, 4, 64
++    spread = torch.stack([torch.logspace(0, end, dim) for end in (-1.65, -1.05)])
++    spread /= spread.square().mean(1, keepdim=True).sqrt()
++    spread = spread[None, :, None].expand(layers, 2, heads, dim)
++    basis = torch.eye(dim).expand(*spread.shape, dim)
++    scorer = dict(w=torch.ones(layers, heads, dim), b=torch.zeros(layers, heads))
++    klt, kvzap, weights = (tmp_path / name for name in ("klt.pt", "kvzap.pt", "weights.pt"))
++    torch.save({"head_all": (basis, spread.square())}, klt)
++    torch.save(scorer, kvzap)
++    selector = probe.KVzapSelection(scorer)
++    training = []
++    for seed in range(6):
++        kv, selector.seen, _ = lexical_sample(seed, 2048, (0, 4, 2)[seed % 3], spread)
++        training.append(probe.selected_coefficients(kv, selector, basis))
++    monkeypatch.setattr(probe, "collect_wikitext", lambda *args: (training, spread.square(), "", ""))
++    paths = ["--klt", str(klt), "--kvzap", str(kvzap)]
++    fit_pred.main([*paths, "--layers", "previous", "--ctx-temporal", "linear", "--out", str(weights)])
++    arms = {}
++    for keep, norm in ARMS:
++        for lex in (0, 1):
++            dst = tmp_path / f"arm_{keep}_{lex}"
++            pack.main([*paths, "--unit", "head", "--fit", "all", "--out-dir", str(dst), "--pred", str(weights),
++                       "--pred-previous-layer", *flags(keep, norm), f"KVH_CTX_LEX={lex}"])
++            mod = load(dst / "compress.py", "candidate")
++            arms[keep, lex] = mod.KVCompressor(None, None)
++            assert pack.sha256(dst / "assets.pt") == pack.sha256(tmp_path / f"arm_{keep}_0/assets.pt")
++    control_bytes = lex_bytes = side_bytes = 0
++    for length, stride in [(4096, 0), (8192, 4), (16384, 2)]:
++        kv, scores, tokens = lexical_sample(3500 + length, length, stride, spread)
++        for keep, norm in ARMS:
++            control, lexical = arms[keep, 0], arms[keep, 1]
++            control.seen, lexical.seen = scores.copy(), scores.copy()
++            info = {"input_ids": tokens, "context_length": length}
++            base, trial = control.compress(kv, None, info), lexical.compress(kv, None, info)
++            check_cache(control.decompress(base), lexical.decompress(trial))
++            before, after = len(serialize(base)), len(serialize(trial))
++            payload = v10._unpack2_blob(trial["pack2"])["lex"].nbytes
++            control_bytes += before
++            lex_bytes += after
++            side_bytes += payload
++            print(f"c35 length={length} keep={keep} norm={norm} control={before} lex={after} side={payload}", flush=True)
++    print(f"c35 pooled control={control_bytes} lex={lex_bytes} side={side_bytes} "
++          f"saving={1 - lex_bytes / control_bytes:.6%} ratio_gain={control_bytes / lex_bytes - 1:.6%}")
+diff --git a/kvhack/tools/loop_c35.sh b/kvhack/tools/loop_c35.sh
+new file mode 100755
+index 0000000..7cb6836
+--- /dev/null
++++ b/kvhack/tools/loop_c35.sh
+@@ -0,0 +1,172 @@
++#!/bin/bash
++# Run from the repo root in an existing H200 allocation with cached dev data.
++set -euo pipefail
++export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
++export KVH_AGNOSTIC=1 KVH_MASKMODE=normal SB_SETS="lb r16 mrcr"
++export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
++: "${KVH_STORE:?set KVH_STORE to the fitted assets directory}"
++: "${KVH_DATA:?set KVH_DATA to the cached RULER dataset}"
++: "${KVH_C28_WEIGHTS:?set KVH_C28_WEIGHTS to the c28 previous-layer bundle}"
++: "${KVH_C29_TEMPORAL:?set KVH_C29_TEMPORAL to the matching c29 temporal bundle}"
++
++py=${KVH_PYTHON:-python}
++mkdir -p out
++run=$(mktemp -d out/c35.XXXXXX)
++echo "c35 run directory: $run"
++common=(--klt "$KVH_STORE/klt_v1.pt" --kvzap "$KVH_STORE/assets_kvzap.pt" --unit head --fit all
++        --pred "$KVH_C28_WEIGHTS" --pred-previous-layer --ctx-temporal-from "$KVH_C29_TEMPORAL")
++full=(KVH_PRED=ctx KVH_CTX_TABLES=archive KVH_CTX_BUCKETS=16 KVH_CTX_SCALE_BUCKETS=1
++      KVH_CTX_PASSES=3 KVH_PACK2=1 KVH_CTX_MODEL=archive KVH_SIDE=1
++      KVH_STEP_K=1.6 KVH_STEP_V=1.5 KVH_SCORE=kvzap KVH_TAIL=128 KVH_TAILSTEP=0.5)
++keeps=(0.20 0.18 0.16)
++for keep in "${keeps[@]}"; do
++    norm=row
++    if [[ $keep == 0.20 ]]; then norm=0; fi
++    for lex in 0 1; do
++        "$py" kvhack/tools/pack_v10.py "${common[@]}" --out-dir "$run/p${keep#0.}_lex$lex" \
++            "${full[@]}" "KVH_KEEP=$keep" "KVH_NORM_K=$norm" "KVH_CTX_LEX=$lex"
++    done
++    cmp "$run/p${keep#0.}_lex0/assets.pt" "$run/p${keep#0.}_lex1/assets.pt"
++done
++
++"$py" -u - "$run" "${keeps[@]}" <<'PY' | tee "$run/board.log"
++import json
++import math
++import os
++import sys
++from pathlib import Path
++
++import torch
++
++sys.path.insert(0, "kvhack")
++import harness
++from solutions.v10 import _unpack2_blob
++from tools import bench2
++
++root = Path(sys.argv[1])
++gpu = torch.cuda.get_device_name()
++if "H200" not in gpu:
++    raise SystemExit(f"c35 timing requires H200, found {gpu}")
++rev = "b968826d9c46dd6066d109eabc6255188de91218"
++data = Path(os.environ.get("SB_DATA2") or "kvhack/data")
++datasets = {}
++for shard in os.environ["SB_SETS"].split():
++    if shard == "lb":
++        items = bench2.load_items(data / "bench2/bench2-dev.jsonl", "dev")
++    elif shard == "mrcr":
++        items = bench2.load_items(data / "mrcr/mrcr-dev.jsonl")
++    elif shard == "r16":
++        items = harness.load_items([16384], 2, "kvh", 2)
++        if len(items) != 2 * len(harness.TASKS):
++            raise SystemExit("incomplete RULER dev2 shard")
++    else:
++        raise SystemExit(f"unexpected shard {shard}")
++    if not items or len({item["id"] for item in items}) != len(items):
++        raise SystemExit(f"empty shard or duplicate item in {shard}")
++    datasets[shard] = items
++
++tok = harness.AutoTokenizer.from_pretrained(harness.MODEL, revision=rev, local_files_only=True)
++model = harness.AutoModelForCausalLM.from_pretrained(harness.MODEL, revision=rev, dtype=torch.bfloat16,
++                                                     device_map="cuda", attn_implementation="kvh",
++                                                     local_files_only=True).eval()
++protocol = f"{harness.PROTOCOL}:model={harness.MODEL}@{rev}"
++
++
++class Arm:
++    def __init__(self, name):
++        self.name = name
++        path = str(root / name / "compress.py")
++        self.encoder = harness.load_solution(path, model, tok)
++        self.decoder = harness.load_solution(path, model, tok)
++        self.rows = []
++
++    def decompress(self, archive):
++        self.archive = archive
++        self.cache = self.decoder.decompress(archive)
++        return self.cache
++
++    def measure(self, shard, item):
++        row = harness.run_item(model, tok, self.encoder, self, item)
++        if row["id"] != item["id"] or min(row["orig"], row["nbytes"]) <= 0:
++            raise ValueError(f"invalid harness row for {self.name} {item['id']}")
++        times = (row["t_compress"], row["t_decompress"])
++        if not all(math.isfinite(time) and time >= 0 for time in times):
++            raise ValueError(f"invalid timing for {self.name} {item['id']}")
++        if shard in ("lb", "mrcr"):
++            row.update(bench2.score_row(row["pred"], item["answer"]))
++        if shard == "mrcr":
++            row["mrcr"] = bench2.mrcr_score(row["pred"], item["answer"], item.get("random_string_to_prepend", ""))
++        # Inspect the actual wire and cache outside the timed harness calls.
++        payload = _unpack2_blob(self.archive["pack2"]).get("lex")
++        row["lex_bytes"] = payload.nbytes if payload is not None else 0
++        self.rows.append(dict(row, shard=shard))
++        cache = self.cache
++        del self.cache, self.archive
++        return row, cache
++
++    def report(self):
++        raw = sum(row["orig"] for row in self.rows)
++        size = sum(row["nbytes"] for row in self.rows)
++        side = sum(row["lex_bytes"] for row in self.rows)
++        assets = (root / self.name / "assets.pt").stat().st_size
++        times = [(row["t_compress"], row["t_decompress"]) for row in self.rows if row["shard"] == "r16"]
++        paired = max(enc + dec for enc, dec in times)
++        print(f"{self.name} items={len(self.rows)} pooled={raw / size:.6f}x ({raw}/{size}) lex_bytes={side} "
++              f"assets={assets} bytes ({assets / 2**20:.3f} MiB) {gpu} 16k maxima "
++              f"compress={max(enc for enc, _ in times):.6f}s decompress={max(dec for _, dec in times):.6f}s "
++              f"compress+decompress={paired:.6f}s")
++        return size, assets <= (100 << 20) and paired <= 15
++
++
++def same_cache(reference, decoded):
++    if not reference or len(reference) != len(decoded):
++        return False
++    for left, right in zip(reference, decoded):
++        if len(left) != 3 or len(right) != 3:
++            return False
++        for expected, actual in zip(left, right):
++            if expected.shape != actual.shape or expected.dtype != actual.dtype:
++                return False
++            if not torch.equal(expected.contiguous().view(torch.uint8), actual.contiguous().view(torch.uint8).cpu()):
++                return False
++    return True
++
++
++def measure_pair(keep):
++    name = f"p{keep.split('.')[1]}"
++    control, lexical = Arm(name + "_lex0"), Arm(name + "_lex1")
++    differences = 0
++    with (root / f"{name}.jsonl").open("x") as log:
++        for shard, items in datasets.items():
++            fields = ["pred", "score"]
++            if shard in ("lb", "mrcr"):
++                fields.extend(bench2.METRICS)
++            if shard == "mrcr":
++                fields.append("mrcr")
++            for item in items:
++                base, reference = control.measure(shard, item)
++                reference = [[tensor.cpu() for tensor in layer] for layer in reference]
++                result, decoded = lexical.measure(shard, item)
++                equal_cache = same_cache(reference, decoded)
++                del reference, decoded
++                if base["orig"] != result["orig"]:
++                    raise ValueError(f"{shard} {item['id']} original byte counts differ")
++                equal_output = all(base[field] == result[field] for field in fields)
++                if not (equal_cache and equal_output):
++                    differences += 1
++                    print(f"{name} {shard} {item['id']} equal_cache={equal_cache} equal_output={equal_output}")
++                print(json.dumps(dict(shard=shard, item_hash=harness.item_identity(item), protocol=protocol,
++                                      control=base, lexical=result, equal_cache=equal_cache, equal_output=equal_output)),
++                      file=log, flush=True)
++            print(f"{name} checked {shard} items={len(items)}")
++    before, _ = control.report()
++    after, within_limits = lexical.report()
++    usable = differences == 0 and within_limits and before * 100 >= after * 102
++    print(f"{name} differing_items={differences} pooled_ratio_gain={before / after - 1:.6%} usable={usable}")
++    return usable
++
++
++results = [measure_pair(keep) for keep in sys.argv[2:]]
++if not all(results):
++    raise SystemExit("One or more c35 lexical arms failed the usability rule")
++PY

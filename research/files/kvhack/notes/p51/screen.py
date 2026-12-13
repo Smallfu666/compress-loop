@@ -1,0 +1,99 @@
+"""Paired generation on two complete, deployable archives and a full reference."""
+import ast
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+import torch
+import transformers
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from notes.p29.screen import harness, REV, aggregate, bench2
+from notes.p46.screen import panel_items
+from notes.p51.fit import ARMS, bundle
+
+OUT = Path("../out")
+
+
+def main(panel, source, control, conditional):
+    start = time.monotonic()
+    assert harness.PROTOCOL == "agnostic:mask=normal"
+    job = Path.cwd().parents[1] / source
+    fit = json.loads((job / "out/fit.json").read_text())
+    assert fit["passed"]
+    paths = {"full": "solutions/identity.py"}
+    for arm, expected in zip(ARMS, (control, conditional)):
+        dest = job / "kvhack" / ("p51_"+arm)
+        code = (dest/"compress.py").read_bytes()
+        asset = (dest/"assets.pt").read_bytes()
+        assert len(code) <= 1<<20 and len(asset) <= 100<<20
+        assert code == bundle() and hashlib.sha256(code).hexdigest() == fit["hashes"][arm]["code"]
+        assert hashlib.sha256(asset).hexdigest() == fit["hashes"][arm]["assets"] == expected
+        tree = ast.parse(code)
+        compile(tree, "compress.py", "exec")
+        assert all(isinstance(node, ast.Import) and all(a.name in ("torch", "math", "os") for a in node.names)
+                   for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)))
+        assert any(isinstance(node, ast.ClassDef) and node.name=="KVCompressor" for node in tree.body)
+        paths[arm] = str(dest/"compress.py")
+    print(panel, fit["hashes"], torch.__version__, transformers.__version__, torch.cuda.get_device_name(), flush=True)
+    tok = harness.AutoTokenizer.from_pretrained(harness.MODEL, revision=REV, local_files_only=True)
+    todo = panel_items(panel, tok)
+    ids = [harness.item_identity(it) for _, it, _ in todo]
+    contexts = [hashlib.sha256(it["context"].encode()).hexdigest() for _, it, _ in todo]
+    assert len(set(ids)) == len(ids) == len(set(contexts))
+    print("prefix lengths", [n for _, _, n in todo], flush=True)
+    model = harness.AutoModelForCausalLM.from_pretrained(
+        harness.MODEL, revision=REV, dtype=torch.bfloat16, attn_implementation="kvh",
+        device_map="cuda", local_files_only=True).eval()
+    assert (getattr(model.config, "_commit_hash", None) or REV) == REV
+    versions = [p._version for p in model.parameters()]
+    runners = {key: (harness.load_solution(path, model, tok), harness.load_solution(path, None, None))
+               for key, path in paths.items()}
+    rows = []
+    with (OUT / "pairs.jsonl").open("x") as f:
+        for i, (shard, it, n) in enumerate(todo):
+            group = {}
+            for arm, (enc, dec) in runners.items():
+                torch.cuda.reset_peak_memory_stats()
+                row = harness.run_item(model, tok, enc, dec, it)
+                harness.check_hooks(model)
+                assert [p._version for p in model.parameters()] == versions
+                assert row["orig"] == 147456 * n and row["n"] == n and row["nbytes"] > 0
+                assert row["kept_frac"] == 1 and not getattr(enc, "seen", {})
+                row.update(item_hash=ids[i], shard=shard, peak_gb=torch.cuda.max_memory_allocated()/2**30)
+                if shard == "mrcr":
+                    row["custom"] = bench2.mrcr_score(row["pred"], it["answer"], it.get("random_string_to_prepend", ""))
+                elif shard == "lb":
+                    row["custom"] = bench2.score_row(row["pred"], it["answer"])["token_f1"]
+                group[arm] = row
+            for key in ("item_hash", "n", "orig", "answer", "id"):
+                assert all(r[key] == group["full"][key] for r in group.values())
+            rows.append(group)
+            print(json.dumps(group, allow_nan=False), file=f, flush=True)
+            print(shard, n, [r["score"] for r in group.values()],
+                  group["conditional"]["orig"]/group["conditional"]["nbytes"], flush=True)
+    report = aggregate(rows, paths)
+    for shard in ("mrcr", "lb"):
+        if shard in report:
+            for a in paths:
+                report[shard][a]["aux_sum"] = sum(r[a]["custom"] for r in rows if r[a]["shard"] == shard)
+    total = report["all"]
+    r = total["conditional"]
+    informative = total["full"]["score"] > 0
+    passed = (informative and r["P"] >= 95 and r["ratio"] > 200 and r["score"] >= total["control"]["score"]
+              and r["peak"] <= 29 and r["slowest"] < 60)
+    for a in paths:
+        total[a]["loss_vs_full"] = sum(row[a]["score"] < row["full"]["score"] for row in rows)
+        total[a]["gain_vs_full"] = sum(row[a]["score"] > row["full"]["score"] for row in rows)
+    meta = dict(panel=panel, ids=ids, contexts=contexts, items=hashlib.sha256("\n".join(ids).encode()).hexdigest(),
+                hashes=fit["hashes"], report=report, informative=informative, passed=passed,
+                gpu=torch.cuda.get_device_name(), torch=torch.__version__, transformers=transformers.__version__,
+                seconds=time.monotonic()-start)
+    print(total, "advance", passed, flush=True)
+    (OUT/"summary.json").write_text(json.dumps(meta, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

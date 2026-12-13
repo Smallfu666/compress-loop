@@ -1,0 +1,123 @@
+"""Paired whole-cache generation and wire measurement. Run in a single NCHC allocation."""
+import ast
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+import torch
+import transformers
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from notes.p29.screen import harness, REV, aggregate, bench2
+from notes.p36.transfer import actual_length, select
+
+OUT = Path("../out")
+CODE = Path("solutions/v42.py")
+
+
+def panel_items(panel, tok):
+    if panel in ("lb", "mrcr"):
+        return select(panel, tok)
+    if panel not in ("pilot", "confirm"):
+        raise ValueError(panel)
+    data = []
+    seen = set()
+    for n in (4096, 8192, 16384):
+        candidates = harness.load_items([n], 2, "kvh", 12 if panel == "pilot" else 14)
+        assert len(candidates) == 26
+        for i in (1, 7, 9, 11, 13, 15, 17, 23, 25):
+            it = candidates[i]
+            length = actual_length(tok, it)
+            if 4096 <= length <= 16384 and it["context"] not in seen:
+                seen.add(it["context"])
+                data.append((f"r{n//1024}", it, length))
+    assert data
+    return data
+
+
+def main(panel):
+    start = time.monotonic()
+    assert harness.PROTOCOL == "agnostic:mask=normal"
+    blob = CODE.read_bytes()
+    assert len(blob) < 1 << 20
+    tree = ast.parse(blob)
+    compile(tree, "compress.py", "exec")
+    assert all(isinstance(node, ast.Import) and all(a.name == "torch" for a in node.names)
+               for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)))
+    assert any(isinstance(node, ast.ClassDef) and node.name == "KVCompressor" for node in tree.body)
+    dest = OUT / "pair"
+    dest.mkdir()
+    (dest / "compress.py").write_bytes(blob)
+    digest = hashlib.sha256(blob).hexdigest()
+    print(panel, digest, len(blob), torch.__version__, transformers.__version__, torch.cuda.get_device_name(), flush=True)
+    tok = harness.AutoTokenizer.from_pretrained(harness.MODEL, revision=REV, local_files_only=True)
+    todo = panel_items(panel, tok)
+    ids = [harness.item_identity(it) for _, it, _ in todo]
+    contexts = [hashlib.sha256(it["context"].encode()).hexdigest() for _, it, _ in todo]
+    assert len(set(ids)) == len(ids) == len(set(contexts))
+    print("prefix lengths", [n for _, _, n in todo], flush=True)
+    model = harness.AutoModelForCausalLM.from_pretrained(
+        harness.MODEL, revision=REV, dtype=torch.bfloat16, attn_implementation="kvh",
+        device_map="cuda", local_files_only=True).eval()
+    assert (getattr(model.config, "_commit_hash", None) or REV) == REV
+    versions = [p._version for p in model.parameters()]
+    modes = {"full": None, "control": "mean", "bf16": "bf16", "pair": "pair"}
+    runners = {}
+    for arm, mode in modes.items():
+        path = str(dest / "compress.py") if mode else "solutions/identity.py"
+        enc = harness.load_solution(path, model, tok)
+        dec = harness.load_solution(path, None, None)
+        if arm in ("control", "bf16"):
+            enc.mode = mode
+        if arm == "pair":
+            assert enc.mode == "pair"
+        runners[arm] = enc, dec
+    rows = []
+    with (OUT / "pairs.jsonl").open("x") as f:
+        for i, (shard, it, n) in enumerate(todo):
+            group = {}
+            for arm, (enc, dec) in runners.items():
+                torch.cuda.reset_peak_memory_stats()
+                row = harness.run_item(model, tok, enc, dec, it)
+                harness.check_hooks(model)
+                assert [p._version for p in model.parameters()] == versions
+                assert row["orig"] == 147456 * n and row["n"] == n and row["nbytes"] > 0
+                assert row["kept_frac"] == 1 and not getattr(enc, "seen", {})
+                row.update(item_hash=ids[i], shard=shard, peak_gb=torch.cuda.max_memory_allocated()/2**30)
+                if shard == "mrcr":
+                    row["custom"] = bench2.mrcr_score(row["pred"], it["answer"], it.get("random_string_to_prepend", ""))
+                elif shard == "lb":
+                    row["custom"] = bench2.score_row(row["pred"], it["answer"])["token_f1"]
+                group[arm] = row
+            assert group["pair"]["nbytes"] == group["control"]["nbytes"]
+            for key in ("item_hash", "n", "orig", "answer", "id"):
+                assert all(r[key] == group["full"][key] for r in group.values())
+            rows.append(group)
+            print(json.dumps(group, allow_nan=False), file=f, flush=True)
+            print(shard, n, [r["score"] for r in group.values()],
+                  group["pair"]["orig"]/group["pair"]["nbytes"], flush=True)
+    report = aggregate(rows, modes)
+    for shard in ("mrcr", "lb"):
+        if shard in report:
+            for a in modes:
+                report[shard][a]["aux_sum"] = sum(r[a]["custom"] for r in rows if r[a]["shard"] == shard)
+    total = report["all"]
+    r = total["pair"]
+    informative = total["full"]["score"] > 0
+    passed = (informative and r["P"] >= 95 and r["ratio"] > 200 and r["score"] > total["control"]["score"]
+              and r["peak"] <= 29 and r["slowest"] < 60)
+    for a in modes:
+        total[a]["loss_vs_full"] = sum(row[a]["score"] < row["full"]["score"] for row in rows)
+        total[a]["gain_vs_full"] = sum(row[a]["score"] > row["full"]["score"] for row in rows)
+    meta = dict(panel=panel, ids=ids, contexts=contexts, items=hashlib.sha256("\n".join(ids).encode()).hexdigest(),
+                hashes={"pair": dict(code=digest, code_bytes=len(blob))}, reference="control = equal-byte means",
+                report=report, informative=informative, passed=passed, gpu=torch.cuda.get_device_name(),
+                torch=torch.__version__, transformers=transformers.__version__, seconds=time.monotonic()-start)
+    print(total, "advance", passed, flush=True)
+    (OUT / "summary.json").write_text(json.dumps(meta, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
