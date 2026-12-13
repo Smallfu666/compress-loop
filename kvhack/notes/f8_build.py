@@ -43,6 +43,8 @@ def main():
     ap.add_argument("--f2", default=F2_DEFAULT)
     ap.add_argument("--assets", default="", help="758's assets.pt (sha 190b6691...); copied next to compress.py")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--ref758", action="store_true", help="write #758's own rebuild (sha 2b3e83b3...) instead of a "
+                                                          "candidate: the reference the byte-identity control needs")
     ap.add_argument("--tmp", default=os.path.join(os.environ.get("TMPDIR", os.path.expanduser("~/tmp")), "f8_c29"))
     ap.add_argument("--show-diff", action="store_true")
     a = ap.parse_args()
@@ -57,6 +59,12 @@ def main():
     print(f"758 rebuild: sha256={got} ({len(ref.encode())} B) {'OK' if got == P.SOURCE_758 else 'MISMATCH'}")
     if got != P.SOURCE_758:
         raise SystemExit("the c29 rebuild is not #758; refusing to build a candidate on it")
+    if a.ref758:
+        os.makedirs(a.out, exist_ok=True)
+        p = os.path.join(a.out, "compress.py")
+        open(p, "w").write(ref)
+        print(f"wrote {p} sha256={got} bytes={len(ref.encode())} (this is #758's own source)")
+        return
 
     text, info = P.build(WT, a.tmp, a.keep, a.notes, a.streams, a.f2 if a.notes else None,
                          f2_commit(a.f2) if a.notes else "", a.assets or None, a.keep_rule or None)

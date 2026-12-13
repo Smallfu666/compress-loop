@@ -1770,8 +1770,7 @@ class KVCompressor:
         return out
 
     def _keep_at(self, n):
-        a, b, c = self.keep_rule          # keep at 4k, 8k and 16k: linear in log2(n), clamped at both ends
-        t = math.log2(max(n, 1))
-        if t <= 12: return a
-        if t >= 14: return c
-        return a + (b - a) * (t - 12) if t <= 13 else b + (c - b) * (t - 13)
+        a, b, c = self.keep_rule          # keep at 4096, 8192 and 16384 tokens; linear in n, held at the ends
+        if n <= 4096: return a
+        if n >= 16384: return c
+        return a + (b - a) * (n - 4096) / (8192 - 4096) if n <= 8192 else b + (c - b) * (n - 8192) / (16384 - 8192)

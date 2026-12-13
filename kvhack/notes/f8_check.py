@@ -36,6 +36,9 @@ import f8_pack as P  # noqa: E402
 WT = os.path.dirname(os.path.dirname(HERE))
 F2_DEFAULT = os.environ.get("F2_NOTES", os.path.expanduser(
     "~/compress-loop-worktrees/f2-notes/kvhack/solutions/f2_notes.py"))
+F10_DEFAULT = os.environ.get("F10_SRC", os.path.expanduser(
+    "~/compress-loop-worktrees/f2-notes/kvhack/solutions/f10_lenkeep.py"))
+F10_SPEC = "4k:.20,8k:.17,16k:.14"
 M_LINE_758 = "        m = min(total, max(int(round(self.keep * total)), "
 
 
@@ -43,6 +46,15 @@ def load(name, text, path):
     """Load from a real file: inspect.getsource needs one, and the point is to read the code back."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").write(text)
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_path(name, path):
+    """Import a file where it lives: F10's module resolves tcoder from its own directory, so it must not be copied."""
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
@@ -74,13 +86,13 @@ def expected_head(ref, keep_rule, notes):
 
 
 def expect_keep(n, rule):
-    """The rule as stated in the brief, recomputed here: three anchors at 4k/8k/16k, linear in log2(n), clamped."""
-    t = math.log2(max(n, 1))
-    if t <= 12:
+    """The rule as F10 defines it, recomputed here: knots at 4096/8192/16384, linear in n, held at the ends."""
+    if n <= 4096:
         return rule[0]
-    if t >= 14:
+    if n >= 16384:
         return rule[2]
-    return rule[0] + (rule[1] - rule[0]) * (t - 12) if t <= 13 else rule[1] + (rule[2] - rule[1]) * (t - 13)
+    return rule[0] + (rule[1] - rule[0]) * (n - 4096) / (8192 - 4096) if n <= 8192 else \
+        rule[1] + (rule[2] - rule[1]) * (n - 8192) / (16384 - 8192)
 
 
 def main():
@@ -89,6 +101,7 @@ def main():
     ap.add_argument("--f2", default=F2_DEFAULT)
     ap.add_argument("--keep-rule", default="0.2,0.18,0.14")
     ap.add_argument("--tmp", default=os.path.join(os.environ.get("TMPDIR", os.path.expanduser("~/tmp")), "f8_c29"))
+    ap.add_argument("--f10", default=F10_DEFAULT)
     a = ap.parse_args()
     fails = []
 
@@ -206,6 +219,38 @@ def main():
     if bad:
         fails.append(f"keep-rule at n={bad}")
 
+    # 5. F10 agreement: the rule must give the SAME keep float and therefore the SAME slot count and mask as
+    #    f10_lenkeep.py's keep_at/parse_spec, imported here rather than hand-computed.
+    f10 = load_path("f10_lenkeep", a.f10)
+    knots = f10.parse_spec(F10_SPEC)
+    same_rule = [float(x) for x in a.keep_rule.split(",")] == [k[1] for k in knots]
+    print(f"5. F10 spec {F10_SPEC} -> knots {knots}; comparing an f8 build of the same triple "
+          f"({same_rule}, --keep-rule is {a.keep_rule})")
+    f10triple = ",".join(f"{k[1]:g}" for k in knots)
+    agree, _ = P.build(WT, a.tmp, ".20", 0, 4, None, "", None, f10triple)
+    D = load("f8_f10triple", agree, os.path.join(a.tmp, "cand_f10triple.py"))
+    mismatch = []
+    for n in (2000, 4096, 5000, 6144, 8192, 10000, 12288, 16384, 20000, 22000):
+        k10 = f10.keep_at(knots, n)
+        k8 = d._keep_at(n)
+        nsink, nbody = min(4, n), max(n - 4, 0)
+        ntail = min(128, nbody)
+        S = torch.randn(3, 2, n)
+        f1 = object.__new__(f10.KVCompressor)
+        f1.__dict__.update(keep=k10, unit="head")
+        f8i = object.__new__(D.KVCompressor)
+        f8i.__dict__.update(keep=0.2, unit="head", keep_rule=tuple(k[1] for k in knots))
+        m10 = f1._select(S.clone(), nsink, nbody, ntail)
+        m8 = f8i._select(S.clone(), nsink, nbody, ntail)
+        ok = (k10 == k8) and torch.equal(m10, m8) and int(m10.sum()) == int(m8.sum())
+        print(f"   n={n:6d} keep f10={k10!r} f8={k8!r} equal={k10 == k8} slots f10={int(m10.sum()):6d} "
+              f"f8={int(m8.sum()):6d} mask identical={torch.equal(m10, m8)}")
+        if not ok:
+            mismatch.append(n)
+    if mismatch:
+        fails.append(f"f8 and f10 disagree at n={mismatch}")
+    else:
+        print("   f8 and f10 agree: same keep float, same slot count, same mask at every n tested")
     print("CHECK " + ("OK" if not fails else "FAILED: " + "; ".join(fails)))
     sys.exit(1 if fails else 0)
 

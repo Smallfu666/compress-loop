@@ -34,12 +34,14 @@ C29_SETTINGS = dict(KVH_CTX_BUCKETS="16", KVH_CTX_PASSES="3", KVH_CTX_SCALE_BUCK
 MUST = dict(KVH_TAILSTEP="0.5", KVH_STEP_K="1.6", KVH_STEP_V="1.5", KVH_TAIL="128", KVH_SCORE="kvzap",
             KVH_PRED="ctx", KVH_CTX_TABLES="archive", KVH_PACK2="1", KVH_CTX_BUCKETS="16",
             KVH_CTX_SCALE_BUCKETS="1", KVH_CTX_PASSES="3")
+# keep as a function of the prefilled length, bit-for-bit F10's `keep_at` (f10_lenkeep.py): knots at 4096, 8192 and
+# 16384 tokens, piecewise LINEAR IN n (not in log n), held at the end values, and the same order of operations so the
+# float -- and therefore int(round(keep * total)) -- is the same number.
 KEEP_AT = '''    def _keep_at(self, n):
-        a, b, c = self.keep_rule          # keep at 4k, 8k and 16k: linear in log2(n), clamped at both ends
-        t = math.log2(max(n, 1))
-        if t <= 12: return a
-        if t >= 14: return c
-        return a + (b - a) * (t - 12) if t <= 13 else b + (c - b) * (t - 13)
+        a, b, c = self.keep_rule          # keep at 4096, 8192 and 16384 tokens; linear in n, held at the ends
+        if n <= 4096: return a
+        if n >= 16384: return c
+        return a + (b - a) * (n - 4096) / (8192 - 4096) if n <= 8192 else b + (c - b) * (n - 8192) / (16384 - 8192)
 
 '''
 RENAMES = (("    def _select(self, S, nsink, nbody, ntail):", "    def _select_plain(self, S, nsink, nbody, ntail):"),

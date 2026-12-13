@@ -24,9 +24,14 @@ different codec, i.e. exactly the 7.4 P risk. The file has to come from whoever 
 |---|---|
 | `self.keep_rule = (k4, k8, k16)` next to the keep literal | +1 |
 | the one line in `_select` that turns keep into a slot count reads `self._keep_at(nbody + nsink)` | 1 changed |
-| `_keep_at` appended to the class: three anchors at 4k/8k/16k, linear in log2(n), clamped | +7 |
+| `_keep_at` appended to the class: keep at 4096/8192/16384 tokens, piecewise linear **in n**, held at the ends | +6 |
 
-10 changed lines (9 added, 1 removed), block 7. `notes/f8_check.py --notes 0` -> CHECK OK: all 1770 lines of #758's
+9 changed lines (8 added, 1 removed), block 6. The interpolation is F10's `keep_at` from `f10_lenkeep.py`, not an
+approximation of it: same knots ("4k" = 4096, `parse_spec`'s `mult=1024`), same `n` (the prefilled cache length
+`kv[0][0].shape[2]`, recovered here as `nbody + nsink`), same formula `y0 + (y1-y0)*(n-x0)/(x1-x0)` and same order of
+operations, so the keep float is the same number and `int(round(keep*total))` cannot drift. `f8_check.py` section 5
+imports `f10_lenkeep.py` and compares both implementations directly at n = 2000/4096/5000/6144/8192/10000/12288/16384/
+20000/22000: same keep float (including 0.15500000000000003 at 12288), same slot count, same mask at every one. `notes/f8_check.py --notes 0` -> CHECK OK: all 1770 lines of #758's
 source appear in the candidate in the same order, `_select` differs by exactly that one line, `decompress` never
 reads the rule, and with the constant rule `0.2,0.2,0.2` the slot count and the mask are **identical to #758 at every
 n from 512 to 32768** (512/1024/2048/4096/6144/8192/12288/16384/20480/32768). With `0.2,0.18,0.14` the slot count is
@@ -58,13 +63,19 @@ same cache object). keep-rule and notes are deliberately not wired together: F2'
 
 **6. One command per candidate.**
 
-    python notes/f8_build.py --keep .20 --keep-rule 0.2,0.18,0.14 --out out/f8_len_demo
+    python notes/f8_build.py --keep .20 --keep-rule 0.20,0.17,0.14 --out out/f8_R1     # main candidate
+    python notes/f8_build.py --keep .20 --keep-rule 0.20,0.19,0.16 --out out/f8_R0     # conservative
+    python notes/f8_build.py --keep .20 --keep-rule 0.20,0.16,0.12 --out out/f8_R2     # aggressive
+    python notes/f8_build.py --ref758 --out out/f8_ref758                              # 758 itself, for the control
     python notes/f8_build.py --keep .20 --notes 256 --out out/f8_k20_n256 --assets /path/to/758/assets.pt
 
 It prints the 758 sha check, the candidate sha, the diff against #758's source, and (with `--assets`) whether the
 assets file is #758's. Builds so far: `out/f8_len_demo/compress.py` `763a5bcf5aec...` (keep rule), `.20/N=0` without
 the rule `7385532470df...`, `.20/N=256` `d3d46486530d...`, `.16/N=256` `5b42161fb207...`.
 
-**7. Still blocked on assets.pt:** the byte identity of the coded object, for the keep-rule build at two lengths
-(`--length 4096` and `--length 16384`, so the clamp and the interior are both covered) and for the notes build at
-N=0. `notes/f8_control.py --a <758>/compress.py --b <candidate>/compress.py` is ready.
+**7. Still blocked on assets.pt**, and now one script runs the whole sequence: `notes/f8_finalize.sh <assets.pt>`
+verifies the sha (190b6691..., 100 763 271 B), copies the file next to R0/R1/R2 and writes `SHA256SUMS`; the GPU half,
+`./x gpu --time 00:06:00 -- bash kvhack/notes/f8_finalize.sh --gpu --assets <path on the node>`, builds #758's source
+and a constant-rule candidate, checks they write the same bytes at 4k and 16k, then round-trips each candidate
+(compress -> torch.save -> decompress) at 4k and 16k checking cache length n, the mask, finite values and the seconds.
+`--upload` is the one-time chunked copy if the file is only on this machine. Verdict goes to `out/f8_finalize.json`.
