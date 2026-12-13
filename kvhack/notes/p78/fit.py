@@ -48,6 +48,7 @@ def trial(model,pair,seq):
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     tick = time.monotonic()
+    assert not torch.is_grad_enabled()
     kv = prefill(model,seq)
     queries = [harness.ST["queries"][i] for i in range(36)]
     info = dict(input_ids=torch.tensor([seq],device="cuda"),query_window=64,context_length=n)
@@ -99,7 +100,7 @@ def main():
     records = []
     for n in (4096,16384):
         seq = wikitext_segments(tok,6,n)[-1]
-        with torch.inference_mode(n==4096):
+        with (torch.inference_mode() if n==4096 else torch.no_grad()):
             kv,obj,got,row = trial(model,pair,seq)
             records.append(row)
             del kv,obj,got
