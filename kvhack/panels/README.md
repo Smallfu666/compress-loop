@@ -22,4 +22,7 @@ RULER items in r2 / r3 come from `harness.load_items([4096, 8192], 2, "kvh", ski
 - The older `an50.py` scored MRCR by substring, so the whole answer had to appear verbatim. That underestimated every lossy arm (see #169).
 - The analysis scripts read results from the 4090 run folders, so their paths are local. The scoring functions `sub`, `f1` and `mrcr` are self-contained.
 
-Keep .20 references (k20_q4, identity) for all 213 items are on the 4090. Ask Ivan if you need them pushed.
+**Per-item references in `ref/`** (no context; fields: id, task, answer, pred, score, n, orig, nbytes):
+- `identity.jsonl` (uncompressed) and `k20_q4.jsonl` (758's config: KVzap keep .20, K1.6 / V1.5, tail 128, plain coder): 261 items, i.e. panel213 plus b2test 48.
+- `k19_q4.jsonl` and `k18_q4.jsonl`: 187 items (panel213 without mrtest).
+- Score a new arm against identity item by item, then compare it with k20_q4. Board: k20 = 758 (97.82), k18 = 687 (92.55).
