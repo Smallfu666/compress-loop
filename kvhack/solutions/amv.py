@@ -19,6 +19,7 @@ am.AM_Q = int(os.environ.get("AMV_Q", "4096"))
 RIDGE = float(os.environ.get("AMV_RIDGE", "0.1"))
 CAP = float(os.environ.get("AMV_CAP", "0.5"))
 LOG = os.environ.get("AMV_LOG", "")
+QCHUNK = int(os.environ.get("AMV_QCHUNK", "2048"))
 
 
 class KVCompressor:
@@ -62,23 +63,29 @@ class KVCompressor:
                     bcol = body_pos[kept].nonzero().squeeze(1)
                     if bcol.numel() == 0:
                         continue
-                    q = Q[l][h * g:(h + 1) * g].reshape(-1, d).float()
+                    qa = Q[l][h * g:(h + 1) * g].reshape(-1, d)
                     K, V = k[0, h].float(), v[0, h].float()
-                    Y = torch.softmax(q @ K.T / math.sqrt(d), -1) @ V
-                    A = torch.softmax(q @ Kd[h, kept].float().T / math.sqrt(d), -1)
-                    V0 = V[kept]
-                    R = Y - A @ V0
-                    Ab = A[:, bcol]
-                    G = Ab.T @ Ab
+                    Ks, V0 = Kd[h, kept].float(), V[kept]
+                    G = torch.zeros(bcol.numel(), bcol.numel(), device=K.device)
+                    B = torch.zeros(bcol.numel(), d, device=K.device)
+                    for c0 in range(0, qa.shape[0], QCHUNK):  # accumulate the normal equations over query chunks
+                        q = qa[c0:c0 + QCHUNK].float()
+                        Y = torch.softmax(q @ K.T / math.sqrt(d), -1) @ V
+                        A = torch.softmax(q @ Ks.T / math.sqrt(d), -1)
+                        R = Y - A @ V0
+                        Ab = A[:, bcol]
+                        G += Ab.T @ Ab
+                        B += Ab.T @ R
+                        del q, Y, A, R, Ab
                     G.diagonal().add_(RIDGE * G.diagonal().mean())
-                    dV = torch.cholesky_solve(Ab.T @ R, torch.linalg.cholesky(G))
+                    dV = torch.cholesky_solve(B, torch.linalg.cholesky(G))
                     v0b = V0[bcol]
                     s = (CAP * v0b.norm(dim=1) / (dV.norm(dim=1) + 1e-8)).clamp(max=1)
                     dV = dV * s[:, None]
                     v2[0, h, kept[bcol]] = (v0b + dV).to(v.dtype)
                     stats[0] += float((s < 1).float().sum()); stats[1] += float((dV.norm(dim=1) / (v0b.norm(dim=1) + 1e-8)).sum())
                     stats[2] += bcol.numel()
-                    del q, Y, A, R, Ab, G, dV
+                    del G, B, dV
                 new.append((k, v2))
             del Q, dec
             c1 = b.compress(new, queries, info)
