@@ -175,6 +175,14 @@ elif [ "$MODE" = h2k ]; then
   run k_q50_lo256_f45 8192 out/ident_8k.jsonl $T KVH_H_Q=0.50 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
   run k_q25_lo512_f30 8192 out/ident_8k.jsonl $T KVH_H_Q=0.25 KVH_H_RK_LO=512 KVH_H_RV_LO=256 KVH_H_F_LO=3.0
   cp "$A" out/assets_merged.pt
+elif [ "$MODE" = h2m ]; then
+  T="KVH_H_MODE=tier"
+  run m_q40_lo512_f30 16384 "" $T KVH_H_Q=0.40 KVH_H_RK_LO=512 KVH_H_RV_LO=256 KVH_H_F_LO=3.0
+  run m_q50_lo512_f30 16384 "" $T KVH_H_Q=0.50 KVH_H_RK_LO=512 KVH_H_RV_LO=256 KVH_H_F_LO=3.0
+  run m_q40_lo256_f45 16384 "" $T KVH_H_Q=0.40 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
+  run m_q50_lo256_f45 16384 "" $T KVH_H_Q=0.50 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
+  run m_q60_lo512_f30 16384 "" $T KVH_H_Q=0.60 KVH_H_RK_LO=512 KVH_H_RV_LO=256 KVH_H_F_LO=3.0
+  run m_q60_lo256_f45 16384 "" $T KVH_H_Q=0.60 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
