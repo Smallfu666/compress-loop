@@ -34,6 +34,14 @@ C29_SETTINGS = dict(KVH_CTX_BUCKETS="16", KVH_CTX_PASSES="3", KVH_CTX_SCALE_BUCK
 MUST = dict(KVH_TAILSTEP="0.5", KVH_STEP_K="1.6", KVH_STEP_V="1.5", KVH_TAIL="128", KVH_SCORE="kvzap",
             KVH_PRED="ctx", KVH_CTX_TABLES="archive", KVH_PACK2="1", KVH_CTX_BUCKETS="16",
             KVH_CTX_SCALE_BUCKETS="1", KVH_CTX_PASSES="3")
+KEEP_AT = '''    def _keep_at(self, n):
+        a, b, c = self.keep_rule          # keep at 4k, 8k and 16k: linear in log2(n), clamped at both ends
+        t = math.log2(max(n, 1))
+        if t <= 12: return a
+        if t >= 14: return c
+        return a + (b - a) * (t - 12) if t <= 13 else b + (c - b) * (t - 13)
+
+'''
 RENAMES = (("    def _select(self, S, nsink, nbody, ntail):", "    def _select_plain(self, S, nsink, nbody, ntail):"),
            ("    def compress(self, kv, queries, info):", "    def _compress_plain(self, kv, queries, info):"))
 REWRITE = (("super()._select(", "self._select_plain("), ("super().compress(", "self._compress_plain("),
@@ -121,8 +129,37 @@ def f2_block(f2_path):
     return body, notes_init, tail
 
 
-def patch(text, f2_path):
-    """Apply the patch to #758's source; returns (patched text, block text, the block's line count)."""
+def canon_rule(rule):
+    """'0.2,0.18,0.14' -> '(0.2, 0.18, 0.14)': the literal baked into the candidate."""
+    if not rule:
+        return None
+    xs = [canon(x) for x in str(rule).split(",")]
+    if len(xs) != 3:
+        raise SystemExit(f"--keep-rule needs three values (4k,8k,16k), got {rule!r}")
+    return "(" + ", ".join(xs) + ")"
+
+
+def patch(text, f2_path=None, keep_rule=None):
+    """Apply the patch to #758's source; returns (patched text, block text, the block's line count).
+
+    keep_rule is the baked literal '(a, b, c)' or None.  With it, exactly two lines of #758's own code change --
+    the keep literal gains a rule tuple, and _select's budget line reads the rule at this n -- plus the _keep_at
+    method appended to the class.  With no notes there is no other change at all.
+    """
+    block = ""
+    if keep_rule:
+        anchor = "        self.keep = float("
+        i = text.index(anchor)
+        j = text.index("\n", i) + 1
+        text = text[:j] + f"        self.keep_rule = {keep_rule}\n" + text[j:]
+        old = "        m = min(total, max(int(round(self.keep * total)), "
+        if old not in text:
+            raise SystemExit("anchor missing: the one line that turns keep into a slot count")
+        text = text.replace(old, "        m = min(total, max(int(round(self._keep_at(nbody + nsink) * total)), ", 1)
+        text = text.rstrip("\n") + "\n\n" + KEEP_AT.rstrip("\n") + "\n"
+        block = KEEP_AT
+    if not f2_path:
+        return text, block, len(block.splitlines())
     for old, new in RENAMES:
         if old not in text:
             raise SystemExit(f"anchor missing from #758's source: {old!r}")
@@ -153,21 +190,27 @@ def patch(text, f2_path):
         text += "\n"
     # the class is the last statement in the file, so appending at four spaces keeps these methods inside it
     text = text + methods
-    return text, module_level + "\n" + methods, len(text.splitlines()) - len(no_block.splitlines())
+    return text, block + module_level + "\n" + methods, len((block + module_level + "\n" + methods).splitlines())
 
 
-def build(worktree, tmp, keep, notes, streams, f2_path, f2_commit="", assets=None):
+def build(worktree, tmp, keep, notes, streams, f2_path=None, f2_commit="", assets=None, keep_rule=None):
     """Return (compress.py text, info dict).  keep is the KVH_KEEP literal, notes the KVH_NOTES literal."""
     ctx_dir = c29_sources(worktree, tmp)
     ctx = packer(ctx_dir)
-    patched, block_text, block_lines = patch(base_758(ctx_dir), f2_path)
-    settings = dict(MUST, KVH_KEEP=canon(keep), KVH_NOTES=str(int(notes)), KVH_STREAMS=str(int(streams)))
+    if notes and keep_rule:
+        raise SystemExit("keep-rule and notes are not wired together: F2's _select override reads self.keep and "
+                         "would bypass the rule")
+    rule = canon_rule(keep_rule) if keep_rule else None
+    patched, block_text, block_lines = patch(base_758(ctx_dir), f2_path if notes else None, rule)
+    settings = dict(MUST, KVH_KEEP=canon(keep))
+    if notes:  # the note block is the only thing that reads these
+        settings.update(KVH_NOTES=str(int(notes)), KVH_STREAMS=str(int(streams)))
     baked, used = ctx["bake"](patched, settings)
     text = ctx["drop_unused"](ctx["inline_codec"](baked, open(os.path.join(ctx_dir, "solutions",
                                                                        "tcoder.py")).read()))
     if "os.environ" in text or "import tcoder" in text or "tcoder.encode" in text:
         raise SystemExit("the build left an env lookup or a tcoder reference in compress.py")
-    info = dict(keep=canon(keep), notes=int(notes), streams=int(streams), baked=sorted(used),
+    info = dict(keep=canon(keep), keep_rule=rule, notes=int(notes), streams=int(streams), baked=sorted(used),
                 block_text=block_text, block_lines=len(block_text.splitlines()),
                 sha256=sha(text), bytes=len(text.encode()),
                 f2_path=f2_path, f2_commit=f2_commit, c29=C29, source_758=SOURCE_758)

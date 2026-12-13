@@ -1,4 +1,4 @@
-# F8 PACK: a candidate that is #758's source plus F2's notes, and nothing else
+# F8 PACK: candidates that are #758's source plus one addition, and nothing else
 
 **Why the source matters.** The board has two keep .20 codecs whose decoded caches are bit-identical locally and
 which are 7.4 P apart there (#758 = 97.82, an independently packed control = 90.43). So a candidate cannot be packed
@@ -12,43 +12,59 @@ from a fresh `v10.py`; it has to be #758's c29_pass3 source, rebuilt from commit
 
 **2. assets.pt is #758's file and is not in git** (sha `190b6691ecfc2d148e86839a6c20dea3e2828d3f422a9ff3a0264593b448c0a8`,
 100,763,271 B). It is a `pack_v10.py` output: KVzap scorer + the fitted basis as int8 with a scale per column + the
-c29 context-predictor tables (`KVH_PRED=ctx KVH_CTX_TABLES=archive KVH_PACK2=1`, which is why it is 100 MB). The c29
-build path (`tools/loop_c29.sh`) is `fit_pred.py --klt klt_v1.pt --kvzap assets_kvzap.pt --layers <mode>
---temporal-from <c25/c24 weights> --ctx-temporal linear --out temporal.pt`, then
-`pack_v10.py --klt ... --kvzap ... --unit head --fit all --pred temporal.pt --out-dir ... KVH_PRED=ctx
-KVH_CTX_TABLES=archive KVH_PACK2=1 KVH_CTX_BUCKETS=16 KVH_CTX_SCALE_BUCKETS=1 KVH_CTX_PASSES=3 KVH_KEEP=0.2 ...`.
-**A rebuild would not be the same file**: the predictor is fitted (not derived) and `torch.save` bytes depend on the
-tensor values, so a fresh fit gives a different sha, i.e. a different codec -- which is exactly the 7.4 P risk this
-arm exists to avoid. The file has to come from whoever has it (controller asked in issue #16); this arm builds only
-`compress.py` until it does.
+c29 context-predictor tables (`KVH_PRED=ctx KVH_CTX_TABLES=archive KVH_PACK2=1`), which is why it is 100 MB. The c29
+build path is `fit_pred.py ... --temporal-from <c25/c24 weights> --ctx-temporal linear` then
+`pack_v10.py --pred temporal.pt KVH_PRED=ctx KVH_CTX_TABLES=archive KVH_PACK2=1 ...`. **A rebuild would not be the
+same file** -- the predictor is fitted, not derived, and the sha is over the saved tensors, so a fresh fit is a
+different codec, i.e. exactly the 7.4 P risk. The file has to come from whoever has it.
 
-**3. The patch.** `notes/f8_pack.py` lifts F2's mechanism out of their file *by name* (read only, never written):
-`INSTRUCTS`, `PERIODS`, `cut_cycle`, and the methods `_note_rows`, `_with_notes`, `_select`, `compress`, plus the
-state their `__init__` sets. It rewrites `super()._select(`/`super().compress(` into `self._select_plain(`/
-`self._compress_plain(` and `v10.rope*`/`v10.TAIL`/`v10.SINK`/`DynamicCache()` into the single-file names. Against
-#758's source the whole change is:
+**3. The keep rule (F10 LENKEEP).** `--keep-rule k4,k8,k16`, no notes code at all. The whole change to #758:
 
 | edit | lines |
 |---|---|
-| `import sys` | +1 |
-| `self._notes_init(model, tokenizer)` at the end of `__init__` | +1 |
-| `_select` -> `_select_plain`, `compress` -> `_compress_plain` | 2 renamed |
-| module block (instructions, `cut_cycle`, `_dynamic_cache`) before the class | +40 |
-| methods (`_notes_init`, `_note_rows`, `_with_notes`, `_select`, `compress`) appended to the class | +117 |
+| `self.keep_rule = (k4, k8, k16)` next to the keep literal | +1 |
+| the one line in `_select` that turns keep into a slot count reads `self._keep_at(nbody + nsink)` | 1 changed |
+| `_keep_at` appended to the class: three anchors at 4k/8k/16k, linear in log2(n), clamped | +7 |
 
-`notes/f8_check.py` proves the shape of it without a model or assets: all 1771 lines of #758's source appear in the
-candidate in the same order, the two renamed methods are byte-identical to #758's (`inspect.getsource`), the class
-carries all seven members, and with `KVH_NOTES=0` `compress()` hands `_compress_plain()` **the same cache object**
-(no copy, no edit) while `_select()` with no window returns exactly `_select_plain()`'s mask at keep .20 and .16, and
-forces the window when one is set. `notes/f8_control.py` is the byte-identity test on a real prefill; it needs #758's
-assets.pt and is the first thing to run when that file lands.
+10 changed lines (9 added, 1 removed), block 7. `notes/f8_check.py --notes 0` -> CHECK OK: all 1770 lines of #758's
+source appear in the candidate in the same order, `_select` differs by exactly that one line, `decompress` never
+reads the rule, and with the constant rule `0.2,0.2,0.2` the slot count and the mask are **identical to #758 at every
+n from 512 to 32768** (512/1024/2048/4096/6144/8192/12288/16384/20480/32768). With `0.2,0.18,0.14` the slot count is
+the interpolated keep's count at every n (e.g. 16k: 19656 -> 13759) and the forced tail is still kept.
 
-**4. One command per candidate.**
+**4. Where keep is used, and what it does not touch.** Scanning the baked #758 source, `self.keep` is read in exactly
+one place, `_select`'s budget line (the `__init__` assignment is the only other mention). Everything else that could
+have hidden a keep assumption does not: `nsink = min(SINK, n)` (a token count), `ntail = min(TAIL, nbody)` and the
+`+inf` forcing of the last ntail slots, the slot floor `max(round(keep*total), L*H*ntail)`, the group bins from `var`
+and the steps, `pack_mask(..., nbody)`, and `decompress`, which never reads keep (the mask, steps and mu/s are all in
+the object -- so the decoder is keep-agnostic even if it runs in a second process with a different environment).
 
-    python notes/f8_build.py --keep .20 --notes 0   --out out/f8_k20_n0
+The context-predictor tables do **not** assume keep .20 structurally: `PredState(nbody, pred)` allocates
+`[nbody, cols+1]`, i.e. indexed by *body token position*, and its features are the previous layers' decoded
+coefficients at the same position behind a `present` mask, so dropped positions are simply absent; `pred["weights"]`
+is per (layer, kind), `pred["cols"]` come from `var` and the step, and `boundaries` are the 50 symbol groups, not
+rows. They were *fitted* at keep .20, so at other keeps the prediction is a slightly mismatched statistic: coding
+efficiency moves, correctness does not -- the same situation Ivan's .19 and #869's .16 already ship with this assets
+file. One real constraint: with `unit=layer` the per-layer slot count would differ by layer and the temporal
+predictor's cross-layer position alignment would break. 758 is `unit=head` (the unit is stored in assets.pt) and
+under unit=head every layer keeps the same number of slots at any keep, so the rule is safe there -- and only there.
+
+**5. Notes (F2), still available.** `--notes N` lifts F2's mechanism out of their file by name (read only, never
+written), rewrites `super()._select(`/`super().compress(`/`v10.*`/`DynamicCache()` for the single file, and appends
+it: 163 added / 2 removed lines. `notes/f8_check.py --notes 256` -> CHECK OK (all 1771 lines intact, the two renamed
+methods byte-identical to #758's, the class carries all seven members, `KVH_NOTES=0` hands `_compress_plain()` the
+same cache object). keep-rule and notes are deliberately not wired together: F2's `_select` override reads
+`self.keep` and would bypass the rule, and the notes arm is not being submitted.
+
+**6. One command per candidate.**
+
+    python notes/f8_build.py --keep .20 --keep-rule 0.2,0.18,0.14 --out out/f8_len_demo
     python notes/f8_build.py --keep .20 --notes 256 --out out/f8_k20_n256 --assets /path/to/758/assets.pt
 
-It prints the 758 sha check, the candidate sha, the diff against #758's source and, with `--assets`, whether the
-assets file is #758's. Three builds at F2 `930823d`: `.20/N=0` `7385532470df...`, `.20/N=256` `d3d46486530d...`,
-`.16/N=256` `5b42161fb207...`, each 165-167 changed lines against #758 (at .16 one extra line changes, the keep
-literal -- the same single line Ivan's .19 build differs by).
+It prints the 758 sha check, the candidate sha, the diff against #758's source, and (with `--assets`) whether the
+assets file is #758's. Builds so far: `out/f8_len_demo/compress.py` `763a5bcf5aec...` (keep rule), `.20/N=0` without
+the rule `7385532470df...`, `.20/N=256` `d3d46486530d...`, `.16/N=256` `5b42161fb207...`.
+
+**7. Still blocked on assets.pt:** the byte identity of the coded object, for the keep-rule build at two lengths
+(`--length 4096` and `--length 16384`, so the clamp and the interior are both covered) and for the notes build at
+N=0. `notes/f8_control.py --a <758>/compress.py --b <candidate>/compress.py` is ready.

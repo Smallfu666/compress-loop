@@ -37,6 +37,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", default=".20")
     ap.add_argument("--notes", type=int, default=0)
+    ap.add_argument("--keep-rule", default="", help="three keeps for 4k,8k,16k: linear in log2(n), clamped "
+                                                    "(e.g. 0.2,0.18,0.14); no notes code is added")
     ap.add_argument("--streams", type=int, default=4)
     ap.add_argument("--f2", default=F2_DEFAULT)
     ap.add_argument("--assets", default="", help="758's assets.pt (sha 190b6691...); copied next to compress.py")
@@ -56,14 +58,16 @@ def main():
     if got != P.SOURCE_758:
         raise SystemExit("the c29 rebuild is not #758; refusing to build a candidate on it")
 
-    text, info = P.build(WT, a.tmp, a.keep, a.notes, a.streams, a.f2, f2_commit(a.f2), a.assets or None)
+    text, info = P.build(WT, a.tmp, a.keep, a.notes, a.streams, a.f2 if a.notes else None,
+                         f2_commit(a.f2) if a.notes else "", a.assets or None, a.keep_rule or None)
     n, diff = P.diff_lines(ref, text)
     p = P.write_candidate(a.out, text, info, a.assets or None)
-    print(f"wrote {p} sha256={info['sha256']} bytes={info['bytes']} keep={info['keep']} notes={info['notes']} "
-          f"streams={info['streams']}")
+    print(f"wrote {p} sha256={info['sha256']} bytes={info['bytes']} keep={info['keep']} "
+          f"keep_rule={info['keep_rule'] or '-'} notes={info['notes']} streams={info['streams']}")
     print(f"diff vs 758 source: {n} changed lines ({sum(1 for x in diff if x[0] == '+' and not x.startswith('+++'))} "
           f"added, {sum(1 for x in diff if x[0] == '-' and not x.startswith('---'))} removed); "
-          f"note block {info['block_lines']} lines; f2 {os.path.basename(a.f2)}@{info['f2_commit']}")
+          f"patch block {info['block_lines']} lines; f2 "
+          f"{(os.path.basename(a.f2) + '@' + info['f2_commit']) if info['notes'] else '-'}")
     if a.assets:
         print(f"assets.pt sha256={info['assets_sha256']} bytes={info['assets_bytes']} "
               f"matches_758={info['assets_matches_758']}")
