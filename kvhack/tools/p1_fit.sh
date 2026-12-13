@@ -21,7 +21,7 @@ PY
 
 echo "== fit =="
 python kvhack/tools/p1_fit.py fit --assets "$KEEP/assets.pt" --maxtok 8192 --rk 1024 --rv 512 \
-  --out "$KEEP/an.json" > "$KEEP/fit.log" 2>&1
+  --out "$KEEP/an.json" --min-free 22 > "$KEEP/fit.log" 2>&1
 rc=$?
 echo "FIT rc=$rc $(date +%H:%M:%S)"
 tail -6 "$KEEP/fit.log"
@@ -29,7 +29,7 @@ tail -6 "$KEEP/fit.log"
 
 echo "== an =="
 python kvhack/tools/p1_fit.py an --assets "$KEEP/assets.pt" --maxtok 8192 --rk 1024 --rv 512 \
-  --out "$KEEP/an.json" --targets 983 > "$KEEP/an.log" 2>&1
+  --out "$KEEP/an.json" --targets 983 --min-free 12 > "$KEEP/an.log" 2>&1
 rc=$?
 echo "AN rc=$rc $(date +%H:%M:%S)"
 tail -12 "$KEEP/an.log"

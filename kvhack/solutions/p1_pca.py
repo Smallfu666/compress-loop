@@ -99,15 +99,19 @@ def dequant(mat):
 
 class KVCompressor:
     def __init__(self, model, tokenizer):
-        path = os.environ.get("KVH_PCA_ASSETS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt"))
+        path = os.environ.get("KVH_PCA_ASSETS", "")
+        if not path:  # the judge loads this file by path, next to assets.pt
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
         a = torch.load(path, map_location="cpu", weights_only=True)
         self.blocks = [list(b) for b in a["blocks"]]
         self.rk = int(os.environ.get("KVH_PCA_RK", "1024"))
         self.rv = int(os.environ.get("KVH_PCA_RV", "512"))
         f = float(os.environ.get("KVH_PCA_F", "1.0"))
-        self.fk = float(os.environ.get("KVH_PCA_FK", f))
-        self.fv = float(os.environ.get("KVH_PCA_FV", f))
-        self.log = os.environ.get("KVH_PCA_LOG")
+        fk = os.environ.get("KVH_PCA_FK", "")
+        fv = os.environ.get("KVH_PCA_FV", "")
+        self.fk = float(fk) if fk else f
+        self.fv = float(fv) if fv else f
+        self.log = os.environ.get("KVH_PCA_LOG", "") or None
         self.mats = []  # per (block, kind): off [D], scale [D], U [D, r] fp32
         for b in range(len(self.blocks)):
             for j in (0, 1):
@@ -142,20 +146,21 @@ class KVCompressor:
                 M = mats[m]
                 step = self.fk if j == 0 else self.fv
                 X = block_matrix([(K[:, :, 1:], V[:, :, 1:]) for K, V in kv], layers, j, cos[1:], sin[1:])
-                Z = (X - M["off"]) / M["scale"]
-                c = Z @ M["U"]
+                raw = X.clone() if self.log else None  # diagnostics only; the coded path keeps one buffer
+                X.sub_(M["off"]).div_(M["scale"])
+                c = X @ M["U"]
                 q = torch.round(c / step).to(torch.int32)
                 if self.log:
                     zh = (q.float() * step) @ M["U"].T
                     xh = zh * M["scale"] + M["off"]
                     diag["mats"].append({
-                        "rel_raw": float((X - xh).pow(2).sum().sqrt() / X.pow(2).sum().sqrt()),
-                        "rel_norm": float((Z - zh).pow(2).sum().sqrt() / Z.pow(2).sum().sqrt()),
-                        "rel_trunc": float((Z - c @ M["U"].T).pow(2).sum().sqrt() / Z.pow(2).sum().sqrt()),
+                        "rel_raw": float((raw - xh).pow(2).sum().sqrt() / raw.pow(2).sum().sqrt()),
+                        "rel_norm": float((X - zh).pow(2).sum().sqrt() / X.pow(2).sum().sqrt()),
+                        "rel_trunc": float((X - c @ M["U"].T).pow(2).sum().sqrt() / X.pow(2).sum().sqrt()),
                         "bits": entropy_bits(q)})
                     ent += diag["mats"][-1]["bits"]
-                    del zh, xh
-                del X, Z, c
+                    del zh, xh, raw
+                del X, c
                 md = _modes(q)
                 s1, s2, g = _streams(md, n1, m)
                 hi = torch.div(q[:, s2], 1 << LO_BITS, rounding_mode="floor")

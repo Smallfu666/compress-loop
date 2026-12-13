@@ -107,80 +107,90 @@ def quantise(u):
 
 
 @torch.no_grad()
-def fit(a, docs, tok, model):
+def accumulate(a, docs, model):
+    """One (block, kind) at a time, X in 2048-token chunks: the covariance is 1.36 GiB on top of the model."""
     torch.backends.cuda.matmul.allow_tf32 = False
     stats = {}
     for b, layers in enumerate(BLOCKS):
-        S = [None, None]
-        sm = [None, None]
-        shift = [None, None]
-        scale = [None, None]
-        cnt = 0
-        t0 = time.time()
-        for i, (src, idx, ids) in enumerate(docs):
-            ids = ids.cuda()
-            n = ids.shape[1]
-            kv = prefill(model, ids)
-            cos, sin = P.rope_cos_sin(n, 128, ids.device)
-            for j in (0, 1):
-                X = P.block_matrix(kv, layers, j, cos, sin)[SKIP:]
-                if shift[j] is None:
-                    mu = X.mean(0)
-                    rms = (X - mu).view(X.shape[0], -1, 128).pow(2).mean((0, 2)).sqrt().clamp_min(1e-4)
-                    shift[j], scale[j] = mu, rms.repeat_interleave(128)
-                    D = X.shape[1]
-                    S[j] = torch.zeros(D, D, dtype=torch.float32, device="cuda")
-                    sm[j] = torch.zeros(D, dtype=torch.float64, device="cuda")
-                Z = (X - shift[j]) / scale[j]
-                del X
-                for lo in range(0, Z.shape[0], 2048):
-                    z = Z[lo:lo + 2048]
-                    S[j].addmm_(z.T, z)
-                sm[j] += Z.double().sum(0)
-                del Z
-            cnt += n - SKIP
-            del kv
-            if i % 5 == 0:
-                print(f"block {b} doc {i}/{len(docs)} {src}:{idx} n={n} tokens={cnt} {time.time() - t0:.0f}s", flush=True)
         for j in (0, 1):
-            stats[(b, j)] = dict(S=S[j].cpu(), sm=sm[j].cpu(), shift=shift[j].cpu(), scale=scale[j].cpu(), cnt=cnt)
-        del S, sm
-        torch.cuda.empty_cache()
-        print(f"block {b} done tokens={cnt} {time.time() - t0:.0f}s", flush=True)
+            shift = scale = S = sm = None
+            cnt = 0
+            t0 = time.time()
+            for i, (src, idx, ids) in enumerate(docs):
+                ids = ids.cuda()
+                n = ids.shape[1]
+                kv = prefill(model, ids)
+                cos, sin = P.rope_cos_sin(n, 128, ids.device)
+                if shift is None:  # the first document fixes the shift / rms, as in the original fit
+                    s1 = torch.zeros(18 * 8 * 128, dtype=torch.float64, device="cuda")
+                    s2 = torch.zeros_like(s1)
+                    for lo in range(SKIP, n, 2048):
+                        hi = min(n, lo + 2048)
+                        X = P.block_matrix([(K[:, :, lo:hi], V[:, :, lo:hi]) for K, V in kv], layers, j,
+                                           cos[lo:hi], sin[lo:hi]).double()
+                        s1 += X.sum(0)
+                        s2 += X.pow(2).sum(0)
+                        cnt += hi - lo
+                        del X
+                    mu = s1 / cnt
+                    rms = (s2 / cnt - mu.pow(2)).clamp_min(1e-8).view(-1, 128).mean(1).sqrt().clamp_min(1e-4)
+                    shift, scale = mu.float(), rms.repeat_interleave(128).float()
+                    S = torch.zeros(shift.numel(), shift.numel(), dtype=torch.float32, device="cuda")
+                    sm = torch.zeros(shift.numel(), dtype=torch.float64, device="cuda")
+                    cnt = 0
+                    del s1, s2, mu, rms
+                for lo in range(SKIP, n, 2048):
+                    hi = min(n, lo + 2048)
+                    X = P.block_matrix([(K[:, :, lo:hi], V[:, :, lo:hi]) for K, V in kv], layers, j,
+                                       cos[lo:hi], sin[lo:hi])
+                    X.sub_(shift).div_(scale)
+                    S.addmm_(X.T, X)
+                    sm += X.double().sum(0)
+                    cnt += hi - lo
+                    del X
+                del kv
+                if i % 10 == 0:
+                    print(f"b{b} {'KV'[j]} doc {i}/{len(docs)} {src}:{idx} n={n} tokens={cnt} {time.time() - t0:.0f}s",
+                          flush=True)
+            m = (sm / cnt).float()
+            C = (S.cuda() / cnt) - torch.outer(m.cuda(), m.cuda())
+            C = (C + C.T) / 2
+            stats[(b, j)] = {"C": C.cpu(), "m": m.cpu(), "shift": shift.cpu(), "scale": scale.cpu(), "cnt": cnt}
+            del S, sm, C, m
+            torch.cuda.empty_cache()
+            print(f"b{b} {'KV'[j]} accumulated {cnt} tokens {time.time() - t0:.0f}s", flush=True)
+    return stats
+
+
+@torch.no_grad()
+def basis(a, stats):
+    """eigh with the model off the card: the input, the eigenvector matrix and the workspace are 4 GiB together."""
     mats = []
-    ranks = [a.rk, a.rv, a.rk, a.rv]
-    for b in range(len(BLOCKS)):
+    for b, layers in enumerate(BLOCKS):
         for j in (0, 1):
             st = stats[(b, j)]
-            n = st["cnt"]
-            m = (st["sm"] / n).float()
-            C = (st["S"].cuda() / n) - torch.outer(m.cuda(), m.cuda())
-            C = (C + C.T) / 2
-            t0 = time.time()
+            t1 = time.time()
+            C = st["C"].cuda()
             lam, U = torch.linalg.eigh(C)
-            lam, U = lam.flip(0), U.flip(1)
+            lam, U = lam.flip(0), lam.flip(1)
             del C
             ev = lam.clamp_min(0)
             tot = float(ev.sum())
             cum = (ev.cumsum(0) / tot).cpu()
-            print(f"eigh b{b} {'KV'[j]} {time.time() - t0:.0f}s  trace/D={tot / lam.numel():.3f}  energy@r "
+            print(f"eigh b{b} {'KV'[j]} {time.time() - t1:.0f}s trace/D={tot / lam.numel():.3f} energy@r "
                   + " ".join(f"{r}:{float(cum[r - 1]):.4f}" for r in (64, 128, 256, 512, 768, 1024, 1536, 2048)),
                   flush=True)
-            off = st["shift"] + st["scale"] * m
-            r = min(ranks[2 * b + j], U.shape[1])
-            q, s = quantise(U[:, :r].float().cpu())
-            rel = float((q.float() * s[None, :] - U[:, :r].float().cpu()).pow(2).sum().sqrt()
-                        / U[:, :r].float().cpu().pow(2).sum().sqrt())
+            off = st["shift"] + st["scale"] * st["m"]
+            r = min([a.rk, a.rv, a.rk, a.rv][2 * b + j], U.shape[1])
+            Uc = U[:, :r].float().cpu()
+            q, sc = quantise(Uc)
+            rel = float((q.float() * sc[None, :] - Uc).pow(2).sum().sqrt() / Uc.pow(2).sum().sqrt())
             print(f"basis b{b} {'KV'[j]} r={r} int8 rel err {rel:.2e}", flush=True)
-            mats.append({"off": off.float(), "scale": st["scale"].float(), "Uq": q, "Us": s,
+            mats.append({"off": off.float(), "scale": st["scale"].float(), "Uq": q, "Us": sc,
                          "lam": lam.float().cpu()})
-            del U, lam
+            del U, Uc, lam
             torch.cuda.empty_cache()
-    obj = {"blocks": BLOCKS, "mats": mats, "skip": SKIP, "maxtok": a.maxtok, "rk": a.rk, "rv": a.rv,
-           "model_revision": REV, "sources": [s[0] for s in SOURCES],
-           "docs": [f"{s}:{i}" for s, i, _ in docs], "tokens": stats[(0, 0)]["cnt"]}
-    torch.save(obj, a.assets)
-    print("saved", a.assets, os.path.getsize(a.assets), "B", flush=True)
+    return mats
 
 
 @torch.no_grad()
@@ -264,7 +274,13 @@ def main():
     ap.add_argument("--rv", type=int, default=512)
     ap.add_argument("--out", default="p1_an.json")
     ap.add_argument("--targets", default="983")
+    ap.add_argument("--min-free", type=float, default=22.0, help="GiB that must be free before loading the model")
     a = ap.parse_args()
+    free, total = torch.cuda.mem_get_info()
+    print(f"gpu free {free / 2**30:.1f} of {total / 2**30:.1f} GiB", flush=True)
+    if free < a.min_free * 2**30:  # a co-tenant on the same card leaves too little; fail in seconds, not at minute 15
+        print(f"GATE_GPU_BUSY free={free / 2**30:.1f} GiB want {a.min_free} GiB", flush=True)
+        raise SystemExit(3)
     tok, model = load_model()
     docs = documents(tok, a.maxtok)
     held = [d for d in docs if any(d[0] == s[0].split("/")[-1] and d[1] >= s[4] - HOLD for s in SOURCES)]
@@ -272,7 +288,16 @@ def main():
     assert held and fit_docs, "held-out / fit split is empty"
     print(f"fit {len(fit_docs)} documents, held out {[h[0] + ':' + str(h[1]) for h in held]}", flush=True)
     if a.mode == "fit":
-        fit(a, fit_docs, tok, model)
+        stats = accumulate(a, fit_docs, model)
+        model.to("cpu")  # free the card before eigh
+        torch.cuda.empty_cache()
+        mats = basis(a, stats)
+        del model
+        obj = {"blocks": BLOCKS, "mats": mats, "skip": SKIP, "maxtok": a.maxtok, "rk": a.rk, "rv": a.rv,
+               "model_revision": REV, "sources": [s[0] for s in SOURCES],
+               "docs": [f"{s}:{i}" for s, i, _ in fit_docs], "tokens": stats[(0, 0)]["cnt"]}
+        torch.save(obj, a.assets)
+        print("saved", a.assets, os.path.getsize(a.assets), "B", flush=True)
     else:
         analyse(a, held, tok, model)
 
