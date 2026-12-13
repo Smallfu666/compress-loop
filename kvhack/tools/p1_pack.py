@@ -63,17 +63,32 @@ def main():
         head, rest = text.split("# -- refcheck diagnostic (stripped when packing) --", 1)
         text = head + rest.split("# -- end refcheck --", 1)[1]
     text = pack_v10.inline_codec(text, open(CODEC).read())
+    # S2's guard: inline its body the same way the rANS coder is inlined, so the packed file imports nothing extra
+    mask_src = os.path.join(HERE, "..", "solutions", "r4s2_mask.py")
+    guard = ("try:  # S2's content guard: needle payloads win the top-level budget\n"
+             "    from r4s2_mask import content_mask\n"
+             "except ImportError:\n"
+             "    content_mask = None\n")
+    if guard in text and os.path.exists(mask_src):
+        text = text.replace(guard, pack_v10.codec_body(open(mask_src).read()))
+        if "re.compile" in text and "import re" not in text:
+            text = text.replace("import os\n", "import os\nimport re\n", 1)
+    for line in ('sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n',):
+        if line in text:
+            text = text.replace(line, "", 1)
     text = pack_v10.drop_unused(text)
     if "sys.path" in text:
         raise SystemExit("a sys.path change is left in compress.py")
     reads = set(re.findall(r'os\.environ\.get\("(KVH_\w+)"', text))
     allowed = {"KVH_PCA_ASSETS", "KVH_PCA_RK", "KVH_PCA_RV", "KVH_PCA_F", "KVH_PCA_TARGET", "KVH_PCA_FK",
                "KVH_PCA_FV", "KVH_H_MODE", "KVH_H_Q", "KVH_H_RK_LO", "KVH_H_RV_LO", "KVH_H_F_LO",
-               "KVH_H_MIN_TOP", "KVH_H_TAIL", "KVH_H_UNIFORM_BELOW", "KVH_H_DIAG", "KVH_H_REF"}
+               "KVH_H_MIN_TOP", "KVH_H_TAIL", "KVH_H_UNIFORM_BELOW", "KVH_H_DIAG", "KVH_H_REF",
+               "KVH_H_F_SHORT", "KVH_H_PROTECT"}
     if reads - allowed:
         raise SystemExit(f"unexpected environment reads in compress.py: {sorted(reads)}")
     if vals:
         raise SystemExit(f"this packer takes no KVH_* pairs (the file reads them at run time): {sorted(vals)}")
+    pack_v10.ALLOWED.add("re")  # the inlined content guard uses it; stdlib, always present
     mods = pack_v10.check_imports(text, replay=True)
     out = os.path.join(a.out_dir, "compress.py")
     with open(out, "w") as f:

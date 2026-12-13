@@ -49,7 +49,8 @@ RV_LO = 64
 F_LO = 6.0
 MIN_TOP = 0     # floor on the number of top-level body tokens (a short item cannot live on 900 rows)
 TAIL = 0        # last positions forced into the top level, as v10's tail window
-UNIFORM_BELOW = 0  # short items go straight to the uniform C7 rate: a coarse tail hurts them far more
+UNIFORM_BELOW = 0  # short items go straight to the uniform rate: a coarse tail hurts them far more
+F_SHORT = 0.0      # step for those short items (0 = the top-level step)
 
 THETA = 1_000_000.0
 GSTRIDE = 2048
@@ -173,6 +174,7 @@ class KVCompressor:
         self.min_top = int(os.environ.get("KVH_H_MIN_TOP", "") or MIN_TOP)
         self.tail = int(os.environ.get("KVH_H_TAIL", "") or TAIL)
         self.uniform_below = int(os.environ.get("KVH_H_UNIFORM_BELOW", "") or UNIFORM_BELOW)
+        self.f_short = float(os.environ.get("KVH_H_F_SHORT", "") or F_SHORT)
         if self.mode not in ("drop", "tier", "drop_ref", "refcheck"):
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
         self.w = a.get("w")
@@ -247,7 +249,8 @@ class KVCompressor:
         S = self._scores(kv)  # [layers, heads, n]
         body = torch.arange(1, n, device=dev)
         nbody = max(int(body.numel()), 1)
-        q = 1.0 if (self.uniform_below and n <= self.uniform_below) else self.q
+        short = bool(self.uniform_below and n <= self.uniform_below)
+        q = 1.0 if short else self.q
         m = min(nbody, max(1, int(round(q * nbody)), self.min_top))
         if self.mode in ("drop_ref", "refcheck"):
             # ref20's own mask at the same keep fraction: count how many (layer, token) pairs a token wins
@@ -301,7 +304,8 @@ class KVCompressor:
         if self.mode in ("drop", "drop_ref", "refcheck"):
             rows = [keep.nonzero().squeeze(1)]
             ranks = [[self.rk, self.rv, self.rk, self.rv]]
-            steps = [[self.fk, self.fv]]
+            fs = self.f_short if (short and self.f_short) else None
+            steps = [[fs or self.fk, fs or self.fv]]
         else:
             rest = torch.ones(n, dtype=torch.bool, device=dev)
             rest[0] = False
@@ -309,7 +313,8 @@ class KVCompressor:
             rows = [keep.nonzero().squeeze(1), rest.nonzero().squeeze(1)]
             ranks = [[self.rk, self.rv, self.rk, self.rv],
                      [self.rk_lo, self.rv_lo, self.rk_lo, self.rv_lo]]
-            steps = [[self.fk, self.fv], [self.f_lo, self.f_lo]]
+            fs = self.f_short if (short and self.f_short) else None
+            steps = [[fs or self.fk, fs or self.fv], [self.f_lo, self.f_lo]]
         extra = {"keep": _pack_bits(keep)}
         syms, grps, modes = [], [], []
         for t, rr in enumerate(rows):
