@@ -157,6 +157,7 @@ def pack():
 
 
 def run(rows, budget_s, assets, n_items):
+    import statistics
     import torch
     sys.path.insert(0, KVH)
     import harness
@@ -257,6 +258,7 @@ def run(rows, budget_s, assets, n_items):
     per_cell = {n: 0.0 for n, _ in CELLS}
     done = 0
     cap = n_items
+    times = []
     t_loop = time.time()
     try:
         for idx, item in enumerate(rows[:n_items]):
@@ -297,11 +299,15 @@ def run(rows, budget_s, assets, n_items):
                 " ".join(f"{nm}={acc[nm][-1]['score']:.1f}/{acc[nm][-1]['orig'] / acc[nm][-1]['nbytes']:.0f}x"
                          for nm, _ in CELLS))
             if done == 1:
-                # Size the run from the first item instead of hoping: the cap keeps the job inside its SU budget
-                # even if the codec is slower than the identity-priced estimate.
-                per_item = time.time() - ti
-                cap = min(n_items, max(1, int(1 + (budget_s - per_item) / max(per_item, 1e-6))))
-                log(f"first item {per_item:.1f}s -> cap {cap} items (budget {budget_s:.0f}s)")
+                log(f"first item {time.time() - ti:.1f}s (not used alone: the first item pays warmup and is often "
+                    f"the largest)")
+            times.append(time.time() - ti)
+            if len(times) >= 3:
+                # Size the rest from the median of what the loop has actually cost, so one slow first item does not
+                # throw away half the item set, and the job still stops inside its SU budget.
+                per_item = statistics.median(times)
+                cap = min(n_items, done + int(max(0.0, budget_s - sum(times)) / max(per_item, 1e-6)))
+                log(f"median {per_item:.1f}s/item -> cap {cap} items (budget {budget_s:.0f}s, loop {el:.0f}s)")
             if el > budget_s or done >= cap:
                 log(f"stopping after {done} items in lockstep (budget {budget_s:.0f}s, cap {cap})")
                 break
@@ -331,20 +337,28 @@ def run(rows, budget_s, assets, n_items):
     return out
 
 
-def summary():
+def summary(dirs=None):
     cells_dir = os.path.join(OUT, "ctrl_cells")
     got = {}
-    for name, _ in CELLS:
-        p = os.path.join(cells_dir, f"{name}.jsonl")
-        if os.path.exists(p):
-            got[name] = [json.loads(x) for x in open(p) if x.strip()]
+    for d in (dirs or [cells_dir]):
+        for name, _ in CELLS:
+            p = os.path.join(d, f"{name}.jsonl")
+            if os.path.exists(p):
+                got.setdefault(name, []).extend(json.loads(x) for x in open(p) if x.strip())
     if not got:
         raise SystemExit("no cells")
+    for name in got:
+        seen, uniq = set(), []
+        for r in got[name]:
+            if r["id"] not in seen:
+                seen.add(r["id"])
+                uniq.append(r)
+        got[name] = uniq
     common = set.intersection(*[{r["id"] for r in v} for v in got.values()])
     order = [r["id"] for r in got[CELLS[0][0]]]
     ids = [i for i in order if i in common]
     n = len(ids)
-    log(f"analyse on {n} items across {len(got)} arms")
+    log(f"analyse on {n} items across {len(got)} arms from {len(dirs or [cells_dir])} cell dir(s)")
 
     table, base_sum = {}, None
     for name, kind in CELLS:
@@ -406,11 +420,20 @@ def summary():
         arms=table, verdict=verdict,
     )
     t = os.path.join(OUT, "ctrl_timing.json")
-    if os.path.exists(t):
-        report["run"] = json.load(open(t))
+    runs = [json.load(open(t))] if os.path.exists(t) else []
+    for d in (dirs or []):
+        t2 = os.path.join(os.path.dirname(d.rstrip("/")), "ctrl_timing.json")
+        if os.path.exists(t2):
+            runs.append(json.load(open(t2)))
+    if runs:
+        report["runs"] = runs
+        report["spend"] = dict(gpu_s=round(sum(r.get("gpu_s", 0) for r in runs), 1),
+                               su=round(sum(r.get("su", 0) for r in runs), 2),
+                               note="one GPU, H200 at 60 SU per GPU-hour: SU = gpu_s / 60")
     with open(os.path.join(OUT, "ctrl_report.json"), "w") as f:
         json.dump(report, f, indent=1)
-    print(json.dumps(dict(arms=table, verdict=verdict, run=report.get("run")), indent=1))
+    print(json.dumps(dict(arms=table, verdict=verdict, runs=report.get("runs"), spend=report.get("spend")),
+                     indent=1))
     return 0
 
 
@@ -419,15 +442,26 @@ def main():
     ap.add_argument("--step", default="all", choices=("all", "selftest", "data", "run", "summary"))
     ap.add_argument("--items", type=int, default=26)
     ap.add_argument("--budget-s", type=float, default=420.0)
+    ap.add_argument("--ids", default="", help="comma-separated item ids: a top-up over the items an earlier job "
+                                             "did not reach")
+    ap.add_argument("--cells", default="", help="extra cell directories for --step summary, colon-separated")
     a = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
     if a.step == "summary":
-        return summary()
+        return summary([d for d in a.cells.split(":") if d] or None)
     rc = selftest()
     if rc != 0 or a.step == "selftest":
         return rc
     d = data()
     rows, _ = items(d)
+    if a.ids:
+        want = [x for x in a.ids.split(",") if x]
+        have = {r["id"] for r in rows}
+        missing = [x for x in want if x not in have]
+        assert not missing, f"not committed s16 items: {missing}"
+        rows = [r for r in rows if r["id"] in set(want)]
+        assert len(rows) == len(want), (len(rows), len(want))
+        log(f"running only {len(rows)} requested items")
     if a.step == "data":
         return 0
     assets = pack()
