@@ -3,6 +3,8 @@
     python notes/p42/check.py    (from the kvhack directory)
 """
 import io
+import subprocess
+import tempfile
 from pathlib import Path
 import sys
 
@@ -102,6 +104,7 @@ def verify(k, v, u, labels, tag):
             close(w @ vp, vg.sum(0), vg.abs().sum(0), where + " V sum")
             t = kg @ ug
             close((w * (kp @ ug)) @ vp, t @ vg, t.abs() @ vg.abs(), where + " projected K times V")
+            close((w * (kp @ ug)) @ kp, t @ kg, t.abs() @ kg.abs(), where + " projected K times K")
 
 
 def check_moments():
@@ -153,7 +156,48 @@ def check_roundtrip():
         print("round trip n", n, "bytes", size, "ratio", round(8192 * n / size, 2), flush=True)
 
 
+def write_fixture(path):
+    gen = torch.Generator(device=DEVICE).manual_seed(4321)
+    n = 4097
+    enc = KVCompressor(None, None)
+    kv = []
+    for layer in range(2):
+        k, v = [torch.randn(1, 8, n, 128, device=DEVICE, generator=gen).bfloat16() for _ in range(2)]
+        q = torch.randn(1, 32, n, 128, device=DEVICE, generator=gen).bfloat16()
+        enc.observe_prefill(layer, None, q, k, v)
+        kv.append((k, v))
+    torch.save(enc.compress(kv, [], {"context_length": n}), path)
+
+
+def read_fixture(path):
+    # Only the archive crosses processes. The independent oracle decodes signed
+    # nibbles arithmetically and expands runs with cumulative endpoints per head.
+    wire = torch.load(path, weights_only=True)
+    result = KVCompressor(None, None).decompress(wire)
+    n, counts, (packed, scale) = wire
+    assert n == 4097 and len(result) == 2
+    q = torch.stack((packed.int() % 16, packed.int() // 16), dim=-1).flatten(-2)
+    q = torch.where(q >= 8, q - 16, q)
+    table = (q * scale.float()).flatten(-2).bfloat16()
+    steps = torch.arange(n, device=DEVICE)
+    for layer, (key, value) in enumerate(result):
+        for head in range(8):
+            ends = counts[layer, head].long().cumsum(0)
+            ordinal = torch.searchsorted(ends, steps, right=True)
+            assert torch.equal(key[0, head], table[layer, 0, head, ordinal])
+            assert torch.equal(value[0, head], table[layer, 1, head, ordinal])
+    print("independent-process archive and all head offsets verified", flush=True)
+
+
 if __name__ == "__main__":
-    check_moments()
-    check_roundtrip()
-    print("v42 moment and round-trip checks passed", flush=True)
+    if len(sys.argv) == 3 and sys.argv[1] == "write":
+        write_fixture(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "read":
+        read_fixture(sys.argv[2])
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ("write", "read"):
+                subprocess.run([sys.executable, __file__, mode, str(Path(tmp) / "wire.pt")], check=True)
+        check_moments()
+        check_roundtrip()
+        print("v42 moment and round-trip checks passed", flush=True)
