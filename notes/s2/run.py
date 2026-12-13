@@ -138,8 +138,14 @@ def main():
     build()
     from transformers import AutoModelForCausalLM, AutoTokenizer
     data = os.environ.get("KVH_DATA", "")
+    if not data:
+        import glob
+        g = sorted(glob.glob(os.path.join(os.environ.get("XDG_CACHE_HOME", ""), "huggingface", "hub",
+                                          "datasets--simonjegou--ruler", "snapshots", "*", "")))
+        data = g[-1].rstrip("/") if g else ""
     if os.environ.get("S2_FAKE_DATA") != "1" and (not data or not os.path.isdir(data)):
         raise SystemExit(f"KVH_DATA={data!r} is not a directory")
+    os.environ["KVH_DATA"] = data
     tok = AutoTokenizer.from_pretrained(MODEL, revision=REV)
     model = AutoModelForCausalLM.from_pretrained(MODEL, revision=REV, dtype=DTYPE, attn_implementation="s2")
     model = model.to(DEV).eval()
