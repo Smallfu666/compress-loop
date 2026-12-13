@@ -61,16 +61,18 @@ def kvh_attention(module, query, key, value, attention_mask, **kw):
             am = full.repeat(1, hq // hk, 1)[:, :, None, :]
         else:
             am = full[:, :, None, None, :].expand(1, hk, hq // hk, 1, full.shape[-1]).reshape(1, hq, 1, full.shape[-1])
-    out = F.scaled_dot_product_attention(query, key, value, attn_mask=am, scale=module.scaling, enable_gqa=True)
+    if os.environ.get("KVH_SDPA") == "math":
+        # Decode attention on the math backend, to measure how much greedy outputs depend on kernels (prefill unchanged).
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        with sdpa_kernel(SDPBackend.MATH):
+            out = F.scaled_dot_product_attention(query, key, value, attn_mask=am, scale=module.scaling, enable_gqa=True)
+    else:
+        out = F.scaled_dot_product_attention(query, key, value, attn_mask=am, scale=module.scaling, enable_gqa=True)
     return out.transpose(1, 2).contiguous(), None
 
 
 # cuDNN attention builds a new plan (nvrtc compile) for every new key length; decode changes it every step.
 torch.backends.cuda.enable_cudnn_sdp(False)
-# KVH_SDPA=math: run every attention on the math backend, to measure how much greedy outputs depend on kernels.
-if os.environ.get("KVH_SDPA") == "math":
-    torch.backends.cuda.enable_flash_sdp(False)
-    torch.backends.cuda.enable_mem_efficient_sdp(False)
 AttentionInterface.register("kvh", kvh_attention)
 AttentionMaskInterface.register("kvh", sdpa_mask)
 
