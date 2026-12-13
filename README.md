@@ -2,6 +2,15 @@
 
 三人自由探索同一個目標：Qwen3-8B KV cache compression。正式題目以 [kvhack/](kvhack/) 為研究入口，舊的 CPU practice judge 暫停使用。
 
+## 最終結果（2026-12-13 比賽結束）
+
+官方唯一過線的版本是 **#1434：120.2740×、P 97.5163**——全位置 PCA，不丟任何 token。
+
+- [最終方法與全部數字](kvhack/notes/final-method.md)
+- [官方成績與交叉驗證](RESULTS.md)
+- 程式：[`solutions/v17_pca_allpos.py`](kvhack/solutions/v17_pca_allpos.py)（#1434）、
+  [`solutions/v18_route.py`](kvhack/solutions/v18_route.py)（整題路由，已量測未送出）
+
 ## 開始研究
 
 ```bash
