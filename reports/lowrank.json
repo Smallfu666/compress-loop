@@ -1,0 +1,142 @@
+{
+ "ticket": "ds-LOWRANK: fixed shared low-rank base over all 36 layers, every position reconstructed (no eviction), one global residual byte budget, target 300x",
+ "worktree": "$HOME/compress-loop-worktrees/ds-latent",
+ "branch": "research/ds-latent",
+ "date": "2026-12-13",
+ "cost": {
+  "gpu": 0,
+  "su": 0,
+  "cpu_wall_s": 1150,
+  "threads": 6,
+  "note": "phase 1 only. Phase 2 (GPU P) was not run, deliberately: the prereg at $HOME/tmp/ds-lr/PREREG.md fixed '>0.12 residual at the 300x budget -> DEAD, no GPU' before any number was produced, and every variant measured 0.22-0.24."
+ },
+ "prereg": {
+  "path": "$HOME/tmp/ds-lr/PREREG.md",
+  "written": "before the first measurement",
+  "thresholds": {"< 0.05": "PROMISING", "0.05-0.12": "UNCLEAR, needs GPU", "> 0.12": "DEAD"},
+  "calibration_it_uses": "E1's own measured residual -> P map in the same coordinates and on the same protocol: 0.2889 -> P 32.37 (RULER r16, 26 items), and 0.1948 -> the basis-only floor of that same arm"
+ },
+ "question": "ilsao's public 174.75x / P 95.50 keeps every position: one shared low-rank sketch per position covering all 36 layers, and a single global byte budget that decides which units get residuals. Is that reachable at 300x (491 B/token) in our coordinates, and does the global residual budget rescue it?",
+ "answer": {
+  "verdict": "DEAD at 300x, and dead as a family, not just as a design",
+  "one_line": "At 491 B/token the best no-eviction low-rank codec we can build leaves 0.23 relative residual, which E1 already priced at P ~32; the target needs ~0.06, and no way of spending the residual budget moves it more than 0.01.",
+  "the_300x_point": {
+   "config": "int8 shared basis rank 910 (asset 64 MiB), 4-bit Z with per-column scale, no residual tier",
+   "bytes_per_token": 491.6,
+   "ratio": 300.0,
+   "rel_resid_self_fit_basis": 0.2363,
+   "rel_resid_e1_shipped_basis": 0.2315,
+   "rel_resid_if_Z_were_free_and_lossless": 0.2244,
+   "e1_measured_P_at_residual_0.2889": 32.37,
+   "expected_P_here": "30-40; the residual is 0.05 better than E1's arm A, which is worth a few points, not sixty"
+  },
+  "why_the_residual_budget_cannot_help": [
+   "The rank-256 residual is NOT sparse over positions: the top 10% of positions hold 0.160-0.184 of it at every rank measured (uniform would be 0.10), the top 1% holds 0.020-0.024, Gini 0.17-0.22. So option (a) 'store the full residual for the worst positions' has nothing to find.",
+   "The rank-256 residual is NOT low-rank: a shared rank-256 basis fitted on the train residual keeps 0.0557 of it. So option (b) 'a rank-32 residual projection for everyone' buys ~0.7%.",
+   "Measured, not argued: giving a rank-256 residual tier at 4 bits to the top 35% of positions costs +44.8 B/token and moves the residual 0.2363 -> 0.2291. Option (c) is the same measurement with the sign reversed.",
+   "What the tier buys per byte is about what more base rank buys per byte, which is the real finding: at this budget every byte is worth ~1e-4 of relative residual, so the budget cannot reach the target from here at any allocation."
+  ],
+  "how_much_budget_the_target_needs": {
+   "target_residual": 0.06,
+   "why_0.06": "#40's per-item oracle basis at rank 1400 reached 0.0566, and that scored RULER 92.8 / LB 62.9 / MRCR 63.5 at 6x, i.e. board 82.7 = 0.66*92.8 + 0.20*62.9 + 0.14*63.5. That is the only reconstruction quality we have ever seen at P >= 80.",
+   "method": "linear extrapolation between two measured points of the same codec family (rank 910 4-bit at 491.6 B/token -> 0.2363; rank 2048 4-bit at 1061.1 B/token -> 0.1828), slope 9.4e-5 residual per B/token",
+   "budget_needed_B_per_token": 2400,
+   "budget_needed_ratio": 62,
+   "reading": "a no-eviction global low-rank base reaches P ~80 at roughly 60x, not at 300x. The 300x entries on the leaderboard are not this mechanism."
+  }
+ },
+ "measurements": {
+  "data": {
+   "capture": "$HOME/tmp/compress-hackathon-prep/kv1211/autocache-search/captured/generic16k.pt",
+   "provenance": "public WikiText calibration capture, NOT held out (manifest: not_held_out: true). Every number here is a floor on residual, never a quality claim.",
+   "split": "body positions only (4 sinks excluded), 16380 tokens: first half (8188) fits, second half (8192) measures",
+   "coordinates": "solutions/e1.py `_std`: K de-RoPE'd, per-head mean removed, one scalar RMS per (layer,kind), heads and kinds joined into one 73728-wide row"
+  },
+  "validation_that_the_pipeline_is_the_deployed_one": {
+   "e1_shipped_basis_r1400_8bit_measured_here": 0.1949,
+   "e1_measured_on_gpu_2026_12_12": 0.1948,
+   "e1_shipped_basis_r1400_2bit_measured_here": 0.2892,
+   "e1_measured_on_gpu_2026_12_12_b": 0.2889,
+   "note": "the same basis bytes, the same unpack path, the same quantiser arithmetic, reproducing a GPU measurement to 4 decimals; this is why the CPU numbers below are allowed to price P"
+  },
+  "test_rho_kept_energy_fraction_e1_shipped_public_basis": {
+   "rank_256": 0.6469, "rank_512": 0.7238, "rank_700": 0.7533, "rank_910": 0.7759,
+   "rank_1024": 0.7851, "rank_1400": 0.8054
+  },
+  "test_rho_self_fit_basis_rank_2048": {
+   "rank_128": 0.5767, "rank_256": 0.656, "rank_384": 0.6983, "rank_512": 0.725, "rank_640": 0.7439,
+   "rank_768": 0.7583, "rank_910": 0.771, "rank_982": 0.7765, "rank_1024": 0.7795, "rank_1200": 0.7905,
+   "rank_1400": 0.8008, "rank_1536": 0.8068, "rank_1820": 0.8177, "rank_1964": 0.8224, "rank_2048": 0.825
+  },
+  "fit_overfit_gap": {
+   "train_rho_rank_982": 0.9309, "test_rho_rank_982": 0.7765,
+   "train_rho_rank_1400": 0.966, "test_rho_rank_1400": 0.8008,
+   "note": "the gap is cross-corpus (WikiText train half vs WikiText test half of the same document is still a different document), not fit size: fitting on 4096 instead of 8188 train tokens gave train rho 0.9341 and test 0.7177 at rank 982"
+  },
+  "residual_concentration_self_fit": {
+   "r256": {"top1%": 0.0197, "top2%": 0.0375, "top5%": 0.0864, "top10%": 0.1597, "top20%": 0.2911, "top35%": 0.4649, "gini": 0.1694},
+   "r512": {"top1%": 0.0207, "top2%": 0.0394, "top5%": 0.0904, "top10%": 0.1663, "top20%": 0.3002, "top35%": 0.4747, "gini": 0.1814},
+   "r982": {"top1%": 0.0222, "top2%": 0.042, "top5%": 0.0956, "top10%": 0.1746, "top20%": 0.3115, "top35%": 0.4868, "gini": 0.1973},
+   "r1400": {"top1%": 0.023, "top2%": 0.0435, "top5%": 0.0987, "top10%": 0.1794, "top20%": 0.3182, "top35%": 0.4936, "gini": 0.2062},
+   "r1964": {"top1%": 0.0239, "top2%": 0.0451, "top5%": 0.1018, "top10%": 0.1842, "top20%": 0.3251, "top35%": 0.5007, "gini": 0.2152},
+   "reading": "1.6-1.8x uniform at top 10%, i.e. almost nothing to exploit. The top 1% is 2.0-2.4%, against E2-kill's 1.35% at rank 1400 on generic4k: same flatness on a different capture. Crucially the concentration does NOT appear at low rank either (top1% is 1.97% at rank 256, the worst case, versus 2.30% at rank 1400), which is the one regime E2-kill could not speak to."
+  },
+  "residual_basis": {
+   "rank": 256,
+   "fitted_on": "the TRAIN half's rank-256 residual",
+   "kept_of_held_out_residual": 0.0557,
+   "gain_concentration": {"top1%": 0.0156, "top10%": 0.1301, "top35%": 0.4088, "gini": 0.0857},
+   "reading": "a 256-dim shared basis explains 5.6% of a 73728-dim residual: it is noise-like, not low-rank. Option (b) is dead on this number."
+  },
+  "kv_split_kept_energy_is_K_share": {
+   "rank_128": 0.7203, "rank_512": 0.6509, "rank_910": 0.619, "rank_1400": 0.601, "rank_2048": 0.5819,
+   "reading": "V is the bottleneck and gets worse with rank, as E1's fit reported (rank 1400 keeps K 0.8584, V 0.7043 on its own holdout)"
+  },
+  "asset_budget": {
+   "cap_mib": 100,
+   "rank_2048_at_4bit_mib": 72.0,
+   "rank_2048_at_int8_mib": 144.0,
+   "rank_allowed_by_cap": {"4bit": 2048, "int8": 1422},
+   "note": "assets are free in the ratio, so the basis rank is not the constraint: 300x is a Z-budget constraint, not an asset constraint"
+  },
+  "budget_sweep_300x_region": [
+   {"r": 768, "b": 4, "f": 0.0, "bytes_per_token": 420.5, "ratio": 350.7, "rel_resid": 0.2489},
+   {"r": 910, "b": 4, "f": 0.0, "bytes_per_token": 491.6, "ratio": 300.0, "rel_resid": 0.2363},
+   {"r": 910, "b": 4, "f": 0.10, "bytes_per_token": 504.4, "ratio": 292.4, "rel_resid": 0.2341},
+   {"r": 910, "b": 4, "f": 0.35, "bytes_per_token": 536.4, "ratio": 274.9, "rel_resid": 0.2291},
+   {"r": 982, "b": 4, "f": 0.0, "bytes_per_token": 527.6, "ratio": 279.5, "rel_resid": 0.2309},
+   {"r": 1820, "b": 2, "f": 0.0, "bytes_per_token": 492.0, "ratio": 299.7, "rel_resid": 0.2784},
+   {"r": 2048, "b": 2, "f": 0.0, "bytes_per_token": 549.1, "ratio": 268.5, "rel_resid": 0.2719},
+   {"r": 2048, "b": 4, "f": 0.0, "bytes_per_token": 1061.1, "ratio": 139.0, "rel_resid": 0.1828}
+  ],
+  "budget_sweep_note": "bytes/token = r*b/8 + f*256*4/8 + 36 B/token of per-item metadata at 4096 tokens (per-head means at bf16, 147456 B per item) + 2 bytes per latent scale; rel_resid = 1-(1-f_b)*rho with the f_b Lloyd-Max factor, minus the residual tier's share at 4 bits. f is the top fraction of positions that also get residual coefficients; nothing is ever dropped."
+ },
+ "what_this_kills_and_what_it_does_not": {
+  "kills": [
+   "no-eviction + one shared global low-rank base at 300x, in every allocation of the residual budget",
+   "the residual tier as a mechanism: 0.006-0.013 of residual for 45-90 B/token, at any rank",
+   "the 4-bit-Z-at-high-rank axis: 4-bit Z at rank 910 (0.2315) is better than 2-bit Z at rank 1820 (0.2784) but both are P ~30",
+   "the claim in the brief that 363 B/token of residual can be usefully given to 10% of positions: at 3630 B per position, 4-bit, that is 7260 of 73728 dimensions of a residual that a 256-dim shared basis explains 5.6% of"
+  ],
+  "does_not_kill": [
+   "eviction + a coverage mechanism. sgoina's official 15.14x / P 99.87 and sunporay's 103.94x / P 92.36 both evict; the 300x+ leaderboard entries have no public counterpart, so this report says nothing about what they do",
+   "per-position or per-head adaptive rank. A single global basis is the optimal rank-R subspace for total error (any per-block allocation with the same total dimension count is inside it), so this family is bounded by the rho curve measured here; a scheme that varies its *coordinates* per position is not bounded by it and was not tested",
+   "the 60x-130x region, which the same curve says is alive and is worth a separate try"
+  ]
+ },
+ "phase_2_not_run": {
+  "why": "the prereg threshold was crossed by every variant with 4-8x margin; a GPU run would spend ~0.2 SU to confirm P ~30 against an anchor E1 already measured at 32.37 with the same coordinates, quantiser arithmetic and protocol",
+  "recipe_if_someone_wants_the_number": [
+   "copy solutions/e1.py to solutions/lr2.py, replace Z_LEVELS/Z_BOUNDS with the 16-point Lloyd-Max table for a unit Gaussian (MSE 0.009497 sigma^2) and pack2/unpack2 with a 4-bit nibble pair",
+   "pack assets_e1a.pt's first 910 columns unchanged (already int8 with one step per direction, 64 MiB)",
+   "KVH_BASIS=<that asset> python harness.py solutions/lr2.py --per-task 2 --out results/lr2.jsonl against tools/e1_baselines/ruler_r16_skip2.jsonl",
+   "expected 130 s on one H200 for 26 items, ~0.1 SU"
+  ]
+ },
+ "artifacts": {
+  "probe_self_fit": "$HOME/tmp/ds-lr/lowrank2.json",
+  "probe_e1_shipped_basis": "$HOME/tmp/ds-lr/e1basis_check.json",
+  "prereg": "$HOME/tmp/ds-lr/PREREG.md",
+  "code": ["$HOME/tmp/ds-lr/lowrank2.py", "$HOME/tmp/ds-lr/stage3.py", "$HOME/tmp/ds-lr/e1basis_check.py"]
+ }
+}

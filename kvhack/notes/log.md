@@ -155,3 +155,14 @@ over the full cache. Every cache key t gets s_t = max over reconstruction querie
 - Speed: the row log-sum-exp comes from the flash-attention kernel; the max pass is a bf16 baddbmm + amax.
 - At 16k on H200: compress 5.4 s, of which reconstruction forward 2.1 s.
 - RTX 5090 estimate (×4): about 22 s, inside the 60 s per-item limit together with prefill and decode.
+
+## The no-eviction low-rank base at 300x: dead, and the residual budget is why
+
+Both >=100x public implementations keep every position (ilsao's shared 256-dim sketch plus a global residual
+budget, sgoina's spans), so the "stop deleting positions, make each one cheap" axis was the remaining route to
+300x. Measured on CPU only, 0 SU, 19 min: at 491 B/token the best no-eviction low-rank codec leaves **0.2315**
+relative residual, and E1 measured **P 32.37 at 0.2889** in these same coordinates. The residual budget, which is
+the whole idea, buys 0.007 for 45 B/token because the residual is neither sparse over positions (top 10% = 0.16-
+0.18 against 0.10 uniform) nor low-rank (a shared rank-256 basis keeps 0.0557 of it). Every byte in this family
+is worth ~1e-4 of residual, so P >= 80 costs ~2400 B/token, i.e. **62x, not 300x**. Details and the reproduced
+E1 anchors (0.1949 vs 0.1948, 0.2892 vs 0.2889) in `lowrank.md` and `reports/lowrank.json`.
