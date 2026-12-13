@@ -66,3 +66,44 @@ is not made finer here, because the point is to test the instrument as it has be
 One `./x gpu --gpus 1 --time 00:11:00` job. The loop self-limits at `--budget-s 420` and sizes the item count from
 the first item's measured cost, so the actual spend stays under 10 SU even if the codec is slower than the
 identity-priced estimate; if it stops early every arm keeps the same item prefix. Nothing else runs.
+
+## Result — the ruler passes
+
+Two jobs, **6.24 SU** of the 10 SU cap (331 s + 102 s of 1-GPU H200 allocation), 26 items, verdict
+`reports/ctrl_positive.json`.
+
+| arm | selector | keep | ratio | bits/kept value | **P** |
+|---|---|---:|---:|---:|---:|
+| `kvzap25` | KVzap-Linear | 0.2502 | 26.86x | 2.38 | **99.59** |
+| `rand25` | uniform noise | 0.2502 | 26.14x | 2.45 | **19.21** |
+| `identity` | none | — | — | — | **100.00** |
+
+- **The known-good method is detected: P 99.59, 0.26 below the participant-reported official 99.85.** Per task,
+  every one of the 13 RULER tasks is at 1.000 except `cwe` at 0.917. One item lost (`cwe-2`), one gained (`cwe-3`).
+- **The negative control is 80.4 points below it** at the same keep, the same codec and the same forced tail, and
+  the two arms cost the same in bytes (2.38 vs 2.45 bits per kept value), so the 80-point gap is the selector and
+  nothing else. The slice is not too easy to fail.
+- **The identity cross-check agreed 1/1 in each job**: `harness.run_item` with `solutions/identity.py` reproduces
+  the committed baseline `pred` on the item it checked, so the decode path is the harness's own.
+- The control sits at **2.38 bits per kept value, coarser than the public arm's INT4**, at a higher ratio (26.86x).
+  The per-head KLT carries it; this is the selector being measured, not a generous coder.
+
+Verdict under the rule fixed above: **`kvzap25 P ≥ 95` → the ruler detects a known-good method; the 23 negative
+verdicts stand.** They are verdicts about ideas, not about a blind instrument.
+
+What this does **not** show: nothing about any individual low-keep verdict. It says the instrument can see a
+success; it does not certify that every negative it reported is correct, and it says nothing about whether a
+selector that works at keep 0.25 keeps working at 0.03.
+
+### The 6-item gap, recorded rather than hidden
+
+The first job stopped at **20 of 26** items. Its item cap was sized from the first item, which pays warmup and is
+the largest in the set (22 136 tokens, 19.8 s against a 9–10 s median), so it capped itself at 20 while the loop
+budget was still two thirds unused. The cap now follows a running median (`501d803`), and a top-up job ran exactly
+the 6 items the first one missed — the two `niah_single`/`vt`/`qa` round-2 items, base score 6.0 of 24.2, i.e. the
+six that could have flipped the verdict had they all failed. The table above is the full registered slice; the
+20-item partial reading was P 99.45 / 20.05, so the top-up moved nothing.
+
+Two jobs rather than one re-run of 26: repeating all 26 would have cost another ~5.7 SU and the period has 15.6 SU
+left in total. The top-up cost 1.25 SU.
+

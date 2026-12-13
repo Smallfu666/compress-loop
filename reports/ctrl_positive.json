@@ -1,0 +1,178 @@
+{
+ "question": "does our ruler detect a method that is already known to work?",
+ "round": "CTRL: KVzap-Linear keep 0.25 vs random keep 0.25, RULER s16 26 items, one shared prefill per item",
+ "endpoint": {
+  "metric": "P = 100 * sum(score) / sum(baseline score) on the same items",
+  "score": "harness.score (substring), the contest's designated metric",
+  "baseline": "kvhack/tools/e1_baselines/ruler_r16_skip2.jsonl",
+  "baseline_protocol": "agnostic:mask=normal, model Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218",
+  "ratio": "sum(orig)/sum(nbytes), nbytes = torch.save of the compress() object",
+  "items": 26,
+  "item_set": "RULER s16, --skip 2 --per-task 2, 13 tasks x 2"
+ },
+ "preregistered_rule": {
+  "source": "kvhack/tools/ctrl_run.py docstring, written before the run",
+  "bands": {
+   "pass_": "kvzap25 P >= 95",
+   "edge": "90 <= P < 95",
+   "broken": "P < 90",
+   "void": "rand25 P >= 95"
+  }
+ },
+ "public_reference": {
+  "method": "KVzap-Linear + INT4",
+  "keep": 0.25,
+  "official_P": 99.85,
+  "local_P": 99.86,
+  "source": "kvhack/notes/public_contest_recon.md @ 51d4f62, participant-reported"
+ },
+ "arms": {
+  "kvzap25": {
+   "selector": "kvzap",
+   "keep": 0.25,
+   "step_k": 0.5,
+   "step_v": 0.7,
+   "items": 26,
+   "ratio": 26.86,
+   "kept_frac": 0.2502,
+   "bits_per_value": 0.5956,
+   "P": 99.59,
+   "score_sum": 24.1,
+   "base_sum": 24.2,
+   "nbytes": 2412443934,
+   "orig": 64810008576,
+   "lost_items": [
+    "16384-cwe-2"
+   ],
+   "gained_items": [
+    "16384-cwe-3"
+   ],
+   "per_task": {
+    "cwe": 0.917,
+    "fwe": 1.0,
+    "niah_multikey_1": 1.0,
+    "niah_multikey_2": 1.0,
+    "niah_multikey_3": 1.0,
+    "niah_multiquery": 1.0,
+    "niah_multivalue": 1.0,
+    "niah_single_1": 1.0,
+    "niah_single_2": 1.0,
+    "niah_single_3": 1.0,
+    "qa_1": 1.0,
+    "qa_2": 1.0,
+    "vt": 1.0
+   },
+   "bits_per_kept_value": 2.3805
+  },
+  "rand25": {
+   "selector": "random",
+   "keep": 0.25,
+   "step_k": 0.5,
+   "step_v": 0.7,
+   "items": 26,
+   "ratio": 26.14,
+   "kept_frac": 0.2502,
+   "bits_per_value": 0.6121,
+   "P": 19.21,
+   "score_sum": 4.65,
+   "base_sum": 24.2,
+   "nbytes": 2479441758,
+   "orig": 64810008576,
+   "lost_items": [
+    "16384-niah_multikey_1-2",
+    "16384-niah_multikey_1-3",
+    "16384-niah_multikey_2-2",
+    "16384-niah_multikey_2-3",
+    "16384-niah_multikey_3-2",
+    "16384-niah_multikey_3-3",
+    "16384-niah_multiquery-2",
+    "16384-niah_multiquery-3",
+    "16384-niah_multivalue-2",
+    "16384-niah_multivalue-3",
+    "16384-niah_single_1-2",
+    "16384-niah_single_1-3",
+    "16384-niah_single_2-2",
+    "16384-niah_single_2-3",
+    "16384-niah_single_3-2",
+    "16384-niah_single_3-3",
+    "16384-qa_1-2",
+    "16384-qa_2-3",
+    "16384-vt-2",
+    "16384-vt-3"
+   ],
+   "gained_items": [],
+   "per_task": {
+    "cwe": 1.0,
+    "fwe": 1.0,
+    "niah_multikey_1": 0.0,
+    "niah_multikey_2": 0.0,
+    "niah_multikey_3": 0.0,
+    "niah_multiquery": 0.0,
+    "niah_multivalue": 0.125,
+    "niah_single_1": 0.0,
+    "niah_single_2": 0.0,
+    "niah_single_3": 0.0,
+    "qa_1": 0.5,
+    "qa_2": 0.0,
+    "vt": 0.1
+   },
+   "bits_per_kept_value": 2.4464
+  },
+  "identity": {
+   "selector": "none",
+   "items": 26,
+   "P": 100.0,
+   "score_sum": 24.2,
+   "base_sum": 24.2,
+   "note": "the committed baseline rows themselves: P is 100 by construction, 0 SU"
+  }
+ },
+ "verdict": {
+  "ruler": "PASSES",
+  "why": "the known-good arm scores 99.59 on the same slice and metric that produced 23 negative verdicts, so the ruler detects a known-good method"
+ },
+ "runs": [
+  {
+   "job_id": 1027135,
+   "items": 20,
+   "per_cell": {
+    "kvzap25": 125.6,
+    "rand25": 139.4
+   },
+   "gpu_s": 299.2,
+   "su": 4.99,
+   "harness_identity_agreement": {
+    "agree": 1,
+    "of": 1
+   }
+  },
+  {
+   "job_id": 1027216,
+   "items": 6,
+   "per_cell": {
+    "kvzap25": 29.4,
+    "rand25": 29.9
+   },
+   "gpu_s": 75.2,
+   "su": 1.25,
+   "harness_identity_agreement": {
+    "agree": 1,
+    "of": 1
+   }
+  }
+ ],
+ "spend": {
+  "gpu_s": 374.4,
+  "su": 6.24,
+  "cap_su": 10.0,
+  "note": "two 1-GPU H200 jobs, 331 s + 102 s of allocation (60 SU per GPU-hour); SU = gpu_s / 60"
+ },
+ "reading": {
+  "pass_": "kvzap25 P 99.59 >= 95: the ruler registers a method the public record scores 99.85, on the same 26 RULER s16 items and the same metric that produced tonight's 23 negative verdicts",
+  "margin": "0.26 P below the participant-reported local 99.86 and 0.26 below the official 99.85, i.e. within one item of it; no local-vs-official offset needs to be carried",
+  "negative_control": "rand25 P 19.21 with the same keep budget, the same codec and the same forced tail: the slice separates a learned selector from noise by 80.4 points, so the pass is not the slice being too easy",
+  "coder": "the control is at 26.86x with 2.38 bits per kept value, i.e. coarser than the public arm's INT4; the per-head KLT carries it, so this is the selector being measured, not a generous coder",
+  "what_it_does_not_show": "nothing about any individual low-keep verdict: it says the instrument can see a success, not that every negative it reported is correct",
+  "the_6_item_gap": "the first job stopped at 20 items because its item cap was sized from the first item, which pays warmup and is the largest in the set; the top-up job ran exactly the 6 it missed, so the table is the full registered slice"
+ }
+}
