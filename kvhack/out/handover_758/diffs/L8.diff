@@ -1,0 +1,29 @@
+--- a/compress.py
++++ b/compress.py
+@@ -924,6 +924,7 @@
+             raise ValueError("KVH_SCORE must be kvzap, kvzip, kvzip+ or union")
+         self.model, self.tok = model, tokenizer
+         self.keep = float('0.2')
++        self.keep_rule = (0.2, 0.17, 0.20)
+         self.step = (float('1.6'), float('1.5'))
+         self.tailstep = float('0.5')
+         tiers = ''
+@@ -1127,7 +1128,7 @@
+         # layer: one budget for (layer, token), the score being the strongest head's, so a whole layer keeps a token.
+         flat = body.reshape(-1) if self.unit == "head" else body.amax(1).reshape(-1)
+         total = flat.numel()
+-        m = min(total, max(int(round(self.keep * total)), (L * H if self.unit == "head" else L) * ntail))
++        m = min(total, max(int(round(self._keep_at(nbody + nsink) * total)), (L * H if self.unit == "head" else L) * ntail))
+         keep = torch.zeros(total, dtype=torch.bool, device=dev)
+         keep[flat.argsort(descending=True)[:m]] = True
+         return keep.view(L, H, nbody) if self.unit == "head" else keep.view(L, nbody)
+@@ -1767,3 +1768,9 @@
+             checked = [t.numel() if t is not None and t.dtype == torch.int8 else 0 for t in norm]
+             print(f"v10 norm_zero_kv={zero_rows.tolist()} norm_checked_kv={checked}")
+         return out
++
++    def _keep_at(self, n):
++        a, b, c = self.keep_rule          # keep at 4096, 8192 and 16384 tokens; linear in n, held at the ends
++        if n <= 4096: return a
++        if n >= 16384: return c
++        return a + (b - a) * (n - 4096) / (8192 - 4096) if n <= 8192 else b + (c - b) * (n - 8192) / (16384 - 8192)

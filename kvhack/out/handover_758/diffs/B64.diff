@@ -1,0 +1,51 @@
+--- a/compress.py
++++ b/compress.py
+@@ -216,10 +216,10 @@
+ SINK = 4  # first tokens: v8's 4-bit row quantiser, outside the transform
+ TAIL = int('128')  # last tokens: always kept, coded with a smaller step
+ NGRP = 50  # 25 groups per vector kind: clamp(bin, -4, 20) + 4, plus 25 for V
+-CTX_U_BUCKETS = int('16')
++CTX_U_BUCKETS = int('64')
+ CTX_SCALE_BUCKETS = int('1')
+ CTX_BUCKETS = CTX_U_BUCKETS * CTX_SCALE_BUCKETS
+-CTX_GROUPS = NGRP * CTX_BUCKETS
++CTX_GROUPS = 2 * NGRP * CTX_BUCKETS  # body rows and tail rows own separate tables
+ CTX_726 = (False, 8, 1)  # previous layer, prediction buckets, scale buckets
+ CTX_ALPHA = 31  # 63 signed symbols and one int16 escape
+ CTX_SYMBOLS = 2 * CTX_ALPHA + 2
+@@ -495,7 +495,7 @@
+         tables = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(blob.device)
+         if obj.get("pred") == "ctx":
+             _, u_buckets, scale_buckets = obj.get("ctx_spec", CTX_726)
+-            groups = NGRP * u_buckets * scale_buckets
++            groups = 2 * NGRP * u_buckets * scale_buckets
+             end = groups * 4
+             rans["sizes"] = tables[:end].view(torch.int32)
+             if tables.numel() > end:
+@@ -574,7 +574,7 @@
+ 
+ def _ctx_bucket(u):
+     center = CTX_U_BUCKETS // 2
+-    resolution = 2 if CTX_U_BUCKETS == 8 else 4
++    resolution = 2 if CTX_U_BUCKETS == 8 else (8 if CTX_U_BUCKETS == 64 else 4)
+     return (resolution * u).round().clamp_(1 - center, center - 1).short() + center
+ 
+ 
+@@ -977,7 +977,7 @@
+             if self.ctx_pred:
+                 policy = 'archive'
+                 self.ctx_spec = (self.pred["previous"], CTX_U_BUCKETS, CTX_SCALE_BUCKETS)
+-                if (self.pred["order"] != "VK" or CTX_U_BUCKETS not in (8, 16, 32)
++                if (self.pred["order"] != "VK" or CTX_U_BUCKETS not in (8, 16, 32, 64)
+                         or CTX_SCALE_BUCKETS not in (1, 2, 4)):
+                     raise ValueError("invalid ctx predictor order or bucket count")
+                 if CTX_SCALE_BUCKETS > 1 and "ctx_scale" not in self.pred:
+@@ -1313,7 +1313,7 @@
+                 body_group = torch.where(rec["high"][a:m, None], rec["gh"][h], body_group)
+             body_rows = m - a
+             ids[:body_rows] += body_group.short() * CTX_BUCKETS
+-            ids[body_rows:] += rec["gt"][h].short() * CTX_BUCKETS
++            ids[body_rows:] += (rec["gt"][h].short() + NGRP) * CTX_BUCKETS
+             for part, gap in _ctx_passes(self.ctx_passes):
+                 if gap:
+                     weights = self._pred["ctx_temporal"][l, j, h, gap - 1]
