@@ -252,7 +252,7 @@ def analyse(a):
         out["sweep"].append({"f": f, "Bpt": bpt, "Bpt_tokcond": bpt_c, "err": err})
         print(f"f={f:.4f} B/token={bpt:8.1f} tokcond={bpt_c:8.1f} ({100 * (1 - bpt_c / bpt):.1f}% less) "
               f"err {' '.join(f'{e:.3f}' for e in err)}", flush=True)
-    for target in (2048, 1024, 819):
+    for target in [int(t) for t in a.targets.split(",")]:
         lo, hi = 0.02, 20.0  # B/token falls with f
         for _ in range(30):
             mid = math.sqrt(lo * hi)
@@ -280,5 +280,6 @@ if __name__ == "__main__":
     ap.add_argument("--tokcomp", type=int, default=256)
     ap.add_argument("--tokevery", type=int, default=1)
     ap.add_argument("--out", default="pca_an.json")
+    ap.add_argument("--targets", default="2048,1024,819")
     a = ap.parse_args()
     fit(a) if a.mode == "fit" else analyse(a)
