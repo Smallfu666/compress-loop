@@ -1,0 +1,40 @@
+
+
+class KVCompressor(Residual):
+    def __init__(self, model, tokenizer):
+        super().__init__(model, tokenizer)
+        assert sum(a.size(1) for _, _, a, _ in self.side) == 384
+
+    @torch.no_grad()
+    def compress(self, kv, queries, info):
+        archive = Base.compress(self, kv, queries, info)
+        approx = Base.decompress(self, archive)
+        cos, sin = rope_cos_sin(archive[0], 128, kv[0][0].device)
+        z = []
+        for idx, mu, analysis, _ in self.side:
+            l, j, h = idx // 16, (idx // 8) % 2, idx % 8
+            x = kv[l][j][0,h,1:].float() - approx[l][j][0,h,1:].float()
+            if j == 0:
+                x = rope(x[:,None], cos[1:], sin[1:], inverse=True)[:,0]
+            z.append((x-mu) @ analysis)
+        del approx
+        return archive, self.pack(torch.cat(z, 1))
+
+    @torch.no_grad()
+    def decompress(self, archive):
+        base, extra = archive
+        decoded = Base.decompress(self, base)
+        z = self.unpack(extra)
+        cos, sin = rope_cos_sin(base[0], 128, z.device)
+        offset = 0
+        for idx, mu, _, synthesis in self.side:
+            l, j, h = idx // 16, (idx // 8) % 2, idx % 8
+            rank = synthesis.size(0)
+            x = z[:,offset:offset+rank] @ synthesis + mu
+            if j == 0:
+                x = rope(x[:,None], cos[1:], sin[1:])[:,0]
+            tensor = decoded[l][j][0,h,1:]
+            tensor.copy_(tensor.float() + x)
+            offset += rank
+        assert offset == z.size(1)
+        return decoded
