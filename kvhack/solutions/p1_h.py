@@ -91,6 +91,27 @@ def _streams(modes, n, base):
     return s1, s2, torch.cat([p.reshape(-1) for p in parts])
 
 
+REF_SINK = 4
+REF_TAIL = 128
+
+
+def ref_select(S, nsink, nbody, ntail, keep, unit="layer"):
+    """v10's _select, verbatim from the ref20 codec (kvhack/out/k19_758/compress.py): one budget over (layer, token)
+    pairs, the score being the strongest head's, the last ntail body rows forced in."""
+    L, H, dev = S.shape[0], S.shape[1], S.device
+    if nbody == 0:
+        return torch.zeros((L, H, 0) if unit == "head" else (L, 0), dtype=torch.bool, device=dev)
+    body = S[:, :, nsink:].clone()
+    if ntail:
+        body[:, :, nbody - ntail:] = float("inf")
+    flat = body.reshape(-1) if unit == "head" else body.amax(1).reshape(-1)
+    total = flat.numel()
+    m = min(total, max(int(round(keep * total)), (L * H if unit == "head" else L) * ntail))
+    k = torch.zeros(total, dtype=torch.bool, device=dev)
+    k[flat.argsort(descending=True)[:m]] = True
+    return k.view(L, H, nbody) if unit == "head" else k.view(L, nbody)
+
+
 def _pack_bits(mask):
     """[n] bool -> uint8 [ceil(n/8)]; torch.packbits only exists from 2.5, and the judge pins its own torch."""
     n = mask.numel()
@@ -143,8 +164,18 @@ class KVCompressor:
         self.f_lo = float(os.environ.get("KVH_H_F_LO", "") or F_LO)
         self.min_top = int(os.environ.get("KVH_H_MIN_TOP", "") or MIN_TOP)
         self.tail = int(os.environ.get("KVH_H_TAIL", "") or TAIL)
-        if self.mode not in ("drop", "tier"):
-            raise ValueError("KVH_H_MODE must be drop or tier")
+        if self.mode not in ("drop", "tier", "drop_ref", "refcheck"):
+            raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
+        self.ref = None
+        refp = os.environ.get("KVH_H_REF", "")
+        if self.mode == "refcheck":
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("ref20_codec", refp)
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            r = object.__new__(m.KVCompressor)
+            r.w, r.b, r.unit, r.keep, r.score, r.seen = self.w, self.b, "layer", self.q, "kvzap", {}
+            self.ref = r
         self.w = a.get("w")
         self.b = a.get("b")
         self.mats = []
@@ -179,17 +210,19 @@ class KVCompressor:
         out = torch.empty(h.shape[1], w.shape[0], dtype=torch.float32, device=h.device)
         for a in range(0, h.shape[1], 4096):
             out[a:a + 4096] = F.linear(h[0, a:a + 4096], w, b).float()
-        self.seen[int(layer_idx)] = out.amax(-1)  # [n], the strongest head's score, as v10's layer unit
+        self.seen[int(layer_idx)] = out.T.contiguous()  # [heads, n], exactly what v10 stores
+        if self.ref is not None:  # forward the same prefill to the reference codec for the mask check
+            self.ref.observe_prefill(layer_idx, hidden_states, queries, keys, values)
 
     def _scores(self, kv):
-        n = kv[0][0].shape[2]
+        """[layers, heads, n] as v10's _select wants it."""
         if len(self.seen) == len(kv):
-            S = torch.stack([self.seen[i] for i in range(len(kv))]).amax(0)
+            S = torch.stack([self.seen[i] for i in range(len(kv))])
             self.seen = {}
             return S
         # no prefill hook (a direct call): fall back to the key norm, which is monotone in the same thing for our use
         self.seen = {}
-        return torch.stack([kv[l][0][0].float().norm(dim=-1).amax(0) for l in range(len(kv))]).amax(0)
+        return torch.stack([kv[l][0][0].float().norm(dim=-1) for l in range(len(kv))])
 
     @torch.no_grad()
     def compress(self, kv, queries, info):
@@ -198,19 +231,37 @@ class KVCompressor:
         mats = self._mats(dev)
         cos, sin = rope_cos_sin(n, d, dev)
         sink = torch.stack([torch.stack([kv[l][j][0, :, 0] for l in range(L)]) for j in (0, 1)])  # [2, L, H, d]
-        S = self._scores(kv)
+        S = self._scores(kv)  # [layers, heads, n]
         body = torch.arange(1, n, device=dev)
         nbody = max(int(body.numel()), 1)
         m = min(nbody, max(1, int(round(self.q * nbody)), self.min_top))
-        order = body[S[1:].argsort(descending=True)]
-        top = order[:m]
+        if self.mode in ("drop_ref", "refcheck"):
+            # ref20's own mask at the same keep fraction: count how many (layer, token) pairs a token wins
+            mask = ref_select(S, REF_SINK, n - REF_SINK, min(REF_TAIL, n - REF_SINK - 1), self.q)
+            count = mask.sum(0).float()
+            score = S[:, :, REF_SINK:].amax(1).amax(0)
+            key = count * 1e6 + score / score.abs().amax().clamp_min(1e-9)
+            order = body[key.argsort(descending=True)]
+            top = order[:m]
+            if self.mode == "refcheck":
+                mine = ref_select(S, REF_SINK, n - REF_SINK, min(REF_TAIL, n - REF_SINK - 1), self.q)
+                ref = self.ref._select(self.ref._scores(kv), REF_SINK, n - REF_SINK,
+                                       min(REF_TAIL, n - REF_SINK - 1))
+                inter = int((mine & ref).sum())
+                print(f"REFCHECK n={n} keep={self.q} shape {tuple(mine.shape)} vs {tuple(ref.shape)} "
+                      f"identical={bool(torch.equal(mine, ref))} overlap={100.0 * inter / max(int(ref.sum()), 1):.2f}% "
+                      f"kept_ref={int(ref.sum())} kept_mine={int(mine.sum())} "
+                      f"topq_layer_count mean={float(count[top].mean()):.1f} max={float(count.max()):.0f}", flush=True)
+        else:
+            order = body[S[:, :, 1:].amax(1).amax(0).argsort(descending=True)]
+            top = order[:m]
         if self.tail > 0:  # the tail window always gets the top rate, as v10 forces its last rows
             top = torch.cat([top, torch.arange(max(1, n - self.tail), n, device=dev)]).unique()
         if nbody >= 4:  # the first positions carry the attention sink; always in the top level
             top = torch.cat([torch.arange(1, min(5, n), device=dev), top]).unique()
         keep = torch.zeros(n, dtype=torch.bool, device=dev)
         keep[top] = True  # position 0 stays out of the coded rows: it is the exact sink
-        if self.mode == "drop":
+        if self.mode in ("drop", "drop_ref", "refcheck"):
             rows = [keep.nonzero().squeeze(1)]
             ranks = [[self.rk, self.rv, self.rk, self.rv]]
             steps = [[self.fk, self.fv]]
@@ -268,7 +319,7 @@ class KVCompressor:
         L, H, d = sink.shape[1], sink.shape[2], sink.shape[3]
         keep = _unpack_bits(c["keep"].to(dev), n)
         cos, sin = rope_cos_sin(n, d, dev)
-        if mode == "drop":
+        if mode in ("drop", "drop_ref", "refcheck"):
             rows = [keep.nonzero().squeeze(1)]
             out_len, target = 1 + rows[0].numel(), [torch.arange(1, 1 + rows[0].numel(), device=dev)]
         else:

@@ -96,6 +96,36 @@ elif [ "$MODE" = h2d ]; then
   run d_q25t64_16k     16384 "" $T KVH_H_Q=0.25 KVH_H_TAIL=64 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
   run d_q25min2kt64_16k 16384 "" $T KVH_H_Q=0.25 KVH_H_MIN_TOP=2048 KVH_H_TAIL=64 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=3.0
   cp "$A" out/assets_merged.pt
+elif [ "$MODE" = h2e ]; then
+  R="KVH_H_MODE=drop_ref"
+  C="KVH_H_MODE=refcheck"
+  export KVH_H_REF=kvhack/out/k19_758/compress.py
+  run e_ref20_16k  16384 "" $C KVH_H_Q=0.20
+  run e_q30_16k    16384 "" $R KVH_H_Q=0.30
+  run e_q35_16k    16384 "" $R KVH_H_Q=0.35
+  run e_q40_16k    16384 "" $R KVH_H_Q=0.40
+  echo "== 4k identity =="
+  python kvhack/harness.py kvhack/solutions/identity.py --lengths 4096 --per-task 1 --skip 8 --revision $REV \
+    --out out/ident_4k.jsonl > out/ident_4k.log 2>&1
+  echo "IDENT4K rc=$? rows=$(wc -l < out/ident_4k.jsonl) $(date +%H:%M:%S)"
+  run e_ref20_4k  4096 out/ident_4k.jsonl $C KVH_H_Q=0.20
+  run e_q35_4k    4096 out/ident_4k.jsonl $R KVH_H_Q=0.35
+  run e_q40_4k    4096 out/ident_4k.jsonl $R KVH_H_Q=0.40
+  cp "$A" out/assets_merged.pt
+elif [ "$MODE" = h2f ]; then
+  R="KVH_H_MODE=drop_ref"
+  T="KVH_H_MODE=tier"
+  run f_q45_16k    16384 "" $R KVH_H_Q=0.45
+  run f_q50_16k    16384 "" $R KVH_H_Q=0.50
+  run f_tq30lo64_16k 16384 "" $T KVH_H_Q=0.30 KVH_H_RK_LO=64 KVH_H_RV_LO=32 KVH_H_F_LO=6.0
+  run f_tq35lo32_16k 16384 "" $T KVH_H_Q=0.35 KVH_H_RK_LO=32 KVH_H_RV_LO=16 KVH_H_F_LO=6.0
+  echo "== 4k identity =="
+  python kvhack/harness.py kvhack/solutions/identity.py --lengths 4096 --per-task 1 --skip 8 --revision $REV \
+    --out out/ident_4k.jsonl > out/ident_4k.log 2>&1
+  echo "IDENT4K rc=$? rows=$(wc -l < out/ident_4k.jsonl) $(date +%H:%M:%S)"
+  run f_q45_4k    4096 out/ident_4k.jsonl $R KVH_H_Q=0.45
+  run f_tq30lo64_4k 4096 out/ident_4k.jsonl $T KVH_H_Q=0.30 KVH_H_RK_LO=64 KVH_H_RV_LO=32 KVH_H_F_LO=6.0
+  cp "$A" out/assets_merged.pt
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
