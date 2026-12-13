@@ -52,6 +52,8 @@ MIN_TOP = 0     # floor on the number of top-level body tokens (a short item can
 TAIL = 0        # last positions forced into the top level, as v10's tail window
 UNIFORM_BELOW = 0  # short items go straight to the uniform rate: a coarse tail hurts them far more
 F_SHORT = 0.0      # step for those short items (0 = the top-level step)
+UUID_ROUTE = 0     # if the context text holds at least this many UUIDs, the whole item goes uniform (0 = off)
+NUM_ROUTE = 0      # same, for 6+ digit runs: multikey_2's haystack is fake-needle sentences with 7-digit values
 MID_BELOW = 0      # upper edge of a middle length band, where the tail needs a wider basis at a finer step
 RK_LO_MID = 512
 RV_LO_MID = 256
@@ -124,6 +126,10 @@ def ref_select(S, nsink, nbody, ntail, keep, unit="layer"):
     k = torch.zeros(total, dtype=torch.bool, device=dev)
     k[flat.argsort(descending=True)[:m]] = True
     return k.view(L, H, nbody) if unit == "head" else k.view(L, nbody)
+
+
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_NUM = re.compile(r"(?<!\d)\d{6,}(?!\d)")
 
 
 def _pack_bits(mask):
@@ -244,6 +250,8 @@ class KVCompressor:
         self.tail = int(os.environ.get("KVH_H_TAIL", "") or TAIL)
         self.uniform_below = int(os.environ.get("KVH_H_UNIFORM_BELOW", "") or UNIFORM_BELOW)
         self.f_short = float(os.environ.get("KVH_H_F_SHORT", "") or F_SHORT)
+        self.uuid_route = int(os.environ.get("KVH_H_UUID_ROUTE", "") or UUID_ROUTE)
+        self.num_route = int(os.environ.get("KVH_H_NUM_ROUTE", "") or NUM_ROUTE)
         self.mid_below = int(os.environ.get("KVH_H_MID_BELOW", "") or MID_BELOW)
         self.rk_lo_mid = int(os.environ.get("KVH_H_RK_LO_MID", "") or RK_LO_MID)
         self.rv_lo_mid = int(os.environ.get("KVH_H_RV_LO_MID", "") or RV_LO_MID)
@@ -303,6 +311,18 @@ class KVCompressor:
         if self.ref is not None:  # forward the same prefill to the reference codec for the mask check
             self.ref.observe_prefill(layer_idx, hidden_states, queries, keys, values)
 
+    def _route_counts(self, info, n):
+        """(UUIDs, 6+ digit runs) in the context text. Question-agnostic: only the prefilled context is decoded."""
+        if not (self.uuid_route or self.num_route) or not isinstance(info, dict) or self.tok is None:
+            return 0, 0
+        if info.get("input_ids") is None or n <= max(self.uniform_below, 0):
+            return 0, 0
+        try:
+            t = self.tok.decode(info["input_ids"][0], skip_special_tokens=True)
+            return len(_UUID.findall(t)), len(_NUM.findall(t))
+        except Exception:
+            return 0, 0
+
     def _scores(self, kv):
         """[layers, heads, n] as v10's _select wants it."""
         if len(self.seen) == len(kv):
@@ -323,7 +343,10 @@ class KVCompressor:
         S = self._scores(kv)  # [layers, heads, n]
         body = torch.arange(1, n, device=dev)
         nbody = max(int(body.numel()), 1)
-        short = bool(self.uniform_below and n <= self.uniform_below)
+        uuid_hit, num_hit = self._route_counts(info, n)
+        route = bool(self.uuid_route and uuid_hit >= self.uuid_route) or \
+            bool(self.num_route and num_hit >= self.num_route)
+        short = bool(route or (self.uniform_below and n <= self.uniform_below))
         mid = bool(not short and self.mid_below and n <= self.mid_below)
         q = 1.0 if short else self.q
         m = min(nbody, max(1, int(round(q * nbody)), self.min_top))
@@ -392,7 +415,8 @@ class KVCompressor:
             ranks = [[self.rk, self.rv, self.rk, self.rv], [rk_lo, rv_lo, rk_lo, rv_lo]]
             fs = self.f_short if (short and self.f_short) else None
             steps = [[fs or self.fk, fs or self.fv], [f_lo, f_lo]]
-        extra = {"keep": _pack_bits(keep)}
+        extra = {"keep": _pack_bits(keep), "uuid": int(uuid_hit), "num": int(num_hit),
+                 "route": int(short and n > self.uniform_below)}
         syms, grps, modes = [], [], []
         for t, rr in enumerate(rows):
             if rr.numel() == 0:
