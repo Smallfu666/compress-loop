@@ -1,12 +1,14 @@
-"""Pack v10 into the two files a submission may carry: compress.py and assets.pt.
+"""Pack a solution into the two files a submission may carry: compress.py and assets.pt.
 
 Usage: python tools/pack_v10.py --klt klt_v1.pt --kvzap assets_kvzap.pt --unit layer --fit all \
-           --out-dir out/v10 [--sens sens.pt] [KVH_KEEP=0.2 KVH_STEP_K=0.7 ...]
+           --out-dir out/v10 [--source solutions/v13.py] [--sens sens.pt] [KVH_KEEP=0.2 ...]
 
-compress.py is solutions/v10.py with the rANS codec inlined and every KVH_* lookup replaced by the value given on
-the command line (the source default otherwise); the output may not read the environment, import a second module or
-add to sys.path, so the judge can load it by path.  assets.pt holds the KVzap scorer as it is, plus the fitted basis
-as int8 with one scale per column: 72 MiB for a 36-layer 1024-wide basis instead of the ~300 MiB fp16 file.
+compress.py is --source (default solutions/v10.py) with the rANS codec inlined and every KVH_* lookup replaced by
+the value given on the command line (the source default otherwise); the output may not read the environment, import
+a second module or add to sys.path, so the judge can load it by path.  assets.pt holds the KVzap scorer as it is,
+plus the fitted basis as int8 with one scale per column: 72 MiB for a 36-layer 1024-wide basis instead of the ~300 MiB
+fp16 file.  Any solution that keeps the same codec interface packs the same way; --source is what v13 (measured
+selection) needs.
 """
 import argparse
 import ast
@@ -50,7 +52,7 @@ def bake(text, vals):
     text = ENV.sub(sub, text)
     unknown = set(vals) - used
     if unknown:
-        raise SystemExit(f"not a KVH_* lookup in solutions/v10.py: {sorted(unknown)}")
+        raise SystemExit(f"not a KVH_* lookup in the source: {sorted(unknown)}")
     if "os.environ" in text:
         raise SystemExit("an environment lookup is left in compress.py")
     return text, used
@@ -79,7 +81,7 @@ def inline_codec(text, codec_src):
                 node.body[0].names[0].name == "tcoder":
             cut = (node.lineno, node.end_lineno)
     if cut is None:
-        raise SystemExit("solutions/v10.py no longer has the `import tcoder` block")
+        raise SystemExit("the source no longer has the `import tcoder` block")
     lines = text.splitlines(keepends=True)
     text = "".join(lines[:cut[0] - 1]) + codec_body(codec_src) + "".join(lines[cut[1]:])
     text = text.replace("tcoder.encode(", "rans_encode(").replace("tcoder.decode(", "rans_decode(")
@@ -121,6 +123,8 @@ def parse_args(argv, *, sensitivity=False):
     p.add_argument("--unit", required=True, choices=("layer", "head"))
     p.add_argument("--fit", required=True, choices=("all", "kept"))
     p.add_argument("--out-dir", required=True)
+    p.add_argument("--source", default="solutions/v10.py",
+                   help="solution to pack, relative to the repo root (default solutions/v10.py)")
     if sensitivity:
         p.add_argument("--sens", help="sens.py output with mult [layers, 2] in K, V order")
     p.add_argument("overrides", nargs="*", metavar="KVH_NAME=value")
@@ -172,7 +176,8 @@ def main(argv=None):
     if size > LIMIT:
         raise SystemExit(f"{dst} is {size} bytes, over the {LIMIT}-byte limit")
 
-    src = open(os.path.join(HERE, "..", "solutions", "v10.py")).read()
+    src_path = a.source if os.path.isabs(a.source) else os.path.join(HERE, "..", a.source)
+    src = open(src_path).read()
     before, local = src.split("            # Begin local symbol dump\n")
     _, after = local.split("            # End local symbol dump\n")
     src = before + after
