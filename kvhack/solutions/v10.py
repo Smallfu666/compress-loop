@@ -37,6 +37,11 @@ SINK_EXACT = os.environ.get("KVH_SINK_EXACT", "0") == "1"
 EA_WINDOW, EA_FUTURE = 1024, 512
 # KVH_MERGE=1: fold each evicted body V row into the nearest kept row, weighted by exp(score) (WeightedKV, KeepKV).
 MERGE = os.environ.get("KVH_MERGE", "0") == "1"
+# KVH_CONTRAST=1 (ContrastKV, ACL 2026, adapted to KVzap; spec frozen in the issue): one fixed random-token probe replayed
+# after the full cache; its max log-attention per (layer, kv head, position) may swap rows inside a boundary band of each
+# head's z mask: protect the top 90 % of freely kept rows, refill the rest from the band by rank(Z) + W * rank(N).
+CONTRAST = os.environ.get("KVH_CONTRAST", "0") == "1"
+CONTRAST_LEN, CONTRAST_SEED, CONTRAST_W = 128, 20261213, float(os.environ.get("KVH_CONTRAST_W", "0.25"))
 TAIL = int(os.environ.get("KVH_TAIL", "128"))  # last tokens: always kept, coded with a smaller step
 NGRP = 50  # 25 groups per vector kind: clamp(bin, -4, 20) + 4, plus 25 for V
 CTX_U_BUCKETS = int(os.environ.get("KVH_CTX_BUCKETS", "8"))
@@ -936,6 +941,14 @@ def _replay_max(attn, hidden, position_embeddings, keys, weighted):
     return best
 
 
+def _order(x, ties, asc):
+    """Indices sorting x (ascending or descending), ties broken by the earlier entry of ties[0]."""
+    t = ties[0]
+    first = torch.sort(t, stable=True).indices
+    second = torch.sort(x[first], stable=True, descending=not asc).indices
+    return first[second]
+
+
 def _value_log_norm(weight, values):
     # ||W_head v|| squared = v' (W_head' W_head) v. Each group uses its own output columns.
     heads, n, dim = values.shape
@@ -1206,6 +1219,83 @@ class KVCompressor:
             best.clamp_max_(0)
         # A zero projected value ranks last and still yields a finite score.
         return best.amax(2).clamp_min_(math.log(torch.finfo(torch.float32).tiny))
+
+    def _probe_scores(self, kv):
+        """N[l, h, i] = max over the GQA group and the probe tokens of log attention to original position i."""
+        from transformers import DynamicCache
+        _, heads, n, dim = kv[0][0].shape
+        dev = kv[0][0].device
+        g = torch.Generator(device="cpu").manual_seed(CONTRAST_SEED)
+        special = set(self.tok.all_special_ids)
+        vocab = torch.tensor(sorted(set(self.tok.get_vocab().values()) - special))
+        probe = vocab[torch.randint(len(vocab), (1, CONTRAST_LEN), generator=g)].to(dev)
+        layers = self.model.model.layers
+        qheads = layers[0].self_attn.q_proj.out_features // dim
+        best = torch.full((len(kv), qheads, n), -float("inf"), device=dev, dtype=torch.float32)
+
+        def score(attn, args, kwargs):
+            li = attn.layer_idx
+            cur = _replay_max(attn, kwargs["hidden_states"], kwargs["position_embeddings"], kv[li][0][0], False)
+            torch.maximum(best[li], cur, out=best[li])
+
+        hooks = [layer.self_attn.register_forward_pre_hook(score, with_kwargs=True) for layer in layers]
+        try:
+            cache = DynamicCache()
+            for li, (k, v) in enumerate(kv):
+                cache.update(k, v, li)
+            pos = torch.arange(n, n + CONTRAST_LEN, device=dev)[None]
+            self.model.model(input_ids=probe, position_ids=pos, past_key_values=cache, use_cache=True)
+            del cache
+        finally:
+            for hook in hooks:
+                hook.remove()
+        return best.view(len(kv), heads, -1, n).amax(2)
+
+    @staticmethod
+    def _midrank(x):
+        """Ascending midrank percentile in [0, 1]; equal values share a rank."""
+        M = x.numel()
+        if M < 2:
+            return torch.zeros_like(x, dtype=torch.float64)
+        xs = x.double()
+        less = (xs[None, :] < xs[:, None]).sum(1).double()
+        eq = (xs[None, :] == xs[:, None]).sum(1).double()
+        return (less + 0.5 * (eq - 1)) / (M - 1)
+
+    def _contrast(self, mask, Z, N, ntail, w=None):
+        """Swap rows inside each head's boundary band; every head keeps its row count. Returns (mask, swapped, free)."""
+        w = CONTRAST_W if w is None else w
+        L, H, nbody = mask.shape
+        nfree = nbody - ntail
+        out = mask.clone()
+        swapped = free = 0
+        for l in range(L):
+            for h in range(H):
+                sel = mask[l, h, :nfree]
+                z, nn = Z[l, h, :nfree], N[l, h, :nfree]
+                kept, ev = sel.nonzero().squeeze(1), (~sel).nonzero().squeeze(1)
+                m = kept.numel()
+                b = min(m // 10, ev.numel())
+                free += m
+                if b == 0:
+                    continue
+                # lowest b kept and highest b evicted by Z; stable sorts so ties fall to the earlier position
+                lo = kept[_order(z[kept], [kept], asc=True)[:b]]
+                hi = ev[_order(z[ev], [ev], asc=False)[:b]]
+                band = torch.cat([lo, hi])
+                was = torch.cat([torch.ones(b, dtype=torch.bool, device=band.device), torch.zeros(b, dtype=torch.bool, device=band.device)])
+                F = KVCompressor._midrank(z[band]) + w * KVCompressor._midrank(nn[band])
+                # tie-breaks: higher F, originally selected, higher Z, earlier position
+                idx = torch.arange(band.numel(), device=band.device)
+                keys = sorted(idx.tolist(), key=lambda j: (-float(F[j]), -int(was[j]), -float(z[band[j]]), int(band[j])))
+                chosen = band[torch.tensor(keys[:b], device=band.device)]
+                newsel = torch.zeros_like(sel)
+                newsel[kept] = True
+                newsel[band] = False
+                newsel[chosen] = True
+                swapped += int((newsel & ~sel).sum())
+                out[l, h, :nfree] = newsel
+        return out, swapped, free
 
     def _select(self, S, nsink, nbody, ntail):
         # Keep mask over the body: [layers, heads, nbody] for head units, [layers, nbody] for layer units.
@@ -1514,6 +1604,15 @@ class KVCompressor:
             else:
                 scores = self._scores(kv) if self.score in ("kvzap", "ea") else self._recon_scores(kv, info)
             mask = self._select(scores, nsink, nbody, ntail)
+            if CONTRAST:
+                if self.score != "kvzap" or self.unit != "head":
+                    raise ValueError("KVH_CONTRAST=1 needs KVH_SCORE=kvzap and head units")
+                N = self._probe_scores(kv)
+                mask, nsw, nfr = self._contrast(mask, scores[:, :, nsink:], N[:, :, nsink:], ntail)
+                if self.log:
+                    with open(self.log, "a") as fh:
+                        fh.write(json.dumps({"contrast_swapped": nsw, "contrast_free": nfr}) + "\n")
+                del N
             layout = self._layout(mask, ntail, steps, tstep, H, var)
             if self.lossless_pred:
                 dec_steps, dec_tail = self._read_steps(header)
