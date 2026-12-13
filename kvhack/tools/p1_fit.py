@@ -197,7 +197,12 @@ def basis(a, stats):
 def analyse(a, docs, tok, model):
     torch.backends.cuda.matmul.allow_tf32 = False
     A = torch.load(a.assets, map_location="cpu", weights_only=True)
-    rk, rv = int(A["rk"]), int(A["rv"])
+    # the coded ranks, which may be narrower than the stored basis (a wider basis serves several rate points)
+    rk = int(a.rk) if a.rk else int(A["rk"])
+    rv = int(a.rv) if a.rv else int(A["rv"])
+    if rk > A["mats"][0]["Uq"].shape[1] or rv > A["mats"][1]["Uq"].shape[1]:
+        raise SystemExit(f"coded ranks {rk}/{rv} exceed the stored basis")
+    print(f"coded ranks rk={rk} rv={rv}, stored {A['rk']}/{A['rv']}", flush=True)
     rs = [rk, rv, rk, rv]
     mats = [P.dequant(m) for m in A["mats"]]
     mats = [{"off": m["off"].cuda(), "scale": m["scale"].cuda(), "U": m["U"].cuda()} for m in mats]
@@ -263,6 +268,12 @@ def analyse(a, docs, tok, model):
         print(f"TARGET {target}: f={f:.4f} B/token={bpt:.1f} err {err}", flush=True)
     json.dump(out, open(a.out, "w"), indent=1)
     print("wrote", a.out, flush=True)
+    if a.write_steps:
+        steps = {t: float(v["f"]) for t, v in out["targets"].items()}
+        A["steps"] = {**{str(k): float(v) for k, v in (A.get("steps") or {}).items()}, **steps}
+        A["step_ranks"] = {"rk": rk, "rv": rv}
+        torch.save(A, a.assets)
+        print("steps in assets", A["steps"], "assets", os.path.getsize(a.assets), "B", flush=True)
 
 
 def main():
@@ -275,6 +286,7 @@ def main():
     ap.add_argument("--out", default="p1_an.json")
     ap.add_argument("--targets", default="983")
     ap.add_argument("--min-free", type=float, default=22.0, help="GiB that must be free before loading the model")
+    ap.add_argument("--no-write-steps", dest="write_steps", action="store_false", help="do not add the step table to the assets")
     a = ap.parse_args()
     free, total = torch.cuda.mem_get_info()
     print(f"gpu free {free / 2**30:.1f} of {total / 2**30:.1f} GiB", flush=True)

@@ -29,6 +29,12 @@ except ImportError:  # the judge loads this file by path
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import tcoder
 
+# The rate point this file codes. The step for it comes from the assets' step table (tools/p1_fit.py an --targets),
+# so 983 / 819 / 700 are one pack away each and never need a refit. RK / RV are the coded ranks per block.
+TARGET = "983"
+RK = 1024
+RV = 512
+
 THETA = 1_000_000.0
 GSTRIDE = 2048  # group ids per matrix part (component index < GSTRIDE); hi groups at 0.., lo groups at GSTRIDE..
 LO_BITS = 6
@@ -104,9 +110,17 @@ class KVCompressor:
             path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
         a = torch.load(path, map_location="cpu", weights_only=True)
         self.blocks = [list(b) for b in a["blocks"]]
-        self.rk = int(os.environ.get("KVH_PCA_RK", "1024"))
-        self.rv = int(os.environ.get("KVH_PCA_RV", "512"))
-        f = float(os.environ.get("KVH_PCA_F", "1.0"))
+        self.rk = int(os.environ.get("KVH_PCA_RK", "") or RK)
+        self.rv = int(os.environ.get("KVH_PCA_RV", "") or RV)
+        target = os.environ.get("KVH_PCA_TARGET", "") or TARGET
+        steps = a.get("steps") or {}
+        fv = os.environ.get("KVH_PCA_F", "")
+        if not fv:
+            if str(target) not in {str(k) for k in steps}:
+                raise ValueError(f"assets hold no step for {target} B/token: {sorted(steps)}")
+            fv = [v for k, v in steps.items() if str(k) == str(target)][0]
+        f = float(fv)
+        self.target = target
         fk = os.environ.get("KVH_PCA_FK", "")
         fv = os.environ.get("KVH_PCA_FV", "")
         self.fk = float(fk) if fk else f

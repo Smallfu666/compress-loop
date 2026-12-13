@@ -8,6 +8,7 @@ Usage: python kvhack/tools/p1_pack.py --assets assets.pt --out-dir out/p1_pca145
 """
 import argparse
 import os
+import re
 import shutil
 import sys
 
@@ -24,6 +25,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--assets", required=True)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--target", default="983", help="the B/token point to bake as TARGET (983 / 819 / 700)")
     ap.add_argument("pairs", nargs="*", help="KVH_PCA_*=value")
     a = ap.parse_args()
     vals = dict(p.split("=", 1) for p in a.pairs)
@@ -31,18 +33,34 @@ def main():
     n = os.path.getsize(a.assets)
     if n > LIMIT:
         raise SystemExit(f"assets.pt is {n} B, over the judge's {LIMIT} B limit")
-    text, used = pack_v10.bake(open(SRC).read(), vals)
+    src = open(SRC).read()
+    if src.count('TARGET = "983"') != 1:
+        raise SystemExit("cannot locate the TARGET constant in solutions/p1_pca.py")
+    text = src.replace('TARGET = "983"', f'TARGET = "{a.target}"')
+    # The diagnostic log is the one lookup that must not survive: the judge's file never writes a file. The rate
+    # point, the ranks and the assets path stay readable from the environment with the header constant as the default,
+    # so one frozen compress.py serves 983 / 819 / 700 and rk up to the stored basis.
+    log = 'os.environ.get("KVH_PCA_LOG", "") or None'
+    if text.count(log) != 1:
+        raise SystemExit("cannot locate the KVH_PCA_LOG lookup in solutions/p1_pca.py")
+    text = text.replace(log, "None")
+    used = {"TARGET": a.target}
     text = pack_v10.inline_codec(text, open(CODEC).read())
     text = pack_v10.drop_unused(text)
     if "sys.path" in text:
         raise SystemExit("a sys.path change is left in compress.py")
+    reads = set(re.findall(r'os\.environ\.get\("(KVH_\w+)"', text))
+    if reads - {"KVH_PCA_ASSETS", "KVH_PCA_RK", "KVH_PCA_RV", "KVH_PCA_F", "KVH_PCA_TARGET", "KVH_PCA_FK", "KVH_PCA_FV"}:
+        raise SystemExit(f"unexpected environment reads in compress.py: {sorted(reads)}")
+    if vals:
+        raise SystemExit(f"this packer takes no KVH_* pairs (the file reads them at run time): {sorted(vals)}")
     mods = pack_v10.check_imports(text, replay=True)
     out = os.path.join(a.out_dir, "compress.py")
     with open(out, "w") as f:
         f.write(text)
     shutil.copyfile(a.assets, os.path.join(a.out_dir, "assets.pt"))
     print(f"wrote {out} sha256={pack_v10.sha256(out)} size={os.path.getsize(out)} imports={sorted(mods)} "
-          f"baked={ {k: vals.get(k, 'default') for k in sorted(used)} }")
+          f"default TARGET={a.target} rk/rv from the header (1024/512), env may override")
     print(f"assets.pt {n} B ({n / 2**20:.2f} MiB) sha256={pack_v10.sha256(os.path.join(a.out_dir, 'assets.pt'))}")
 
 
