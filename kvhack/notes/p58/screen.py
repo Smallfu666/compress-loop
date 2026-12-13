@@ -11,7 +11,7 @@ import transformers
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from notes.p29.screen import harness, REV, aggregate, bench2
-from notes.p46.screen import panel_items
+from notes.p58.panels import panel_items
 from notes.p56.audit import PACK as DIR, ASSET, CODE, digest
 from notes.p58.fit import build
 
