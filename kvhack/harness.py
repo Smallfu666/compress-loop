@@ -67,6 +67,10 @@ def kvh_attention(module, query, key, value, attention_mask, **kw):
 
 # cuDNN attention builds a new plan (nvrtc compile) for every new key length; decode changes it every step.
 torch.backends.cuda.enable_cudnn_sdp(False)
+# KVH_SDPA=math: run every attention on the math backend, to measure how much greedy outputs depend on kernels.
+if os.environ.get("KVH_SDPA") == "math":
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(False)
 AttentionInterface.register("kvh", kvh_attention)
 AttentionMaskInterface.register("kvh", sdpa_mask)
 
