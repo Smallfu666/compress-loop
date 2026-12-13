@@ -256,6 +256,17 @@ class KVCompressor:
                       f"kept_ref={int(ref.sum())} kept_mine={int(mine.sum())} "
                       f"topq_layer_count mean={float(count[top].mean()):.1f} max={float(count.max()):.0f}", flush=True)
         else:
+            if os.environ.get("KVH_H_DIAG", ""):
+                # how much of the token axis does "any layer selects it" cover, at ref20's own keep fractions?
+                nb = n - REF_SINK
+                parts = []
+                for kf in (0.05, 0.10, 0.20):
+                    mk = ref_select(S, REF_SINK, nb, min(REF_TAIL, nb - 1), kf)
+                    uni = mk.any(0)
+                    cnt = mk.sum(0).float()
+                    parts.append(f"keep={kf:.2f} union={100.0 * float(uni.float().mean()):.1f}% "
+                                 f"union_n={int(uni.sum())} maxlayers={int(cnt.max())}")
+                print(f"UNION n={n} " + " | ".join(parts), flush=True)
             order = body[S[:, :, 1:].amax(1).amax(0).argsort(descending=True)]
             top = order[:m]
         if self.tail > 0:  # the tail window always gets the top rate, as v10 forces its last rows

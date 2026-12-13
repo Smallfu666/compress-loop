@@ -139,6 +139,17 @@ elif [ "$MODE" = h2g ]; then
   run g_rule_16k 16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0 KVH_H_UNIFORM_BELOW=6144
   run g_u2536_16k 16384 "" $T KVH_H_Q=1.0 KVH_PCA_F=2.5362
   cp "$A" out/assets_merged.pt
+elif [ "$MODE" = h2h ]; then
+  T="KVH_H_MODE=tier"
+  export KVH_H_DIAG=1
+  echo "== 8k identity =="
+  python kvhack/harness.py kvhack/solutions/identity.py --lengths 8192 --per-task 1 --skip 8 --revision $REV \
+    --out out/ident_8k.jsonl > out/ident_8k.log 2>&1
+  echo "IDENT8K rc=$? rows=$(wc -l < out/ident_8k.jsonl) $(date +%H:%M:%S)"
+  run h_tier8k  8192 out/ident_8k.jsonl $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
+  run h_tier16k 16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0 KVH_H_UNIFORM_BELOW=6144
+  run h_tier4k  4096 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0 KVH_H_UNIFORM_BELOW=6144
+  cp "$A" out/assets_merged.pt
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
