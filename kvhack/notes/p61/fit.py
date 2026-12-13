@@ -84,7 +84,7 @@ def train(model,tok,pair,samples):
 
 
 @torch.no_grad()
-def evaluate(model,tok,original,variant,gains,held):
+def evaluate(model,tok,original,variant,gains,held,exhaustive=False):
     results = {}
     for kind in ("text","symbols"):
         totals = {a:dict(spans=0,tokens=0,opening=0,late=0,kl=0.,wire=0) for a in ("control","dual")}
@@ -110,7 +110,7 @@ def evaluate(model,tok,original,variant,gains,held):
             assert all(torch.equal(a,b) for a,b in zip(obj[1],other[1]))
             decoded = original[1].decompress(obj)
             corrected = variant[1].decompress(other)
-            if i<2:
+            if i<2 or exhaustive:
                 verify = apply_gains(decoded,gains)
                 assert all(torch.equal(x,y) for ax,ay in zip(verify,corrected) for x,y in zip(ax,ay))
                 del verify
@@ -120,11 +120,11 @@ def evaluate(model,tok,original,variant,gains,held):
                 kl = (prior.exp()*(prior-lp)).sum(-1)
                 assert torch.isfinite(kl).all()
                 tally(m,valid & (lp.argmax(-1)==gold).view(Q,T))
-                m["kl"] += float(kl.mean())/HOLD
+                m["kl"] += float(kl.mean())/(len(held)//2)
                 m["wire"] += wire
             del decoded,corrected,raw,kv,prior,lp
         for m in totals.values():
-            m["ratio"] = N*147456*HOLD/m["wire"]
+            m["ratio"] = N*147456*(len(held)//2)/m["wire"]
         results[kind] = dict(full=full,**totals)
         print(kind,results[kind],flush=True)
     return results
