@@ -39,6 +39,11 @@ which the parent lost.
 `json/math/os/torch` only. Verified on CPU that with no environment set it reconstructs the exact byte count the
 env-driven B3 arm produced (879,689 B on a synthetic 400-token cache).
 
+## Superseded by `out/p1_pca145_c4/`
+
+The same assets' V basis widened to rank 1024 and the step coarsened to 1.7764 keeps this exact score (12.90/13, P
+99.23) at **111.17x** instead of 97.67x. Use C4 unless something in the 129-item panel says otherwise.
+
 ## Open
 
 - Not measured: LongBench, MRCR, 4k/8k, and anything past these 13 items. That is the 129-item panel's job.
