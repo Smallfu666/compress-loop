@@ -37,6 +37,13 @@ def run(part):
     pack = ROOT / "p109-ref758-1eeb98"
     folder = ROOT / "p29-primary" / "out"
     complete(folder)
+    code = (pack / "compress.py").read_bytes()
+    asset = (pack / "assets.pt").read_bytes()
+    assert 0 < len(code) <= 1 << 20 and len(asset) == 100763271
+    compile(code, "compress.py", "exec")
+    hashes = dict(code=hashlib.sha256(code).hexdigest(), assets=hashlib.sha256(asset).hexdigest(),
+                  code_bytes=len(code), asset_bytes=len(asset))
+    del code, asset
     assert hashes["code"] == BASE and hashes["assets"] == ASSET
     baseline = files(SRC, CODE, REFERENCE_ASSET)
     tok = harness.AutoTokenizer.from_pretrained(harness.MODEL, revision=REV, local_files_only=True)
