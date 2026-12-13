@@ -15,7 +15,7 @@ class KVCompressor(Predictive):
         return max(0,(base[0]*726-used-8192)//70)
 
     @staticmethod
-    def blocks(kv):
+    def head_views(kv):
         return [t[0] for pair in kv for t in pair]
 
     @staticmethod
@@ -35,8 +35,8 @@ class KVCompressor(Predictive):
         base = super().compress(kv,queries,info)
         n = base[0][0]
         count = self.room(base)
-        original = self.blocks(kv)
-        approx = self.blocks(super().decompress(base))
+        original = self.head_views(kv)
+        approx = self.head_views(super().decompress(base))
         axes,diagonal = self.salience
         scores = []
         for l,(x,y) in enumerate(zip(original,approx)):
@@ -60,7 +60,7 @@ class KVCompressor(Predictive):
         base,packet = archive
         ids,scale,octets = (x.cuda() for x in packet)
         out = super().decompress(base)
-        dst = self.blocks(out)
+        dst = self.head_views(out)
         q = torch.stack((octets & 15,octets >> 4),2).flatten(1)
         error = (q.float()-7)*scale[:,None].float()
         for i,sl,h,t in self.groups(ids,base[0][0]):
