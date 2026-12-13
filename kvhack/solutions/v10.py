@@ -966,12 +966,15 @@ class KVCompressor:
 
     def __init__(self, model, tokenizer):
         self.score = os.environ.get("KVH_SCORE", "kvzap")
-        if self.score not in ("kvzap", "kvzip", "kvzip+", "union", "ea"):
+        if self.score not in ("kvzap", "kvzip", "kvzip+", "kvzip+gm", "union", "ea"):
             raise ValueError("KVH_SCORE must be kvzap, kvzip, kvzip+ or union")
         self.model, self.tok = model, tokenizer
         self.keep = float(os.environ.get("KVH_KEEP", "0.2"))
         self.step = (float(os.environ.get("KVH_STEP_K", "0.5")), float(os.environ.get("KVH_STEP_V", "0.7")))
         self.tailstep = float(os.environ.get("KVH_TAILSTEP", "0.5"))
+        # KVH_TAILSTEP_V: a separate tail factor for V (K keeps KVH_TAILSTEP); stored as a 4th header entry if set.
+        tv = os.environ.get("KVH_TAILSTEP_V", "")
+        self.tailstep_v = float(tv) if tv else None
         tiers = os.environ.get("KVH_TIERS", "")
         self.tiers = None
         if tiers not in ("", "off", "0"):
@@ -1188,7 +1191,7 @@ class KVCompressor:
         layers = self.model.model.layers
         qheads = layers[0].self_attn.q_proj.out_features // dim
         best = torch.full((len(kv), qheads, n), -float("inf"), device=dev, dtype=torch.float32)
-        weighted = self.score == "kvzip+"
+        weighted = self.score in ("kvzip+", "kvzip+gm")
 
         def score(attn, args, kwargs):
             li = attn.layer_idx
@@ -1218,6 +1221,10 @@ class KVCompressor:
         else:
             best.clamp_max_(0)
         # A zero projected value ranks last and still yields a finite score.
+        if self.score == "kvzip+gm":
+            # RestoreKV-GM (AutoAssumption, arXiv 2611.14844): mean over the GQA group of each query head's max
+            return (torch.logsumexp(best.float(), dim=2) - math.log(best.shape[2])).clamp_min_(
+                math.log(torch.finfo(torch.float32).tiny))
         return best.amax(2).clamp_min_(math.log(torch.finfo(torch.float32).tiny))
 
     def _probe_scores(self, kv):
@@ -1515,9 +1522,10 @@ class KVCompressor:
 
     @staticmethod
     def _read_steps(header):
-        k, v, tail = header.float().tolist()
-        steps = (k / 1e4, v / 1e4)
-        return steps, tuple(x * tail / 1e4 for x in steps)
+        h = header.float().tolist()
+        steps = (h[0] / 1e4, h[1] / 1e4)
+        tails = (h[2], h[3] if len(h) > 3 else h[2])
+        return steps, tuple(x * t / 1e4 for x, t in zip(steps, tails))
 
     def _raw_rows(self, coeff, rec, basis, mu, scale, g):
         if self.unit == "layer":
@@ -1589,9 +1597,11 @@ class KVCompressor:
         dv = H * d if self.unit == "layer" else d
         nsink, nbody = min(SINK, n), max(n - SINK, 0)
         ntail = min(TAIL, nbody)
-        steps, tstep = self.step, (self.step[0] * self.tailstep, self.step[1] * self.tailstep)
+        tv = self.tailstep if self.tailstep_v is None else self.tailstep_v
+        steps, tstep = self.step, (self.step[0] * self.tailstep, self.step[1] * tv)
         try:
-            header = torch.tensor([round(x * 1e4) for x in (*steps, self.tailstep)], dtype=torch.int64)
+            hv = (*steps, self.tailstep) if self.tailstep_v is None else (*steps, self.tailstep, self.tailstep_v)
+            header = torch.tensor([round(x * 1e4) for x in hv], dtype=torch.int64)
             if ((self.pred and not self.lossless_pred) or self.tiers or self.mult is not None or self.rnd != 0.5
                     or self.auto_shrink or self.shrink or self.norm != ("0", "0")):
                 # Use exactly the base steps the decoder reads.
