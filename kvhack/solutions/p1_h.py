@@ -52,6 +52,10 @@ MIN_TOP = 0     # floor on the number of top-level body tokens (a short item can
 TAIL = 0        # last positions forced into the top level, as v10's tail window
 UNIFORM_BELOW = 0  # short items go straight to the uniform rate: a coarse tail hurts them far more
 F_SHORT = 0.0      # step for those short items (0 = the top-level step)
+MID_BELOW = 0      # upper edge of a middle length band, where the tail needs a wider basis at a finer step
+RK_LO_MID = 512
+RV_LO_MID = 256
+F_LO_MID = 3.0
 
 THETA = 1_000_000.0
 GSTRIDE = 2048
@@ -240,6 +244,10 @@ class KVCompressor:
         self.tail = int(os.environ.get("KVH_H_TAIL", "") or TAIL)
         self.uniform_below = int(os.environ.get("KVH_H_UNIFORM_BELOW", "") or UNIFORM_BELOW)
         self.f_short = float(os.environ.get("KVH_H_F_SHORT", "") or F_SHORT)
+        self.mid_below = int(os.environ.get("KVH_H_MID_BELOW", "") or MID_BELOW)
+        self.rk_lo_mid = int(os.environ.get("KVH_H_RK_LO_MID", "") or RK_LO_MID)
+        self.rv_lo_mid = int(os.environ.get("KVH_H_RV_LO_MID", "") or RV_LO_MID)
+        self.f_lo_mid = float(os.environ.get("KVH_H_F_LO_MID", "") or F_LO_MID)
         if self.mode not in ("drop", "tier", "drop_ref", "refcheck"):
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
         self.w = a.get("w")
@@ -316,6 +324,7 @@ class KVCompressor:
         body = torch.arange(1, n, device=dev)
         nbody = max(int(body.numel()), 1)
         short = bool(self.uniform_below and n <= self.uniform_below)
+        mid = bool(not short and self.mid_below and n <= self.mid_below)
         q = 1.0 if short else self.q
         m = min(nbody, max(1, int(round(q * nbody)), self.min_top))
         if self.mode in ("drop_ref", "refcheck"):
@@ -377,10 +386,12 @@ class KVCompressor:
             rest[0] = False
             rest[keep] = False
             rows = [keep.nonzero().squeeze(1), rest.nonzero().squeeze(1)]
-            ranks = [[self.rk, self.rv, self.rk, self.rv],
-                     [self.rk_lo, self.rv_lo, self.rk_lo, self.rv_lo]]
+            rk_lo = self.rk_lo_mid if mid else self.rk_lo
+            rv_lo = self.rv_lo_mid if mid else self.rv_lo
+            f_lo = self.f_lo_mid if mid else self.f_lo
+            ranks = [[self.rk, self.rv, self.rk, self.rv], [rk_lo, rv_lo, rk_lo, rv_lo]]
             fs = self.f_short if (short and self.f_short) else None
-            steps = [[fs or self.fk, fs or self.fv], [self.f_lo, self.f_lo]]
+            steps = [[fs or self.fk, fs or self.fv], [f_lo, f_lo]]
         extra = {"keep": _pack_bits(keep)}
         syms, grps, modes = [], [], []
         for t, rr in enumerate(rows):

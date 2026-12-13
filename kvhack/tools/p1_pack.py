@@ -83,7 +83,8 @@ def main():
     allowed = {"KVH_PCA_ASSETS", "KVH_PCA_RK", "KVH_PCA_RV", "KVH_PCA_F", "KVH_PCA_TARGET", "KVH_PCA_FK",
                "KVH_PCA_FV", "KVH_H_MODE", "KVH_H_Q", "KVH_H_RK_LO", "KVH_H_RV_LO", "KVH_H_F_LO",
                "KVH_H_MIN_TOP", "KVH_H_TAIL", "KVH_H_UNIFORM_BELOW", "KVH_H_DIAG", "KVH_H_REF",
-               "KVH_H_F_SHORT", "KVH_H_PROTECT", "KVH_H_SLIM"}
+               "KVH_H_F_SHORT", "KVH_H_PROTECT", "KVH_H_SLIM",
+               "KVH_H_MID_BELOW", "KVH_H_RK_LO_MID", "KVH_H_RV_LO_MID", "KVH_H_F_LO_MID"}
     if reads - allowed:
         raise SystemExit(f"unexpected environment reads in compress.py: {sorted(reads)}")
     if vals:
