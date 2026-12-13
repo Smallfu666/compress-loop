@@ -30,7 +30,7 @@ def build():
     assert hashlib.sha256(code).hexdigest()==CODE and code==(SRC/"compress.py").read_bytes()
     for old,new in (
         (b"q, step = self.quantized(self.analyze(kv), n)",b"codes = self.analyze(kv)\n        q, step = self.quantized(codes,n)\n        dc = self.make_offsets(codes,q,step)\n        del codes"),
-        (b"for k,v in stream.items()}", b"for k,v in stream.items()}, dc"),
+        (b"v.cpu() if torch.is_tensor(v) else v for k,v in stream.items()}", b"v.cpu() if torch.is_tensor(v) else v for k,v in stream.items()}, dc"),
         (b"n, step, sink, _ = archive",b"n, step, sink, _, _ = archive"),
         (b"coeff = self.symbols(archive).T.float() * step",b"coeff = self.restore(archive) * step"),
         (b"payload = [header[2],*side]",b"payload = [header[2],*header[4],*side]"),
