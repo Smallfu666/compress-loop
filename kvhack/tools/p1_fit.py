@@ -172,13 +172,13 @@ def basis(a, stats):
             t1 = time.time()
             C = st["C"].cuda()
             lam, U = torch.linalg.eigh(C)
-            lam, U = lam.flip(0), lam.flip(1)
+            lam, U = lam.flip(0), U.flip(1)
             del C
             ev = lam.clamp_min(0)
             tot = float(ev.sum())
             cum = (ev.cumsum(0) / tot).cpu()
             print(f"eigh b{b} {'KV'[j]} {time.time() - t1:.0f}s trace/D={tot / lam.numel():.3f} energy@r "
-                  + " ".join(f"{r}:{float(cum[r - 1]):.4f}" for r in (64, 128, 256, 512, 768, 1024, 1536, 2048)),
+                  + " ".join(f"{r}:{float(cum[r - 1]):.4f}" for r in (64, 128, 256, 512, 768, 1024, 1536, 2048) if r <= len(cum)),
                   flush=True)
             off = st["shift"] + st["scale"] * st["m"]
             r = min([a.rk, a.rv, a.rk, a.rv][2 * b + j], U.shape[1])
