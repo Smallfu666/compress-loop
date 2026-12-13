@@ -1,0 +1,67 @@
+
+PRIOR = [25,26,27,28,29,31,32,33,34,35,45,46,75,102,106,107,122,133,137,147,155,158,163,165,167,170,173,179,181,185,191,197,199,207,234,256]
+
+def supports(raw,queries):
+    first,second = [],[]
+    for (k,_),q in zip(raw,queries):
+        h = q[0].reshape(8,-1,128).float()
+        w = (h@k[0,:,:-128].float().transpose(1,2)/128**.5).softmax(-1)
+        first.append(w[:,::2,1:].mean(1))
+        second.append(w[:,1::2,1:].mean(1))
+    a,b = torch.cat(first),torch.cat(second)
+    n = a.size(1)
+    def pool(x):
+        pad = x.new_zeros((288,31))
+        y = torch.cat((pad,x,pad),1).double().cumsum(1)
+        y = torch.cat((y.new_zeros((288,1)),y),1)
+        return (y[:,63:]-y[:,:-63]).float()
+    block = pool(a)
+    admitted = torch.zeros_like(b,dtype=torch.bool)
+    admitted.scatter_(1,block.topk(n//5,1).indices,True)
+    focus = b.masked_fill(~admitted,0)
+    weighted = focus.clone()
+    weighted[PRIOR] *= 2
+    budget = 288*(n+128)//1000
+    i = weighted.flatten().topk(budget).indices
+    return ((i//n)*(n+129)+i%n+1).sort().values.int()
+
+
+class KVCompressor(Readout):
+    @staticmethod
+    def groups(idx,n):
+        layer = idx.long()//(8*n)
+        offset = 0
+        for i,count in enumerate(torch.bincount(layer,minlength=36).tolist()):
+            if count:
+                sl = slice(offset,offset+count)
+                loc = idx[sl].long()
+                yield i,sl,loc//n%8,loc%n
+            offset += count
+
+    @torch.no_grad()
+    def compress(self,kv,queries,info):
+        base = super().compress(kv,queries,info)
+        n = kv[0][0].shape[2]
+        idx = supports(kv,queries)
+        decoded = super().decompress(base)
+        residual = torch.empty((len(idx),2,128),device=idx.device)
+        for l,sl,h,t in self.groups(idx,n):
+            for j in range(2):
+                residual[sl,j] = kv[l][j][0,h,t].float()-decoded[l][j][0,h,t].float()
+        scale = residual.abs().mean(-1).half()
+        signs = (residual>=0).view(-1,2,16,8).int()
+        packed = (signs<<torch.arange(8,device=idx.device)).sum(-1).byte()
+        return base,(idx.cpu(),scale.cpu(),packed.cpu())
+
+    @torch.no_grad()
+    def decompress(self,packet):
+        base,patch = packet
+        decoded = super().decompress(base)
+        n = decoded[0][0].shape[2]
+        idx,scale,bits = (x.cuda() for x in patch)
+        signs = (bits[...,None].int()>>torch.arange(8,device=idx.device))&1
+        delta = (2*signs.reshape(-1,2,128).float()-1)*scale[:,:,None].float()
+        for l,sl,h,t in self.groups(idx,n):
+            for j,x in enumerate(decoded[l]):
+                x[0,h,t] = (x[0,h,t].float()+delta[sl,j]).to(x.dtype)
+        return decoded
