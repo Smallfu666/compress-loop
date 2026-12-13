@@ -190,6 +190,12 @@ elif [ "$MODE" = h2n ]; then
   run n_q25p_16k  16384 "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
   run n_q20p_16k  16384 "" $T $P KVH_H_Q=0.20 KVH_H_RK_LO=128 KVH_H_RV_LO=64 KVH_H_F_LO=6.0
   run n_q25p_lo256_16k 16384 "" $T $P KVH_H_Q=0.25 KVH_H_RK_LO=256 KVH_H_RV_LO=128 KVH_H_F_LO=4.5
+elif [ "$MODE" = h2p ]; then
+  T="KVH_H_MODE=tier"
+  # Benchmark 組長的假設：16k 全均勻、把 rank 砍掉（不是把 step 弄粗），能不能在 250x+ 保住 UUID 題
+  run p_u_rk640_rv512_f22  16384 "" $T KVH_H_Q=1.0 KVH_PCA_RK=640 KVH_PCA_RV=512
+  run p_u_rk768_rv640_f22  16384 "" $T KVH_H_Q=1.0 KVH_PCA_RK=768 KVH_PCA_RV=640
+  run p_u_rk512_rv256_f15  16384 "" $T KVH_H_Q=1.0 KVH_PCA_RK=512 KVH_PCA_RV=256 KVH_PCA_F=1.5
 else
   T="KVH_H_MODE=tier"
   run h2q25lo64_16k  16384 "" $T KVH_H_Q=0.25 KVH_H_RK_LO=64  KVH_H_RV_LO=32  KVH_H_F_LO=6.0
