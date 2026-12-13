@@ -26,7 +26,7 @@ COUNT = 4
 def unit():
     torch.manual_seed(930)
     for scale in (.1,1.,31.,1000.):
-        x = torch.randn(64,37,device="cuda")[:,2:34]*scale
+        x = (torch.randn(64,37,device="cuda")*scale)[:,2:34]
         assert not x.is_contiguous()
         # Rounding a single coordinate of the unconstrained optimum gives the closest parity point.
         q = nearest(x)
