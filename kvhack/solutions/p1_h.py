@@ -166,6 +166,8 @@ class KVCompressor:
         self.tail = int(os.environ.get("KVH_H_TAIL", "") or TAIL)
         if self.mode not in ("drop", "tier", "drop_ref", "refcheck"):
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
+        self.w = a.get("w")
+        self.b = a.get("b")
         self.ref = None
         refp = os.environ.get("KVH_H_REF", "")
         if self.mode == "refcheck":
@@ -176,8 +178,6 @@ class KVCompressor:
             r = object.__new__(m.KVCompressor)
             r.w, r.b, r.unit, r.keep, r.score, r.seen = self.w, self.b, "layer", self.q, "kvzap", {}
             self.ref = r
-        self.w = a.get("w")
-        self.b = a.get("b")
         self.mats = []
         for b in range(len(self.blocks)):
             for j in (0, 1):

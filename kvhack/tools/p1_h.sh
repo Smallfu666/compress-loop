@@ -98,9 +98,9 @@ elif [ "$MODE" = h2d ]; then
   cp "$A" out/assets_merged.pt
 elif [ "$MODE" = h2e ]; then
   R="KVH_H_MODE=drop_ref"
-  C="KVH_H_MODE=refcheck"
+  RC="KVH_H_MODE=refcheck"
   export KVH_H_REF=kvhack/out/k19_758/compress.py
-  run e_ref20_16k  16384 "" $C KVH_H_Q=0.20
+  run e_ref20_16k  16384 "" $RC KVH_H_Q=0.20
   run e_q30_16k    16384 "" $R KVH_H_Q=0.30
   run e_q35_16k    16384 "" $R KVH_H_Q=0.35
   run e_q40_16k    16384 "" $R KVH_H_Q=0.40
@@ -108,7 +108,7 @@ elif [ "$MODE" = h2e ]; then
   python kvhack/harness.py kvhack/solutions/identity.py --lengths 4096 --per-task 1 --skip 8 --revision $REV \
     --out out/ident_4k.jsonl > out/ident_4k.log 2>&1
   echo "IDENT4K rc=$? rows=$(wc -l < out/ident_4k.jsonl) $(date +%H:%M:%S)"
-  run e_ref20_4k  4096 out/ident_4k.jsonl $C KVH_H_Q=0.20
+  run e_ref20_4k  4096 out/ident_4k.jsonl $RC KVH_H_Q=0.20
   run e_q35_4k    4096 out/ident_4k.jsonl $R KVH_H_Q=0.35
   run e_q40_4k    4096 out/ident_4k.jsonl $R KVH_H_Q=0.40
   cp "$A" out/assets_merged.pt
