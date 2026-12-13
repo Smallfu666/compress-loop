@@ -1,0 +1,245 @@
+{
+ "id": "sc2_gradient",
+ "agent": "ds-SC2",
+ "date": "2026-12-13",
+ "branch": "research/ds-latent",
+ "question": "is |dL/dKV| a new KV eviction axis, or a re-derivation of a signal the team already has?",
+ "gpu_used": 0,
+ "wall_s": 968.5,
+ "setup": {
+  "model": "Qwen/Qwen3-0.6B",
+  "revision": null,
+  "ntok": 512,
+  "abl_layer": 0,
+  "keep": 0.03,
+  "nlayers": 28,
+  "n_kv_heads": 8,
+  "n_threads": 2,
+  "items": [
+   "niah_single_1",
+   "vt",
+   "qa_1"
+  ],
+  "device": "cpu",
+  "gradient": "K/V detached to leaves inside the attention function, one backward on the mean next-token cross-entropy over the 512 context tokens",
+  "damage": "row (head, token) removed at layer 0 by an additive -1e9 mask column, full 28-layer forward, damage = loss - loss(all rows kept)"
+ },
+ "gate_1_same_signal": {
+  "question": "is the gradient ranking reproducible by a KVzap-shaped linear read of the hidden state?",
+  "reading": "Spearman rho(probe->grad prediction, gradient saliency), held-out RULER item",
+  "value": 0.3767,
+  "per_heldout_item": {
+   "niah_single_1": 0.4063,
+   "vt": 0.4532,
+   "qa_1": 0.2705
+  },
+  "in_sample": [
+   0.4042,
+   0.5301,
+   0.8775
+  ],
+  "lambda_sweep": {
+   "0.0001": 0.3687,
+   "0.01": 0.3691,
+   "0.1": 0.3719,
+   "1.0": 0.3767,
+   "10.0": 0.3739,
+   "100.0": 0.3105,
+   "1000.0": 0.1417
+  },
+  "lambda_chosen": 1.0,
+  "threshold_dead": 0.8,
+  "same_signal": false,
+  "probes_are_an_upper_bound": true,
+  "caveats": [
+   "The shipped nvidia/KVzap-linear-Qwen3-8B probe cannot be applied here: its input_dim is 4096, Qwen3-0.6B's hidden is 1024. This is a form-matched refit at KVzap's own tap point (self_attn module input), not the shipped probe.",
+   "The probe is fitted to the gradient itself, which is the most favourable possible linear read; a probe fitted to a proxy target would score lower.",
+   "1536 training rows against 1024 features is far weaker than KVzap's 1.2M training samples, so this number is a lower bound on what a well-trained probe could reach. The lambda sweep (0.37-0.38 flat over four orders of magnitude) shows the fit is not on a knife edge, but the bias direction is toward 'not the same signal'.",
+   "In-sample rho is 0.40/0.53/0.88, so the fit is not broken; the gap to held-out is the signal being context-specific, which is exactly the claim under test."
+  ]
+ },
+ "cheap_baselines": {
+  "rho_grad_norm_l0": {
+   "niah_single_1": -0.1215,
+   "vt": -0.1503,
+   "qa_1": 0.0754
+  },
+  "rho_grad_mass_l0": {
+   "niah_single_1": 0.4649,
+   "vt": 0.4147,
+   "qa_1": 0.278
+  },
+  "rho_grad_wanda_l0": {
+   "niah_single_1": 0.9421,
+   "vt": 0.9334,
+   "qa_1": 0.87
+  },
+  "rho_grad_wanda_mean_all_layers": [
+   0.9907,
+   0.9908,
+   0.9692
+  ],
+  "rho_grad_norm_mean_all_layers": [
+   -0.0333,
+   -0.0641,
+   0.1293
+  ],
+  "reading": "the gradient is not a norm heuristic (rho ~ 0); it is not attention mass (0.28-0.47); the two gradient forms are redundant with each other (0.87-0.99)"
+ },
+ "gradient_certification": {
+  "question": "is the analytic |dL/dkv| the derivative of the loss it claims to differentiate?",
+  "method": "central finite difference through the same forward, at the largest-|dL/dkv| entries, with eps swept from 1e-1 to 1e-3 (stable to 3 significant figures, so the difference is converged and not truncation or roundoff)",
+  "eps": 0.01,
+  "ntok": 128,
+  "entries": [
+   {
+    "kind": "k",
+    "head": 1,
+    "token": 31,
+    "dim": 32,
+    "analytic": 0.003425392,
+    "finite_diff": 0.018268824,
+    "rel_err": 4.3334,
+    "ratio": 5.333,
+    "loss_delta": 0.00036537647247314453,
+    "fp32_noise_floor": 1.76298508644104e-07
+   },
+   {
+    "kind": "k",
+    "head": 1,
+    "token": 7,
+    "dim": 32,
+    "analytic": -0.002846696,
+    "finite_diff": -0.006699562,
+    "rel_err": 1.3535,
+    "ratio": 2.353,
+    "loss_delta": 0.00013399124145507812,
+    "fp32_noise_floor": 1.76298508644104e-07
+   },
+   {
+    "kind": "v",
+    "head": 7,
+    "token": 51,
+    "dim": 93,
+    "analytic": -0.00562261,
+    "finite_diff": -0.009822845,
+    "rel_err": 0.747,
+    "ratio": 1.747,
+    "loss_delta": 0.0001964569091796875,
+    "fp32_noise_floor": 1.76298508644104e-07
+   },
+   {
+    "kind": "v",
+    "head": 4,
+    "token": 51,
+    "dim": 82,
+    "analytic": -0.005123185,
+    "finite_diff": -0.006061792,
+    "rel_err": 0.1832,
+    "ratio": 1.183,
+    "loss_delta": 0.00012123584747314453,
+    "fp32_noise_floor": 1.76298508644104e-07
+   }
+  ],
+  "ratios": [
+   1.183,
+   1.747,
+   2.353,
+   5.333
+  ],
+  "passed": false,
+  "finding": "FAILED: autograd's gradient is 1.18x to 5.33x smaller than the converged finite difference on all four probes, i.e. it is a partial gradient, not dL/dkv. Reproduced with sdpa and with a fully explicit matmul+softmax attention, so it is not an sdpa backward bug. The detached leaf is bitwise identical to the key the forward uses (max |diff| = 0.0), and the ablation path reproduces the loss to 3e-8, so the two paths are the same function.",
+  "consequence": "every |dL/dkv| number in this report, including the ranking behind gate 2 and the rho in gate 1, is a ranking of this uncertified quantity",
+  "not_explained_by": [
+   "sdpa backward (fails identically with explicit attention)",
+   "GQA/repeat_kv (isolated tests pass at 512 tokens)",
+   "a wrong tensor (leaf == forward key, max diff 0.0)",
+   "noise (batch sd 0.0; FD stable over 3 decades of eps)"
+  ]
+ },
+ "gate_2_damage_coverage": {
+  "question": "does the gradient's top 3 % cover the measured removal damage?",
+  "reading": "cov_grad = sum of individual damages of the top-3 % rows / (nrow * mean damage of a uniform sample)",
+  "value": 0.0215,
+  "random_expectation": 0.03,
+  "threshold_promising": 0.4,
+  "threshold_dead": 0.2,
+  "item": "niah_single_1",
+  "n": 512,
+  "nrow": 4096,
+  "nsel": 123,
+  "keep": 0.03,
+  "base_loss": 0.367724,
+  "grad_path_loss": 0.367724,
+  "noise_sd": 0.0,
+  "d_uniform_mean": 0.0022326232865452766,
+  "d_uniform_sem": 0.0013690465363625157,
+  "d_uniform_n": 32,
+  "d_grad_mean": 0.001599777762482806,
+  "d_grad_sem": 0.0006246404491445533,
+  "d_grad_n": 123,
+  "d_grad_over_uniform": 0.7165,
+  "joint_set_damage": {
+   "grad": 0.29486,
+   "norm": -0.007337,
+   "mass": -0.007824,
+   "wanda": 0.492143,
+   "probe_grad": 0.192977,
+   "random_mean": 0.082285,
+   "random_sd": 0.028889,
+   "n_random_sets": 8
+  },
+  "joint_set_over_random": {
+   "grad": 3.583,
+   "norm": -0.089,
+   "mass": -0.095,
+   "wanda": 5.981,
+   "probe_grad": 2.345
+  },
+  "joint_set_sigma_over_random": {
+   "grad": 7.36,
+   "norm": -3.1,
+   "mass": -3.12,
+   "wanda": 14.19,
+   "probe_grad": 3.83
+  },
+  "damage_resolvable": true,
+  "contradiction": "the additive reading says the gradient's top-3 % rows are individually BELOW average (0.72x a uniform row, cov_grad 0.022 < the 0.030 random expectation), while removing the same set jointly costs 3.58x a random set (7.4 sigma over 8 random sets). Per-row damage is not additive here; the two readings point in opposite directions and neither is a contest score.",
+  "caveats": [
+   "One item only (niah_single_1:0), and its loss is 0.368 nats: the context is nearly deterministic, so there is little headroom and every damage is small in absolute terms. Batch-to-batch noise is 0, so the numbers are exactly reproducible, but they are still one context.",
+   "Per-row damage is not additive (notes/s2.md, declared deviation 1), so cov_grad and the joint set-over-random ratio answer different questions; both are reported.",
+   "Position 0 is excluded from every sampled set: removing it leaves query 0 with no key in both code paths.",
+   "The joint set reading uses 8 random 3 % sets; its sd is 0.029 against a mean of 0.082, so a 3.58x ratio is 7.4 sd, but 8 sets is a small sample."
+  ]
+ },
+ "verdict": {
+  "label": "DEAD",
+  "scope": "the pre-registered rule, applied to this implementation",
+  "why": "not a hidden-state read (rho=0.377) but the top 3 % covers only 0.02 of the additive damage: the ranking is different and also not the one that matters",
+  "rules": {
+   "DEAD": "rho(probe->grad) > 0.8, or rho < 0.5 with cov_grad < 0.20",
+   "PROMISING": "rho < 0.5 and cov_grad > 0.40"
+  },
+  "contradictions": [
+   "the gradient is not certified: autograd is 1.18-5.33x below the converged finite difference, so this DEAD is a statement about a broken quantity, not about the idea",
+   "the joint-set reading points the other way: removing the gradient's top 3 % at once costs 3.58x a random set (7.4 sigma) while the additive reading puts those same rows below average"
+  ],
+  "do_not_do": "do not spend the 6 SU on this. Nothing here supports it, and the gradient it would compute is the same uncertified one."
+ },
+ "what_this_does_not_show": [
+  "Nothing here is a claim about Qwen3-8B. The model is Qwen3-0.6B (28 layers, 8 KV heads) because 3060 had 17 GB free and 9.8 GB of swap already in use.",
+  "One layer (0) of 28, one measured item of three. Layer 0 is the layer the brief named, and it is also the least informative layer for a KV cache: its rows are the least contextualised.",
+  "cov_grad is an additive-coverage statistic on a single nearly-deterministic context; it is not a contest score and not a performance P.",
+  "The cost of the backward pass at 16k x 36 layers is not measured here. compress() has no compute budget in the rules, but the 60 s per item limit is real and this says nothing about it.",
+  "The KVzap comparison is a form-matched refit, not the shipped nvidia probe, which has no Qwen3-0.6B variant."
+ ],
+ "next_step": {
+  "what": "CPU only, no GPU: find why autograd's dL/dkv is a partial gradient, then repeat gate 2 on a high-loss context (qa_1, loss 3.03) and on layers 0/18/35",
+  "why": "gate 1 says the ranking is not a linear hidden-state read (rho 0.377) and the joint-set damage is 3.58x random, but the quantity being ranked is not the derivative it claims to be, so neither number can be used",
+  "est_cost_su": 0,
+  "leads": [
+   "a stop-gradient or a fused kernel somewhere in the model graph: the 28 attention calls are all accounted for, but the kernels package wraps Qwen3Attention.forward (site-packages/kernels/_internals/layer/layer.py:616)",
+   "compare dL/dhidden at layer 0 against the same finite difference: if that also disagrees, the cut is downstream of attention, not in the k path"
+  ]
+ }
+}
