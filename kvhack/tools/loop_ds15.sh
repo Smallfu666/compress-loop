@@ -20,9 +20,9 @@ pk() { local n=$1; shift
 }
 pk cov03 KVH_SELMODE=coverage
 pk glob03 KVH_SELMODE=global
-# cov06 dropped: the account has 29.75 SU left and the 3-arm job was refused
+pk cov05 KVH_SELMODE=coverage KVH_KEEP=0.05
 cd ..
 set +e
-SB_SETS="${SB_SETS:-r16}" SB_CANDS="cov03=out/cov03 glob03=out/glob03" \
+SB_SETS="${SB_SETS:-r16}" SB_CANDS="cov03=out/cov03 glob03=out/glob03 cov05=out/cov05" \
   SB_GPUS="${SB_GPUS:-1}" bash kvhack/tools/sbench.sh
 echo "sbench rc=$?"
