@@ -1,0 +1,11 @@
+
+
+class KVCompressor(Frozen):
+    def __init__(self, model, tokenizer):
+        super().__init__(model,tokenizer)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.pt")
+        self.factors = torch.load(path,weights_only=True,map_location="cuda")[0]["temporal"]
+
+    @torch.no_grad()
+    def decompress(self,archive):
+        return restore(self,super().decompress(archive),archive,self.factors)
