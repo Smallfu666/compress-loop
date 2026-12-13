@@ -42,6 +42,7 @@ RV_LO = 64
 F_LO = 6.0
 MIN_TOP = 0     # floor on the number of top-level body tokens (a short item cannot live on 900 rows)
 TAIL = 0        # last positions forced into the top level, as v10's tail window
+UNIFORM_BELOW = 0  # short items go straight to the uniform C7 rate: a coarse tail hurts them far more
 
 THETA = 1_000_000.0
 GSTRIDE = 2048
@@ -164,6 +165,7 @@ class KVCompressor:
         self.f_lo = float(os.environ.get("KVH_H_F_LO", "") or F_LO)
         self.min_top = int(os.environ.get("KVH_H_MIN_TOP", "") or MIN_TOP)
         self.tail = int(os.environ.get("KVH_H_TAIL", "") or TAIL)
+        self.uniform_below = int(os.environ.get("KVH_H_UNIFORM_BELOW", "") or UNIFORM_BELOW)
         if self.mode not in ("drop", "tier", "drop_ref", "refcheck"):
             raise ValueError("KVH_H_MODE must be drop, tier, drop_ref or refcheck")
         self.w = a.get("w")
@@ -234,7 +236,8 @@ class KVCompressor:
         S = self._scores(kv)  # [layers, heads, n]
         body = torch.arange(1, n, device=dev)
         nbody = max(int(body.numel()), 1)
-        m = min(nbody, max(1, int(round(self.q * nbody)), self.min_top))
+        q = 1.0 if (self.uniform_below and n <= self.uniform_below) else self.q
+        m = min(nbody, max(1, int(round(q * nbody)), self.min_top))
         if self.mode in ("drop_ref", "refcheck"):
             # ref20's own mask at the same keep fraction: count how many (layer, token) pairs a token wins
             mask = ref_select(S, REF_SINK, n - REF_SINK, min(REF_TAIL, n - REF_SINK - 1), self.q)
