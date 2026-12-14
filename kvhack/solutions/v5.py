@@ -31,6 +31,7 @@ LOOK = 0  # lookahead decoding is meaningless when the question is not in the pr
 CHUNK = int(os.environ.get("KVH_CHUNK", "2048"))  # context tokens replayed per reconstruction pass
 QSUB = int(os.environ.get("KVH_QSUB", "1024"))  # reconstruction queries scored at once
 TAIL = int(os.environ.get("KVH_TAIL", "16"))  # last context tokens always kept
+LSE_PATH = os.environ.get("KVH_LSE", "auto")  # auto, flash, efficient or matmul (testing only)
 RMS8 = os.environ.get("KVH_RMS8", "0") == "1"  # store the row RMS as an 8-bit log2 code instead of fp16
 ZIP = os.environ.get("KVH_ZIP", "1") == "1"  # Huffman-code the packed symbols with zlib
 LOOKMIX = os.environ.get("KVH_LOOKMIX", "max")  # how window and lookahead scores combine: max or sum
@@ -151,19 +152,31 @@ def dequant_rows(d, b, m, device):
     return q.float() * d["sc"].float() + d["lo"].float()
 
 
-def row_lse(q, k, causal, scale):
-    # Per-query log-sum-exp of the attention logits, taken from the fused attention kernel (no score matrix).
-    try:
-        return torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, 0.0, causal, False, scale=scale)[1].float()
-    except RuntimeError:
-        mask = None
+def row_lse(q, k, causal, scale, path=None):
+    # Per-query log-sum-exp of the attention logits q [1, H, m, d] x k [1, H, n, d]; causal assumes m == n.
+    # Fused kernels avoid the score matrix; the blocked matmul is the last resort.
+    path = path or LSE_PATH
+    if path in ("auto", "flash"):
+        try:
+            return torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, 0.0, causal, False, scale=scale)[1].float()
+        except Exception:
+            if path == "flash":
+                raise
+    if path in ("auto", "efficient"):
+        try:
+            out = torch.ops.aten._scaled_dot_product_efficient_attention(q, k, k, None, True, 0.0, causal, scale=scale)
+            return out[1][:, :, :q.shape[2]].float()
+        except Exception:
+            if path == "efficient":
+                raise
+    rows = []
+    for a in range(0, q.shape[2], 256):
+        lg = torch.matmul(q[:, :, a:a + 256], k.transpose(-1, -2)).float() * scale
         if causal:
-            mask = torch.ones(q.shape[2], k.shape[2], dtype=torch.bool, device=q.device).tril()[None, None]
-        lg = torch.matmul(q, k.transpose(-1, -2)).float() * scale
-        if mask is not None:
-            lg = lg.masked_fill(~mask, float("-inf"))
-        return lg.logsumexp(-1)
-
+            cols = torch.arange(k.shape[2], device=q.device)
+            lg.masked_fill_(cols[None, :] > (a + torch.arange(lg.shape[2], device=q.device))[:, None], float("-inf"))
+        rows.append(lg.logsumexp(-1))
+    return torch.cat(rows, -1)
 
 class KVCompressor:
     query_window = 1
