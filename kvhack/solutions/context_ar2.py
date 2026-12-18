@@ -55,11 +55,12 @@ def _expand(anchors, groups):
 
 
 class KVCompressor:
-    def __init__(self, model, tokenizer, *, window, step, rank):
+    def __init__(self, model, tokenizer, *, window, step, rank, forecast=True):
         if window < 0 or rank < 0 or not step > 0:
             raise ValueError("window and rank must be nonnegative and step must be positive")
         self.window = window
         self.rank = rank
+        self.forecast = forecast
         self.pca = pca.KVCompressor(model, tokenizer)
         self.pca.fk = self.pca.fv = step
 
@@ -81,7 +82,7 @@ class KVCompressor:
         del anchors
         if self.rank:
             base = self.decompress(wire)
-            wire["corrections"] = corrections.encode(kv, base, self.pca, self.rank)
+            wire["corrections"] = corrections.encode(kv, base, self.pca, self.rank, forecast=self.forecast)
         return wire
 
     @torch.no_grad()
@@ -92,5 +93,5 @@ class KVCompressor:
         if wire["groups"] is not None:
             base = _expand(base, wire["groups"])
         if "corrections" in wire:
-            return corrections.decode(base, self.pca, wire["corrections"])
+            return corrections.decode(base, self.pca, wire["corrections"], forecast=self.forecast)
         return base

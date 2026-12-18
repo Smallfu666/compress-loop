@@ -14,7 +14,7 @@ def _predictors(u, depth):
 
 
 @torch.no_grad()
-def encode(kv, base, pca, rank):
+def encode(kv, base, pca, rank, *, forecast=True):
     if rank < 1:
         raise ValueError("correction rank must be positive")
     dev = kv[0][0].device
@@ -26,8 +26,7 @@ def encode(kv, base, pca, rank):
         for m, mat in enumerate(pca._mats(dev)):
             layers, j = pca.blocks[m // 2], m % 2
             u = mat["U"]
-            b, right = _predictors(u, len(layers))
-            x = u.new_empty((len(layers), n - 1, b.shape[1]))
+            x = u.new_empty((len(layers), n - 1, u.shape[0] // len(layers)))
             for i, layer in enumerate(layers):
                 # The offset cancels, and inverse RoPE is linear.
                 delta = (kv[layer][j][0, :, 1:].float() - base[layer][j][0, :, 1:]).transpose(0, 1)
@@ -35,10 +34,13 @@ def encode(kv, base, pca, rank):
                     delta = p1.rope(delta, cos[1:], sin[1:], inverse=True)
                 x[i] = delta.flatten(1)
             x.div_(mat["scale"].view(len(layers), 1, -1))
-            z = x[:-1] @ b[:-1]
-            x[2:].baddbmm_(z[:-1] + z[1:], right, alpha=-1)
+            if forecast:
+                b, right = _predictors(u, len(layers))
+                z = x[:-1] @ b[:-1]
+                x[2:].baddbmm_(z[:-1] + z[1:], right, alpha=-1)
+                del z
             codes = x.transpose(0, 1).flatten(1) @ u
-            del x, z
+            del x
             k = min(rank, *codes.shape)
             left, s, v = torch.svd_lowrank(codes, q=min(k + 8, *codes.shape), niter=2)
             wire.append(((left[:, :k] * s[:k]).half().cpu(), v[:, :k].T.contiguous().half().cpu()))
@@ -46,7 +48,7 @@ def encode(kv, base, pca, rank):
 
 
 @torch.no_grad()
-def decode(base, pca, wire):
+def decode(base, pca, wire, *, forecast=True):
     dev = base[0][0].device
     _, heads, n, d = base[0][0].shape
     cos, sin = p1.rope_cos_sin(n, d, dev)
@@ -54,17 +56,19 @@ def decode(base, pca, wire):
     for m, mat in enumerate(pca._mats(dev)):
         layers, j = pca.blocks[m // 2], m % 2
         u = mat["U"]
-        b, right = _predictors(u, len(layers))
         left, vt = (t.to(dev, dtype=torch.float32) for t in wire[m])
         # Linear recurrence commutes with left multiplication, so synthesize only k rows.
         x = (vt @ u.T).view(len(vt), len(layers), -1)
         scale = mat["scale"].view(len(layers), -1)
-        history = []
+        if forecast:
+            b, right = _predictors(u, len(layers))
+            history = []
         for i, layer in enumerate(layers):
             row = x[:, i]
-            if i >= 2:
-                row.addmm_(history[-2] + history[-1], right[i - 2])
-            history.append(row @ b[i])
+            if forecast:
+                if i >= 2:
+                    row.addmm_(history[-2] + history[-1], right[i - 2])
+                history.append(row @ b[i])
             delta = ((left @ row) * scale[i]).view(n - 1, heads, d)
             if j == 0:
                 delta = p1.rope(delta, cos[1:], sin[1:])

@@ -23,7 +23,7 @@ def record(event, **data):
 
 def arguments():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--arms", required=True, help="comma-separated window:step:rank triples")
+    parser.add_argument("--arms", required=True, help="comma-separated window:step:rank[:direct] arms")
     parser.add_argument("--lengths", default="4096")
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument("--per-task", type=int, default=1)
@@ -34,10 +34,12 @@ def arguments():
     try:
         lengths = [int(x) for x in args.lengths.split(",")]
         for name in args.arms.split(","):
-            w, s, r = name.split(":")
-            spec = int(w), float(s), int(r)
+            w, s, r = name.removesuffix(":direct").split(":")
+            spec = int(w), float(s), int(r), not name.endswith(":direct")
             if spec[0] < 0 or spec[2] < 0 or not math.isfinite(spec[1]) or spec[1] <= 0:
                 parser.error("window and rank must be nonnegative and step finite and positive")
+            if not spec[3] and not spec[2]:
+                parser.error(":direct requires positive rank")
             if spec in arms.values():
                 parser.error(f"duplicate arm {name}")
             arms[name] = spec
@@ -104,10 +106,10 @@ def main():
     arms = {"identity": (identity.KVCompressor(model, tok), identity.KVCompressor(model, tok))}
     checks = specs.copy()
     for rank in (0, 8):
-        if not any(bool(r) == bool(rank) for _, _, r in specs.values()):
-            checks[f"3:3.2:{rank}"] = (3, 3.2, rank)
-    for name, (window, step, rank) in checks.items():
-        pair = tuple(context_ar2.KVCompressor(model, tok, window=window, step=step, rank=rank)
+        if not any(bool(r) == bool(rank) for _, _, r, _ in specs.values()):
+            checks[f"3:3.2:{rank}"] = (3, 3.2, rank, True)
+    for name, (window, step, rank, forecast) in checks.items():
+        pair = tuple(context_ar2.KVCompressor(model, tok, window=window, step=step, rank=rank, forecast=forecast)
                      for _ in range(2))
         contract(*pair)
         record("contract", arm=name, lengths=[1, 17])
@@ -118,6 +120,7 @@ def main():
 
     scores = {name: [] for name in arms}
     for index, (item, digest) in enumerate(zip(items, hashes)):
+        sizes = {}
         for name, (encoder, decoder) in arms.items():
             row = harness.run_item(model, tok, encoder, decoder, item)
             assert row["id"] == item["id"] and row["nbytes"] > 0 and row["orig"] > 0
@@ -127,6 +130,8 @@ def main():
             scores[name].append(result)
             base = scores["identity"][index]
             assert (row["n"], row["orig"]) == (base["n"], base["orig"])
+            if name in specs and sizes.setdefault(specs[name][:3], row["nbytes"]) != row["nbytes"]:
+                raise ValueError(f"forecast/direct size mismatch for {name} on {item['id']}")
             record("item", arm=name, index=index, item_hash=digest, **result)
 
     full = sum(row["score"] for row in scores["identity"])
