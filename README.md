@@ -1,17 +1,22 @@
 # compress-loop
 
-三人自由探索同一個目標：Qwen3-8B KV cache compression。正式題目以 [kvhack/](kvhack/) 為研究入口，舊的 CPU practice judge 暫停使用。
+三人團隊在 Qwen3-8B 上做的 KV cache 壓縮研究。正式題目以 [kvhack/](kvhack/) 為入口，舊的 CPU practice judge 已暫停使用。
 
 ## 最終結果（2026-12-13 比賽結束）
 
-官方唯一過線的版本是 **#1434：120.2740×、P 97.5163**——全位置 PCA，不丟任何 token。
+團隊最終榜上版本為 **#1434，120.2740×、P 97.5163**。使用全位置 PCA，保留每個 token。
 
 - [最終方法與全部數字](kvhack/notes/final-method.md)
 - [官方成績與交叉驗證](RESULTS.md)
 - 程式：[`solutions/v17_pca_allpos.py`](kvhack/solutions/v17_pca_allpos.py)（#1434）、
   [`solutions/v18_route.py`](kvhack/solutions/v18_route.py)（整題路由，已量測未送出）
 
-## 開始研究
+## 賽後研究與全隊封存
+
+- [兩層預測與 SVD 殘差實驗](kvhack/notes/palu_ar2/README.md)在 26 題公開 RULER 4K 測得 **492.92×、P 22.84**，未達 P 95，沒有送件。計入一次固定參數後，這批題目的倍率為 154.26×。
+- [分支索引與還原方式](kvhack/notes/team-archive/README.md)涵蓋賽後實驗前全部 156 個分支的歷史，包含先前未合併的研究。可直接依提交 ID 查閱當時的原始檔。
+
+## 重現研究
 
 ```bash
 git clone https://github.com/Smallfu666/compress-loop.git
@@ -23,10 +28,10 @@ cd kvhack
 使用自己的 GPU 環境；先看 [kvhack README](kvhack/README.md)。不要用根目錄的 CPU PyTorch lockfile 安裝正式題目的環境。
 
 - 先讀既有實驗： [research log](kvhack/notes/log.md)、[submission history](kvhack/notes/submissions.md)。
-- 從 `solutions/v5.py` 或其他已知候選方案開始，使用同一份 harness、相同的 dev items 與 identity baseline。
+- 先以 `solutions/identity.py` 取得同一模型的基準，再用同一份 harness 和完全相同的題目評估候選方案。
 - 壓縮時尚未看到 question：harness 預設為 question-agnostic；舊模式僅供診斷。
 - 做過的實驗不重做，成功和失敗都寫在 GitHub issue；做法見 [kvhack/SHARING.md](kvhack/SHARING.md)。
-- 三個人都可以提交到榜上，Agent 不行；提交前先在「Leaderboard submissions」issue 留言。
+- 比賽已結束。歷史送件及其限制見 [SHARING.md](kvhack/SHARING.md)。
 
 ## 去哪裡看？
 
