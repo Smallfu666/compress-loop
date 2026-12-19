@@ -36,14 +36,83 @@ def _unpack(packet, rows, width, dev):
     return q.reshape(rows, width).float()
 
 
+def _tree(order, sizes, device):
+    if (not sizes or len(order) != sum(sizes) or min(sizes) < 1
+            or sorted(order) != list(range(len(order)))):
+        raise ValueError("invalid token group lengths or permutation")
+    roots, levels = [], []
+    at = 0
+    for n in sizes:
+        nodes = [(i, 1) for i in order[at:at + n]]
+        at += n
+        depth = 0
+        while len(nodes) > 1:
+            if depth == len(levels):
+                levels.append([])
+            parents = []
+            for (i, p), (j, q) in zip(nodes[::2], nodes[1::2]):
+                levels[depth].append((i, j, math.sqrt(p / (p + q)), math.sqrt(q / (p + q))))
+                parents.append((i, p + q))
+            if len(nodes) % 2:
+                parents.append(nodes[-1])
+            nodes = parents
+            depth += 1
+        roots.append(nodes[0][0])
+    plan = []
+    for level in levels:
+        i, j, a, b = (torch.tensor(x, device=device) for x in zip(*level))
+        plan.append((i, j, a[:, None], b[:, None]))
+    return torch.tensor(roots, device=device), plan
+
+
+def _rotate(z, plan):
+    for i, j, a, b in plan:
+        x, y = z[i], z[j]
+        z[i], z[j] = a * x + b * y, b * x - a * y
+
+
+def _haar_encode(z, ids, step, value_scale, ranks):
+    tokens = ids.tolist()
+    order = sorted(range(len(tokens)), key=lambda i: tokens[max(0, i - 7):i + 1][::-1])
+    sizes = torch.unique_consecutive(ids[order], return_counts=True)[1].tolist()
+    roots, plan = _tree(order, sizes, z.device)
+    _rotate(z, plan)
+    base = _pack((z[roots] / BASE_STEP).round().int())
+    detail = None
+    if plan:
+        residual = z[torch.cat([level[1] for level in plan])]
+        for v in residual.split(ranks, dim=1)[1::2]:
+            v.div_(value_scale)
+        detail = _pack((residual / step).round().int())
+    dtype = torch.int16 if len(order) < 32768 else torch.int32
+    return torch.tensor(order, dtype=dtype), torch.tensor(sizes, dtype=dtype), base, detail, step, value_scale
+
+
+def _haar_decode(body, ranks, dev):
+    order, sizes, base, detail, step, value_scale = body
+    roots, plan = _tree(order.tolist(), sizes.tolist(), dev)
+    width = sum(ranks)
+    z = torch.empty((len(order), width), device=dev)
+    z[roots] = _unpack(base, len(roots), width, dev) * BASE_STEP
+    if plan:
+        indices = torch.cat([level[1] for level in plan])
+        residual = _unpack(detail, len(indices), width, dev) * step
+        for v in residual.split(ranks, dim=1)[1::2]:
+            v.mul_(value_scale)
+        z[indices] = residual
+    _rotate(z, reversed(plan))
+    return z
+
+
 class KVCompressor:
-    def __init__(self, model, tokenizer, *, step, boost, residual):
-        if not (0 < step < math.inf and 1 <= boost < math.inf):
-            raise ValueError("positive finite step and finite boost >= 1 required")
+    def __init__(self, model, tokenizer, *, step, boost, residual, haar=False):
+        if not (0 < step < math.inf and 0 < boost < math.inf) or (haar and not residual) or (not haar and boost < 1):
+            raise ValueError("positive steps required and Haar requires residuals")
+        self.haar = haar
         self.pca = pca.KVCompressor(model, tokenizer)
         self.step, self.boost, self.residual = step, boost, residual
         self.seen = {}
-        if residual and boost > 1:
+        if not haar and residual and boost > 1:
             asset = torch.load(os.environ["KVH_PCA_ASSETS"], map_location="cpu", weights_only=True)
             self.w, self.b = asset["w"], asset["b"]
             self.observe_prefill = self._observe
@@ -64,8 +133,6 @@ class KVCompressor:
         ids = info["input_ids"][0, 1:].to(dev)
         if ids.numel() != n - 1:
             raise ValueError("prefix length mismatch")
-        _, index = torch.unique(ids, return_inverse=True)
-        counts, repeat = _layout(index)
         cos, sin = pca.rope_cos_sin(n, 128, dev)
         matrices = []
         body = [(k[:, :, 1:], v[:, :, 1:]) for k, v in kv]
@@ -73,6 +140,10 @@ class KVCompressor:
             x = pca.block_matrix(body, self.pca.blocks[m // 2], m % 2, cos[1:], sin[1:])
             matrices.append(x.sub_(mat["off"]).div_(mat["scale"]) @ mat["U"])
         z = torch.cat(matrices, 1)
+        if self.haar:
+            return sink, _haar_encode(z, ids, self.step, self.boost, [x.size(1) for x in matrices])
+        _, index = torch.unique(ids, return_inverse=True)
+        counts, repeat = _layout(index)
         mean = z.new_zeros((len(counts), z.size(1))).index_add_(0, index, z)
         mean.div_(counts[:, None])
         base = (mean / BASE_STEP).round().int()
@@ -91,6 +162,19 @@ class KVCompressor:
         idx = index.to(torch.int16 if len(counts) <= 32768 else torch.int32).cpu()
         return sink, (idx, _pack(base), detail, flags, self.step, self.boost)
 
+    @staticmethod
+    def _dictionary_decode(body, ranks, dev):
+        idx, base, detail, flags, step, boost = body
+        index = idx.to(device=dev, dtype=torch.long)
+        counts, repeat = _layout(index)
+        z = _unpack(base, len(counts), sum(ranks), dev)[index] * BASE_STEP
+        if detail is not None:
+            delta = _unpack(detail, len(repeat), sum(ranks), dev) * step
+            if flags is not None:
+                delta[flags.to(dev)] /= boost
+            z[repeat] += delta
+        return z
+
     @torch.no_grad()
     def decompress(self, packet):
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -98,23 +182,15 @@ class KVCompressor:
         first = _unpack_sink(sink).to(dev).unflatten(0, (-1, 2))
         if body is None:
             return [tuple(t[None, :, None] for t in layer) for layer in first]
-        idx, base, detail, flags, step, boost = body
-        index = idx.to(device=dev, dtype=torch.long)
-        counts, repeat = _layout(index)
         mats = self.pca._mats(dev)
         ranks = [mat["U"].size(1) for mat in mats]
-        z = _unpack(base, len(counts), sum(ranks), dev)[index] * BASE_STEP
-        if detail is not None:
-            delta = _unpack(detail, len(repeat), sum(ranks), dev) * step
-            if flags is not None:
-                delta[flags.to(dev)] /= boost
-            z[repeat] += delta
-        cos, sin = pca.rope_cos_sin(len(index) + 1, 128, dev)
+        z = (_haar_decode if self.haar else self._dictionary_decode)(body, ranks, dev)
+        cos, sin = pca.rope_cos_sin(len(z) + 1, 128, dev)
         out = [[None, None] for _ in first]
         for m, (codes, mat) in enumerate(zip(z.split(ranks, dim=1), mats, strict=True)):
             layers, kind = self.pca.blocks[m // 2], m % 2
             x = (codes @ mat["U"].T).mul_(mat["scale"]).add_(mat["off"])
-            for layer, rows in zip(layers, x.view(len(index), len(layers), 8, 128).unbind(1), strict=True):
+            for layer, rows in zip(layers, x.view(len(z), len(layers), 8, 128).unbind(1), strict=True):
                 if kind == 0:
                     rows = pca.rope(rows, cos[1:], sin[1:])
                 full = torch.cat((first[layer, kind, None], rows.to(first.dtype)))
