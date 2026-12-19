@@ -17,6 +17,18 @@ from solutions import identity, latent_residual as codec
 
 def contract(encoder, decoder, name, spec, out):
     assert encoder is not decoder
+    if spec.get("query_weight"):
+        u = torch.linalg.qr(torch.randn(1024, 16, device="cuda")).Q
+        scale = torch.ones(1024, device="cuda")
+        q = torch.randn(1, 32, 17, 128, device="cuda")
+        assert codec._analysis(u, scale, [q], 0) is u
+        corrected = codec._analysis(u, scale, [q], 1.0)
+        torch.testing.assert_close(corrected, codec._analysis(u, scale, [q.roll(64, -1)], 1.0))
+        w = q.reshape(8, 4, 17, 2, 64).square().mean((1, 2, 3)).repeat(1, 2).flatten()
+        w /= w.mean()
+        x = torch.randn(7, 1024, device="cuda")
+        z = x @ corrected
+        assert (z - x @ u + ((z @ u.T - x) * w) @ u).abs().amax() < 1e-4
     if spec["haar"]:
         x = torch.randn(17, 64, device="cuda")
         original = x.clone()
@@ -45,8 +57,11 @@ def contract(encoder, decoder, name, spec, out):
         ids = torch.arange(n, device="cuda")[None]
         if repeat:
             ids = ids % 3
+        queries = None
+        if spec.get("query_weight") and repeat:
+            queries = [torch.randn(1, 32, n, 128, device="cuda", dtype=torch.bfloat16) for _ in kv]
         buf = io.BytesIO()
-        torch.save(encoder.compress(kv, None, {"input_ids": ids, "context_length": n}), buf)
+        torch.save(encoder.compress(kv, queries, {"input_ids": ids, "context_length": n}), buf)
         buf.seek(0)
         restored = decoder.decompress(torch.load(buf, weights_only=True))
         for src, dst in zip(kv, restored, strict=True):
@@ -65,7 +80,8 @@ def contract(encoder, decoder, name, spec, out):
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--arms", help="step:boost:0|1, key_step:value_step_ratio:h, coarse_step:fraction:w or fp32")
+    parser.add_argument("--arms", help="step:boost:0|1, key_step:value_step_ratio:h[:weight], "
+                        "coarse_step:fraction:w[:weight] or fp32")
     parser.add_argument("--lengths", default="4096")
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument("--decode", action="store_true")
@@ -97,8 +113,12 @@ def main():
                     parser.error(f"duplicate arm {name}")
                 specs[name] = dict(step=1, boost=1, residual=False, haar=False, project_only=True)
                 continue
-            step, boost, residual = name.split(":")
+            step, boost, residual, *weight = name.split(":")
             spec = dict(step=float(step), boost=float(boost), residual=residual != "0", haar=residual == "h")
+            if weight:
+                if len(weight) != 1 or residual not in ("w", "h") or not 0 < float(weight[0]) < math.inf:
+                    parser.error(f"invalid query weighting {name}")
+                spec["query_weight"] = float(weight[0])
             if residual == "w":
                 spec.update(haar=True, boost=1.0, protect=float(boost))
                 if not 0 <= spec["protect"] <= 1 or spec["step"] < codec.BASE_STEP:
