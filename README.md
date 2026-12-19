@@ -13,6 +13,7 @@
 
 ## 賽後研究與全隊封存
 
+- [逐層還原後預測下一層 KV](kvhack/notes/closed_loop/README.md)在相同 39 題測得 **461.59×、P 5.83**。相較下列共用 KV 版本，傳輸量增加且得分下降。未送件。
 - [重複上下文共用 KV 與兩層預測](kvhack/notes/context_ar2/README.md)在 39 題公開 RULER 4K、8K、16K 確認集測得 **530.32×、P 35.23**，計入一次固定參數後為 284.16×。未達 P 95，沒有送件。
 - [兩層預測與 SVD 殘差實驗](kvhack/notes/palu_ar2/README.md)在 26 題公開 RULER 4K 測得 **492.92×、P 22.84**，未達 P 95，沒有送件。計入一次固定參數後，這批題目的倍率為 154.26×。
 - [分支索引與還原方式](kvhack/notes/team-archive/README.md)涵蓋賽後實驗前全部 156 個分支的歷史，包含先前未合併的研究。可直接依提交 ID 查閱當時的原始檔。
