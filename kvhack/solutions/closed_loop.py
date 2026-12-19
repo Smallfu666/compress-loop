@@ -137,8 +137,10 @@ class KVCompressor:
 
     def decompress(self, wire):
         sink, packed = wire
+        sink = sink.to(self.mean.device)
         if packed is None:
             return [tuple(x[None, :, None] for x in pair) for pair in sink]
+        packed = packed.to(self.mean.device)
         n = len(packed) + 1
         c, s = rope_cos_sin(n, 128, sink.device)
         out = []
