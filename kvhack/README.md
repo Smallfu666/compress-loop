@@ -2,6 +2,8 @@
 
 Our own work for the real task. It is separate from the `./x` loop, which targets the practice task.
 
+[Post-contest context residuals](notes/latent_residual/README.md) reached 307.31× at P99.44 on 39 public RULER pairs and 306.49× at P99.13 on the 24 in-range pairs. The 13-pair development set scored P92.31. The team did not submit this experiment.
+
 - `harness.py`: local stand-in for the judge (prefill → compress → torch.save → decompress → greedy decode).
   Question-agnostic mode is now the default (based on the team's calibration; `KVH_AGNOSTIC=0` is legacy diagnostics): only the context is compressed, and the question is fed afterwards.
 - `solutions/`: [final leaderboard method](notes/final-method.md) (`v17_pca_allpos.py`), [post-contest SVD experiment](notes/palu_ar2/README.md), [shared KV and two-layer prediction](notes/context_ar2/README.md), [closed-loop KV prediction](notes/closed_loop/README.md) and earlier codecs. The v5 example below is a historical baseline.
