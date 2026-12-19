@@ -100,7 +100,7 @@ def main():
         record("calibration", train=train.size(1), held=held.size(1))
     arms = {"identity": (identity.KVCompressor(model, tok), identity.KVCompressor(model, tok))}
     sizes = {"identity": 0}
-    for lag in ([1, 2] if args.confirm else [0, 1, 2]):
+    for lag in (0, 1, 2):
         name = f"ar{lag}"
         asset = args.assets / (name + ".pt")
         if not args.confirm:
