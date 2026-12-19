@@ -80,7 +80,46 @@ def _plan(order, sizes, dev, flags, step):
     return _tree(order, sizes, dev, scales), torch.tensor(scales, device=dev)[:, None]
 
 
-def _haar_encode(z, ids, step, value_scale, ranks, flags=None):
+def _rate_step(bands, n, target):
+    sample = bands[::math.ceil(len(bands) / 384)]
+    sampled_positions = 4 * len(sample)
+    sample = sample.reshape(len(sample), -1, 8).transpose(1, 2).reshape(len(sample) * 8, -1)
+    budget = max(0, target - 22 - 125000 / n)
+    lo, hi = 3.0, 9.0
+    for _ in range(7):
+        mid = (lo + hi) / 2
+        symbols = (sample / mid).round().int()
+        escapes = symbols.abs() > 127
+        bits = pca.entropy_bits(symbols.masked_fill_(escapes, 128)) + 16 * int(escapes.sum())
+        estimated = bits / (8 * sampled_positions)
+        if estimated > budget:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _band_encode(z, step, target, dtype):
+    n, width = z.shape
+    perm = z.abs().mean(1).argsort()
+    rows = torch.cat((z[perm], z.new_zeros((-n % 4, width))))
+    bands = rows.view(4, -1, width).transpose(0, 1).reshape(-1, 4 * width)
+    delta = _rate_step(bands, n, target) if target else step
+    return perm.to(device="cpu", dtype=dtype), _pack((bands / delta).round().int()), delta
+
+
+def _band_decode(perm, packet, delta, width, dev):
+    n = len(perm)
+    if sorted(perm.tolist()) != list(range(n)) or not 0 < delta < math.inf:
+        raise ValueError("invalid magnitude bands")
+    bands = _unpack(packet, (n + 3) // 4, 4 * width, dev)
+    rows = bands.view(-1, 4, width).transpose(0, 1).reshape(-1, width)[:n]
+    z = torch.empty_like(rows)
+    z[perm.to(device=dev, dtype=torch.long)] = rows * delta
+    return z
+
+
+def _haar_encode(z, ids, step, value_scale, ranks, flags=None, target=None):
     tokens = ids.tolist()
     order = sorted(range(len(tokens)), key=lambda i: tokens[max(0, i - 7):i + 1][::-1])
     sizes = torch.unique_consecutive(ids[order], return_counts=True)[1].tolist()
@@ -88,6 +127,10 @@ def _haar_encode(z, ids, step, value_scale, ranks, flags=None):
     if scales is not None:
         z.mul_(scales)
     _rotate(z, plan)
+    dtype = torch.int16 if len(order) < 32768 else torch.int32
+    layout = torch.tensor(order, dtype=dtype), torch.tensor(sizes, dtype=dtype)
+    if target is not None:
+        return (*layout, step, flags, _band_encode(z, step, target, dtype))
     base = _pack((z[roots] / (BASE_STEP if scales is None else step)).round().int())
     detail = None
     if plan:
@@ -95,12 +138,19 @@ def _haar_encode(z, ids, step, value_scale, ranks, flags=None):
         for v in residual.split(ranks, dim=1)[1::2]:
             v.div_(value_scale)
         detail = _pack((residual / step).round().int())
-    dtype = torch.int16 if len(order) < 32768 else torch.int32
-    body = torch.tensor(order, dtype=dtype), torch.tensor(sizes, dtype=dtype), base, detail, step, value_scale
+    body = (*layout, base, detail, step, value_scale)
     return body if flags is None else (*body, flags)
 
 
 def _haar_decode(body, ranks, dev):
+    if len(body) == 5:
+        order, sizes, step, flags, bands = body
+        (_, plan), scales = _plan(order.tolist(), sizes.tolist(), dev, flags, step)
+        z = _band_decode(*bands, sum(ranks), dev)
+        if len(order) != len(z) or scales is None:
+            raise ValueError("invalid weighted band length or mask")
+        _rotate(z, reversed(plan))
+        return z.div_(scales)
     order, sizes, base, detail, step, value_scale, flags = (*body, None) if len(body) == 6 else body
     (roots, plan), scales = _plan(order.tolist(), sizes.tolist(), dev, flags, step)
     width = sum(ranks)
@@ -138,7 +188,10 @@ def _analysis(u, scale, queries, strength):
 
 class KVCompressor:
     def __init__(self, model, tokenizer, *, step, boost, residual, haar=False, protect=None, project_only=False,
-                 query_weight=0.0):
+                 query_weight=0.0, target=None):
+        if target is not None and (protect is None or not 0 <= target < math.inf):
+            raise ValueError("magnitude bands require weighted mode and a nonnegative rate")
+        self.target = target
         if not 0 <= query_weight < math.inf:
             raise ValueError("expected a finite nonnegative query weight")
         self.query_weight = query_weight
@@ -194,7 +247,7 @@ class KVCompressor:
                     flags[priority.topk(max(1, round(self.protect * len(z)))).indices] = True
                     flags[:4] = True
                 flags = flags.cpu()
-            return sink, _haar_encode(z, ids, self.step, self.boost, [x.size(1) for x in matrices], flags)
+            return sink, _haar_encode(z, ids, self.step, self.boost, [x.size(1) for x in matrices], flags, self.target)
         _, index = torch.unique(ids, return_inverse=True)
         counts, repeat = _layout(index)
         mean = z.new_zeros((len(counts), z.size(1))).index_add_(0, index, z)
