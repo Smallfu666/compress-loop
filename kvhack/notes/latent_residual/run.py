@@ -1,0 +1,141 @@
+"""Paired, question-agnostic RULER evaluation for #247."""
+import argparse
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+
+import torch
+
+import harness
+from notes.closed_loop.diagnose import fingerprint
+from notes.context_ar2.run import ASSET_SHA, panel, record
+from solutions import identity, latent_residual as codec
+
+
+def contract(encoder, decoder, name, spec, out):
+    assert encoder is not decoder
+    for n, repeat in ((1, False), (17, False), (17, True)):
+        kv = [tuple(torch.randn(1, 8, n, 128, device="cuda", dtype=torch.bfloat16)
+                    for _ in range(2)) for _ in range(36)]
+        ids = torch.arange(n, device="cuda")[None]
+        if repeat:
+            ids = ids % 3
+        buf = io.BytesIO()
+        torch.save(encoder.compress(kv, None, {"input_ids": ids, "context_length": n}), buf)
+        buf.seek(0)
+        restored = decoder.decompress(torch.load(buf, weights_only=True))
+        for src, dst in zip(kv, restored, strict=True):
+            for a, b in zip(src, dst, strict=True):
+                assert b.shape == a.shape and b.dtype == a.dtype and torch.isfinite(b).all()
+                assert torch.equal(a[:, :, 0].view(torch.int16), b[:, :, 0].view(torch.int16))
+        if repeat and out is not None:
+            with (out / "wire.pt").open("xb") as stream:
+                stream.write(buf.getbuffer())
+            with (out / "arm.json").open("x") as stream:
+                json.dump(spec, stream)
+            record("diagnostic", arm=name, n=n, payload=buf.getbuffer().nbytes, expected=fingerprint(restored))
+    record("contract", arm=name, lengths=[1, 17], repeated=True, unique=True)
+
+
+@torch.no_grad()
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--arms", help="comma-separated step:boost:residual arms (residual 0 or 1)")
+    parser.add_argument("--lengths", default="4096")
+    parser.add_argument("--skip", type=int, default=8)
+    parser.add_argument("--decode", action="store_true")
+    args = parser.parse_args()
+    out = Path(os.environ["AR_OUT"])
+    if any(v for k, v in os.environ.items() if k.startswith("KVH_PCA_") and k != "KVH_PCA_ASSETS"):
+        parser.error("unset PCA overrides for the frozen v17 basis")
+    asset = Path(os.environ["KVH_PCA_ASSETS"])
+    size = asset.stat().st_size
+    if size != 90565941 or hashlib.sha256(asset.read_bytes()).hexdigest() != ASSET_SHA:
+        parser.error("wrong v17 asset size or SHA256")
+    if args.decode:
+        decoder = codec.KVCompressor(None, None, **json.loads((out / "arm.json").read_text()))
+        wire = torch.load(out / "wire.pt", map_location="cpu", weights_only=True)
+        print(fingerprint(decoder.decompress(wire)))
+        return
+
+    import transformers
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if not args.arms:
+        parser.error("--arms is required for evaluation")
+    specs = {}
+    try:
+        lengths = [int(x) for x in args.lengths.split(",")]
+        for name in args.arms.split(","):
+            step, boost, residual = name.split(":")
+            spec = dict(step=float(step), boost=float(boost), residual=residual == "1")
+            if residual not in ("0", "1") or not all(0 < spec[k] < math.inf for k in ("step", "boost")):
+                parser.error(f"invalid arm {name}")
+            if spec in specs.values():
+                parser.error(f"duplicate arm {name}")
+            specs[name] = spec
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.skip < 0 or len(set(lengths)) != len(lengths) or not set(lengths) <= {4096, 8192, 16384}:
+        parser.error("expected nonnegative skip and distinct RULER lengths")
+    out.mkdir(exist_ok=True)
+    if (out / "wire.pt").exists() or (out / "arm.json").exists():
+        parser.error("use a fresh AR_OUT for each run")
+    assert harness.PROTOCOL == "agnostic:mask=normal" and not os.environ.get("KVH_SDPA")
+    assert os.environ["KVH_DATA"] == harness.DATA
+    items, hashes = panel(lengths, 1, args.skip)
+    if args.skip == 13:
+        assert set(hashes).isdisjoint(panel([4096], 1, 8)[1])
+    torch.manual_seed(247)
+    path = os.environ["AR_MODEL"]
+    tok = AutoTokenizer.from_pretrained(path, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, device_map="cuda",
+                                                local_files_only=True, attn_implementation="kvh").eval()
+    record("setup", protocol=harness.PROTOCOL, arms=["identity", *specs], seed=247, panel_seed="kvh",
+           lengths=lengths, skip=args.skip, per_task=1, count=len(items), asset=size, sha256=ASSET_SHA,
+           gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
+           transformers=transformers.__version__)
+    arms = {"identity": (identity.KVCompressor(model, tok), identity.KVCompressor(model, tok))}
+    diagnostic = next((name for name, spec in specs.items() if spec["residual"]), next(iter(specs)))
+    for name, spec in specs.items():
+        pair = tuple(codec.KVCompressor(model, tok, **spec) for _ in range(2))
+        contract(*pair, name, spec, out if name == diagnostic else None)
+        arms[name] = pair
+    harness.check_hooks(model)
+    scores = {name: [] for name in arms}
+    for index, (item, digest) in enumerate(zip(items, hashes, strict=True)):
+        for name, pair in arms.items():
+            row = harness.run_item(model, tok, *pair, item)
+            harness.check_hooks(model)
+            assert row["kept_frac"] == 1 and not harness.ST["masks"] and harness.ST["observe"] is None
+            assert row["id"] == item["id"] and row["nbytes"] > 0 and row["orig"] > 0
+            result = {k: row[k] for k in ("id", "task", "length", "n", "orig", "nbytes", "score",
+                                          "t_prefill", "t_compress", "t_decompress", "t_decode", "t_total")}
+            scores[name].append(result)
+            base = scores["identity"][index]
+            assert (row["n"], row["orig"]) == (base["n"], base["orig"])
+            record("item", arm=name, index=index, item_hash=digest, **result)
+
+    assert all(len(rows) == len(items) for rows in scores.values())
+    for scope in ("full", "actual_prefix"):
+        indices = [i for i, r in enumerate(scores["identity"])
+                   if scope == "full" or 4096 <= r["n"] <= 16384]
+        full = sum(scores["identity"][i]["score"] for i in indices)
+        for name, results in scores.items():
+            rows = [results[i] for i in indices]
+            orig = sum(r["orig"] for r in rows)
+            paid = sum(r["nbytes"] for r in rows)
+            total = sum(r["score"] for r in rows)
+            fixed = 0 if name == "identity" else size
+            record("result", scope=scope, arm=name, n=len(rows), score=total, full=full,
+                   P=100 * total / full if full else None, orig=orig, payload=paid, asset=fixed,
+                   ratio=orig / paid if paid else None, including_asset=orig / (paid + fixed) if paid else None,
+                   worst=max((r["t_total"] for r in rows), default=None))
+    record("complete", count=sum(map(len, scores.values())), peak_allocated=torch.cuda.max_memory_allocated())
+
+
+if __name__ == "__main__":
+    main()
