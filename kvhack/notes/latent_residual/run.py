@@ -1,4 +1,4 @@
-"""Paired, question-agnostic RULER evaluation for #247."""
+"""Paired, question-agnostic RULER evaluation for #247 and #249."""
 import argparse
 import hashlib
 import io
@@ -17,6 +17,18 @@ from solutions import identity, latent_residual as codec
 
 def contract(encoder, decoder, name, spec, out):
     assert encoder is not decoder
+    if spec["haar"]:
+        x = torch.randn(17, 64, device="cuda")
+        original = x.clone()
+        sizes = [1, 7, 4, 5]
+        roots, plan = codec._tree(list(range(16, -1, -1)), sizes, x.device)
+        assert len(roots) + sum(len(level[0]) for level in plan) == len(x)
+        codec._rotate(x, plan)
+        torch.testing.assert_close(x.norm(), original.norm())
+        means = [group.sum(0) / math.sqrt(len(group)) for group in original.flip(0).split(sizes)]
+        torch.testing.assert_close(x[roots], torch.stack(means))
+        codec._rotate(x, reversed(plan))
+        torch.testing.assert_close(x, original)
     for n, repeat in ((1, False), (17, False), (17, True)):
         kv = [tuple(torch.randn(1, 8, n, 128, device="cuda", dtype=torch.bfloat16)
                     for _ in range(2)) for _ in range(36)]
@@ -43,7 +55,7 @@ def contract(encoder, decoder, name, spec, out):
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--arms", help="comma-separated step:boost:residual arms (residual 0 or 1)")
+    parser.add_argument("--arms", help="step:boost:0|1 or key_step:value_step_ratio:h for Haar")
     parser.add_argument("--lengths", default="4096")
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument("--decode", action="store_true")
@@ -71,9 +83,11 @@ def main():
         lengths = [int(x) for x in args.lengths.split(",")]
         for name in args.arms.split(","):
             step, boost, residual = name.split(":")
-            spec = dict(step=float(step), boost=float(boost), residual=residual == "1")
-            if residual not in ("0", "1") or not all(0 < spec[k] < math.inf for k in ("step", "boost")):
+            spec = dict(step=float(step), boost=float(boost), residual=residual != "0", haar=residual == "h")
+            if residual not in ("0", "1", "h") or not all(0 < spec[k] < math.inf for k in ("step", "boost")):
                 parser.error(f"invalid arm {name}")
+            if not spec["haar"] and spec["boost"] < 1:
+                parser.error("dictionary boost must be at least one")
             if spec in specs.values():
                 parser.error(f"duplicate arm {name}")
             specs[name] = spec
