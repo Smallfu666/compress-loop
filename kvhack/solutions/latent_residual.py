@@ -118,8 +118,30 @@ def _haar_decode(body, ranks, dev):
     return z
 
 
+def _analysis(u, scale, queries, strength):
+    if not strength:
+        return u
+    energy = []
+    for q in queries:
+        if q.ndim != 4 or q.shape[:2] != (1, 32) or not q.size(2) or q.size(3) != 128:
+            raise ValueError("expected nonempty Qwen3-8B prefix queries")
+        grouped = q[0].float().reshape(8, -1, 2, 64)
+        energy.append(grouped.square().mean((1, 2)).repeat(1, 2))
+    w = torch.stack(energy).flatten() * scale.square()
+    w = w * (strength / w.mean().clamp_min(1e-8))
+    weighted = w[:, None] * u
+    gram = u.T @ weighted
+    cross = weighted - u @ gram
+    gram.diagonal().add_(1)
+    return u + torch.linalg.solve(gram, cross.T).T
+
+
 class KVCompressor:
-    def __init__(self, model, tokenizer, *, step, boost, residual, haar=False, protect=None, project_only=False):
+    def __init__(self, model, tokenizer, *, step, boost, residual, haar=False, protect=None, project_only=False,
+                 query_weight=0.0):
+        if not 0 <= query_weight < math.inf:
+            raise ValueError("expected a finite nonnegative query weight")
+        self.query_weight = query_weight
         if not (0 < step < math.inf and 0 < boost < math.inf) or (haar and not residual) or (not haar and boost < 1):
             raise ValueError("positive steps required and Haar requires residuals")
         if protect is not None and not (haar and boost == 1 and 0 <= protect <= 1 and step >= BASE_STEP):
@@ -154,8 +176,12 @@ class KVCompressor:
         matrices = []
         body = [(k[:, :, 1:], v[:, :, 1:]) for k, v in kv]
         for m, mat in enumerate(self.pca._mats(dev)):
-            x = pca.block_matrix(body, self.pca.blocks[m // 2], m % 2, cos[1:], sin[1:])
-            matrices.append(x.sub_(mat["off"]).div_(mat["scale"]) @ mat["U"])
+            layers = self.pca.blocks[m // 2]
+            u = mat["U"]
+            if m % 2 == 0 and self.query_weight and queries is not None:
+                u = _analysis(u, mat["scale"], [queries[i] for i in layers], self.query_weight)
+            x = pca.block_matrix(body, layers, m % 2, cos[1:], sin[1:])
+            matrices.append(x.sub_(mat["off"]).div_(mat["scale"]) @ u)
         z = torch.cat(matrices, 1)
         if self.project_only:
             return sink, z.cpu()
