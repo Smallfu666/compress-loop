@@ -11,6 +11,7 @@ import torch
 
 import harness
 from notes.closed_loop.diagnose import fingerprint
+from notes.latent_residual import conditional
 from notes.context_ar2.run import ASSET_SHA, panel, record
 from solutions import identity, latent_residual as codec
 
@@ -36,7 +37,7 @@ def contract(encoder, decoder, name, spec, out):
         x = torch.randn(7, 1024, device="cuda")
         z = x @ corrected
         assert (z - x @ u + ((z @ u.T - x) * w) @ u).abs().amax() < 1e-4
-    if spec["haar"]:
+    if spec.get("haar"):
         x = torch.randn(17, 64, device="cuda")
         original = x.clone()
         sizes = [1, 7, 4, 5]
@@ -58,7 +59,20 @@ def contract(encoder, decoder, name, spec, out):
             torch.testing.assert_close(scaled[roots], torch.stack(means))
             codec._rotate(scaled, reversed(plan))
             torch.testing.assert_close(scaled / scale, original)
-    for n, repeat in ((1, False), (17, False), (17, True)):
+    cases = ((1, False), (17, False), (17, True))
+    if "p82" in spec:
+        cases = ((17, False), (4096, True))
+        depth = conditional.DEPTH[name]
+        if depth:
+            order, sizes = conditional.layout(torch.tensor([7, 1, 7, 1, 7, 2, 1]), depth)
+            assert sorted(sizes.tolist()) == ([1, 3, 3] if depth == 1 else [1, 1, 1, 2, 2])
+            _, plan = codec._tree(order.tolist(), sizes.tolist(), "cuda")
+            x = torch.randn(7, 11, device="cuda")
+            original = x.clone()
+            codec._rotate(x, plan)
+            codec._rotate(x, reversed(plan))
+            torch.testing.assert_close(x, original)
+    for n, repeat in cases:
         kv = [tuple(torch.randn(1, 8, n, 128, device="cuda", dtype=torch.bfloat16)
                     for _ in range(2)) for _ in range(36)]
         ids = torch.arange(n, device="cuda")[None]
@@ -67,10 +81,19 @@ def contract(encoder, decoder, name, spec, out):
         queries = None
         if spec.get("query_weight") and repeat:
             queries = [torch.randn(1, 32, n, 128, device="cuda", dtype=torch.bfloat16) for _ in kv]
+        if "p82" in spec:
+            queries = [torch.randn(1, 32, min(n, 128), 128, device="cuda", dtype=torch.bfloat16) for _ in kv]
+        info = {"input_ids": ids, "context_length": n}
         buf = io.BytesIO()
-        torch.save(encoder.compress(kv, queries, {"input_ids": ids, "context_length": n}), buf)
+        torch.save(encoder.compress(kv, queries, info), buf)
         buf.seek(0)
         restored = decoder.decompress(torch.load(buf, weights_only=True))
+        if "p82" in spec and depth:
+            assert not hasattr(encoder, "plan") and not hasattr(decoder, "plan")
+            if not repeat:
+                baseline = conditional.factory(Path(os.environ["AR_P82"]))(None, None, p82="p82")
+                reference = baseline.decompress(baseline.compress(kv, queries, info))
+                assert fingerprint(reference) == fingerprint(restored)
         for src, dst in zip(kv, restored, strict=True):
             for a, b in zip(src, dst, strict=True):
                 assert b.shape == a.shape and b.dtype == a.dtype and torch.isfinite(b).all()
@@ -81,14 +104,15 @@ def contract(encoder, decoder, name, spec, out):
             with (out / "arm.json").open("x") as stream:
                 json.dump(spec, stream)
             record("diagnostic", arm=name, n=n, payload=buf.getbuffer().nbytes, expected=fingerprint(restored))
-    record("contract", arm=name, lengths=[1, 17], repeated=True, unique=True)
+    record("contract", arm=name, lengths=sorted({n for n, _ in cases}), repeated=True, unique=True)
 
 
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--arms", help="step:boost:0|1, key_step:value_step_ratio:h[:weight], "
-                        "coarse_step:fraction:w[:weight], bytes_per_token:fraction:a[:weight] or fp32")
+                        "coarse_step:fraction:w[:weight], bytes_per_token:fraction:a[:weight], fp32 "
+                        "or P82 release arms p82,p82tree,p82pair")
     parser.add_argument("--lengths", default="4096")
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument("--decode", action="store_true")
@@ -96,12 +120,19 @@ def main():
     out = Path(os.environ["AR_OUT"])
     if any(v for k, v in os.environ.items() if k.startswith("KVH_PCA_") and k != "KVH_PCA_ASSETS"):
         parser.error("unset PCA overrides for the frozen v17 basis")
-    asset = Path(os.environ["KVH_PCA_ASSETS"])
-    size = asset.stat().st_size
-    if size != 90565941 or hashlib.sha256(asset.read_bytes()).hexdigest() != ASSET_SHA:
-        parser.error("wrong v17 asset size or SHA256")
+    use_p82 = "AR_P82" in os.environ
+    if use_p82:
+        root = Path(os.environ["AR_P82"])
+        make = conditional.factory(root)
+        size, digest = (root / "assets.pt").stat().st_size, conditional.ASSET
+    else:
+        make = codec.KVCompressor
+        asset = Path(os.environ["KVH_PCA_ASSETS"])
+        size, digest = asset.stat().st_size, ASSET_SHA
+        if size != 90565941 or hashlib.sha256(asset.read_bytes()).hexdigest() != digest:
+            parser.error("wrong v17 asset size or SHA256")
     if args.decode:
-        decoder = codec.KVCompressor(None, None, **json.loads((out / "arm.json").read_text()))
+        decoder = make(None, None, **json.loads((out / "arm.json").read_text()))
         wire = torch.load(out / "wire.pt", map_location="cpu", weights_only=True)
         print(fingerprint(decoder.decompress(wire)))
         return
@@ -115,6 +146,11 @@ def main():
     try:
         lengths = [int(x) for x in args.lengths.split(",")]
         for name in args.arms.split(","):
+            if use_p82:
+                if name not in conditional.DEPTH or name in specs:
+                    parser.error(f"invalid or duplicate P82 arm {name}")
+                specs[name] = dict(p82=name)
+                continue
             if name == "fp32":
                 if name in specs:
                     parser.error(f"duplicate arm {name}")
@@ -159,13 +195,13 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, device_map="cuda",
                                                 local_files_only=True, attn_implementation="kvh").eval()
     record("setup", protocol=harness.PROTOCOL, arms=["identity", *specs], seed=247, panel_seed="kvh",
-           lengths=lengths, skip=args.skip, per_task=1, count=len(items), asset=size, sha256=ASSET_SHA,
+           lengths=lengths, skip=args.skip, per_task=1, count=len(items), asset=size, sha256=digest,
            gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
            transformers=transformers.__version__)
     arms = {"identity": (identity.KVCompressor(model, tok), identity.KVCompressor(model, tok))}
-    diagnostic = next((name for name, spec in specs.items() if spec["residual"]), next(iter(specs)))
+    diagnostic = next((name for name, spec in specs.items() if spec.get("residual", use_p82)), next(iter(specs)))
     for name, spec in specs.items():
-        pair = tuple(codec.KVCompressor(model, tok, **spec) for _ in range(2))
+        pair = tuple(make(model, tok, **spec) for _ in range(2))
         contract(*pair, name, spec, out if name == diagnostic else None)
         arms[name] = pair
     harness.check_hooks(model)
