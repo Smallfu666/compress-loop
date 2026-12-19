@@ -17,6 +17,13 @@ from solutions import identity, latent_residual as codec
 
 def contract(encoder, decoder, name, spec, out):
     assert encoder is not decoder
+    if spec.get("target") is not None:
+        x = 9 * torch.randn(19, 64, device="cuda")
+        packed = codec._band_encode(x, spec["step"], spec["target"], torch.int16)
+        delta = packed[2]
+        assert 3.0 <= delta <= 9.0
+        decoded = codec._band_decode(*packed, 64, x.device)
+        assert torch.equal(decoded, (x / delta).round() * delta)
     if spec.get("query_weight"):
         u = torch.linalg.qr(torch.randn(1024, 16, device="cuda")).Q
         scale = torch.ones(1024, device="cuda")
@@ -81,7 +88,7 @@ def contract(encoder, decoder, name, spec, out):
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--arms", help="step:boost:0|1, key_step:value_step_ratio:h[:weight], "
-                        "coarse_step:fraction:w[:weight] or fp32")
+                        "coarse_step:fraction:w[:weight], bytes_per_token:fraction:a[:weight] or fp32")
     parser.add_argument("--lengths", default="4096")
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument("--decode", action="store_true")
@@ -116,14 +123,18 @@ def main():
             step, boost, residual, *weight = name.split(":")
             spec = dict(step=float(step), boost=float(boost), residual=residual != "0", haar=residual == "h")
             if weight:
-                if len(weight) != 1 or residual not in ("w", "h") or not 0 < float(weight[0]) < math.inf:
+                if len(weight) != 1 or residual not in ("w", "h", "a") or not 0 < float(weight[0]) < math.inf:
                     parser.error(f"invalid query weighting {name}")
                 spec["query_weight"] = float(weight[0])
-            if residual == "w":
+            if residual == "a":
+                if not 0 <= spec["step"] < math.inf:
+                    parser.error(f"invalid rate {name}")
+                spec.update(target=spec["step"], step=6.3)
+            if residual in ("w", "a"):
                 spec.update(haar=True, boost=1.0, protect=float(boost))
                 if not 0 <= spec["protect"] <= 1 or spec["step"] < codec.BASE_STEP:
                     parser.error(f"invalid priority fraction or coarse step {name}")
-            if residual not in ("0", "1", "h", "w") or not all(0 < spec[k] < math.inf for k in ("step", "boost")):
+            if residual not in ("0", "1", "h", "w", "a") or not all(0 < spec[k] < math.inf for k in ("step", "boost")):
                 parser.error(f"invalid arm {name}")
             if not spec["haar"] and spec["boost"] < 1:
                 parser.error("dictionary boost must be at least one")
