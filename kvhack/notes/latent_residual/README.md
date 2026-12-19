@@ -1,5 +1,38 @@
 # 同一個 token 在不同位置的 KV 差異
 
+## 公開配對結果
+
+[實驗 #257](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872883435) 的 `p82tree` 保留全部位置。它把同一 token 的不同上下文做配對差分，用已量化的 K 預測 V，再針對實際解碼後的 KV 補殘差。全部題目用同一設定，壓縮時尚未輸入問題。
+
+| 名義長度 | 題數 | 候選 / 原始分數 | P | 封包倍率 |
+|---|---:|---:|---:|---:|
+| 4K | 13 | 11.9 / 12 | 99.17 | 319.31× |
+| 8K | 13 | 12.9 / 13 | 99.23 | 308.05× |
+| 16K | 13 | 11 / 11 | 100.00 | 304.36× |
+| **全部** | **39** | **35.8 / 36** | **99.44** | **307.31×** |
+| 其中實際長度 4,096–16,384 | 24 | 22.8 / 23 | 99.13 | 306.49× |
+
+整批原始 BF16 快取 55,442,276,352 bytes，完整序列化封包 180,410,372 bytes。按賽規不計固定參數。若另計一次 86,716,109 bytes 的固定檔，整批為 207.55×。這次在 H100 80GB 測得最慢單題 8.827 秒。
+
+同題的團隊 P82 原版得 32.8 / 36。改用單一 token 分組有 4 勝、34 平、1 負，合計多 3 分，多傳 2,279,166 bytes。[另一組 13 題開發集](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872701786) 只得 12 / 13，P92.31、320.16×。兩組都是用過的公開題目。未做隱藏測試或正式送件。
+
+### 重現通過門檻的設定
+
+使用[實測程式版本](https://github.com/Smallfu666/compress-loop/tree/9f595ae936a1508a9a2bcfca744211c8540783e4)、[模型及資料版本](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872703651)與團隊 [P82 309× 原始檔案組](https://github.com/Smallfu666/compress-loop/issues/224)。另備同一目錄下的 `compress.py` 和 `assets.pt`，[驅動程式](conditional.py) 會檢查兩個檔案的 SHA-256。這兩份檔案未納入 Git 版控。設定 `AR_MODEL`、`KVH_DATA`、`AR_P82` 後從 repo 根目錄執行。
+
+```sh
+export PYTHONPATH=kvhack KVH_AGNOSTIC=1 KVH_MASKMODE=normal HF_HUB_OFFLINE=1
+unset KVH_SDPA KVH_PCA_ASSETS
+run=kvhack/notes/latent_residual/run.py
+export AR_OUT="$(mktemp -d)"
+python -u "$run" --arms p82pair,p82tree,p82 --lengths 4096,8192,16384 --skip 13
+env -u AR_MODEL -u KVH_DATA python "$run" --decode
+```
+
+每題用不同的編碼、解碼實例。額外的獨立程序會重播第一個設定的 4,096 位置合成封包，須與 `diagnostic.expected` 相符。完整比較重播的是 `p82pair`。同版開發集把 `p82tree` 排第一，獨立解碼摘要也吻合。要單獨重現後者，改用新目錄及 `--arms p82tree,p82pair,p82 --lengths 4096 --skip 8`。
+
+## 早期字典實驗
+
 [實驗 #247 與逐輪結果](https://github.com/Smallfu666/compress-loop/issues/247) · [壓縮程式](../../solutions/latent_residual.py)
 
 沿用 v17 的兩個跨層區塊，對移除 RoPE 的 K 和原始 V 各自作標準化與 PCA 投影。第一個 token 精確保存 BF16。其餘位置依本次前綴的 token ID 分組，將各組平均向量以步長 2.45 量化成字典。每個位置傳組索引，單次出現的 token 也有自己的字典列。解碼時不需要原文、模型或問題。
