@@ -36,14 +36,14 @@ def _unpack(packet, rows, width, dev):
     return q.reshape(rows, width).float()
 
 
-def _tree(order, sizes, device):
+def _tree(order, sizes, device, scales=None):
     if (not sizes or len(order) != sum(sizes) or min(sizes) < 1
             or sorted(order) != list(range(len(order)))):
         raise ValueError("invalid token group lengths or permutation")
     roots, levels = [], []
     at = 0
     for n in sizes:
-        nodes = [(i, 1) for i in order[at:at + n]]
+        nodes = [(i, 1 if scales is None else scales[i] ** 2) for i in order[at:at + n]]
         at += n
         depth = 0
         while len(nodes) > 1:
@@ -71,13 +71,24 @@ def _rotate(z, plan):
         z[i], z[j] = a * x + b * y, b * x - a * y
 
 
-def _haar_encode(z, ids, step, value_scale, ranks):
+def _plan(order, sizes, dev, flags, step):
+    if flags is None:
+        return _tree(order, sizes, dev), None
+    if flags.dtype != torch.bool or flags.shape != (len(order),):
+        raise ValueError("invalid priority bitmap")
+    scales = [step / BASE_STEP if high else 1.0 for high in flags.tolist()]
+    return _tree(order, sizes, dev, scales), torch.tensor(scales, device=dev)[:, None]
+
+
+def _haar_encode(z, ids, step, value_scale, ranks, flags=None):
     tokens = ids.tolist()
     order = sorted(range(len(tokens)), key=lambda i: tokens[max(0, i - 7):i + 1][::-1])
     sizes = torch.unique_consecutive(ids[order], return_counts=True)[1].tolist()
-    roots, plan = _tree(order, sizes, z.device)
+    (roots, plan), scales = _plan(order, sizes, z.device, flags, step)
+    if scales is not None:
+        z.mul_(scales)
     _rotate(z, plan)
-    base = _pack((z[roots] / BASE_STEP).round().int())
+    base = _pack((z[roots] / (BASE_STEP if scales is None else step)).round().int())
     detail = None
     if plan:
         residual = z[torch.cat([level[1] for level in plan])]
@@ -85,15 +96,16 @@ def _haar_encode(z, ids, step, value_scale, ranks):
             v.div_(value_scale)
         detail = _pack((residual / step).round().int())
     dtype = torch.int16 if len(order) < 32768 else torch.int32
-    return torch.tensor(order, dtype=dtype), torch.tensor(sizes, dtype=dtype), base, detail, step, value_scale
+    body = torch.tensor(order, dtype=dtype), torch.tensor(sizes, dtype=dtype), base, detail, step, value_scale
+    return body if flags is None else (*body, flags)
 
 
 def _haar_decode(body, ranks, dev):
-    order, sizes, base, detail, step, value_scale = body
-    roots, plan = _tree(order.tolist(), sizes.tolist(), dev)
+    order, sizes, base, detail, step, value_scale, flags = (*body, None) if len(body) == 6 else body
+    (roots, plan), scales = _plan(order.tolist(), sizes.tolist(), dev, flags, step)
     width = sum(ranks)
     z = torch.empty((len(order), width), device=dev)
-    z[roots] = _unpack(base, len(roots), width, dev) * BASE_STEP
+    z[roots] = _unpack(base, len(roots), width, dev) * (BASE_STEP if scales is None else step)
     if plan:
         indices = torch.cat([level[1] for level in plan])
         residual = _unpack(detail, len(indices), width, dev) * step
@@ -101,18 +113,23 @@ def _haar_decode(body, ranks, dev):
             v.mul_(value_scale)
         z[indices] = residual
     _rotate(z, reversed(plan))
+    if scales is not None:
+        z.div_(scales)
     return z
 
 
 class KVCompressor:
-    def __init__(self, model, tokenizer, *, step, boost, residual, haar=False):
+    def __init__(self, model, tokenizer, *, step, boost, residual, haar=False, protect=None, project_only=False):
         if not (0 < step < math.inf and 0 < boost < math.inf) or (haar and not residual) or (not haar and boost < 1):
             raise ValueError("positive steps required and Haar requires residuals")
-        self.haar = haar
+        if protect is not None and not (haar and boost == 1 and 0 <= protect <= 1 and step >= BASE_STEP):
+            raise ValueError("weighted Haar needs a fraction in [0, 1] and a coarse step")
+        self.project_only = project_only
+        self.haar, self.protect = haar, protect
         self.pca = pca.KVCompressor(model, tokenizer)
         self.step, self.boost, self.residual = step, boost, residual
         self.seen = {}
-        if not haar and residual and boost > 1:
+        if (not haar and residual and boost > 1) or protect:
             asset = torch.load(os.environ["KVH_PCA_ASSETS"], map_location="cpu", weights_only=True)
             self.w, self.b = asset["w"], asset["b"]
             self.observe_prefill = self._observe
@@ -140,8 +157,18 @@ class KVCompressor:
             x = pca.block_matrix(body, self.pca.blocks[m // 2], m % 2, cos[1:], sin[1:])
             matrices.append(x.sub_(mat["off"]).div_(mat["scale"]) @ mat["U"])
         z = torch.cat(matrices, 1)
+        if self.project_only:
+            return sink, z.cpu()
         if self.haar:
-            return sink, _haar_encode(z, ids, self.step, self.boost, [x.size(1) for x in matrices])
+            flags = None
+            if self.protect is not None:
+                flags = torch.zeros(len(z), device=dev, dtype=torch.bool)
+                if self.protect:
+                    priority = torch.stack(list(seen.values())).amax(0)[1:] if seen else z.norm(dim=1)
+                    flags[priority.topk(max(1, round(self.protect * len(z)))).indices] = True
+                    flags[:4] = True
+                flags = flags.cpu()
+            return sink, _haar_encode(z, ids, self.step, self.boost, [x.size(1) for x in matrices], flags)
         _, index = torch.unique(ids, return_inverse=True)
         counts, repeat = _layout(index)
         mean = z.new_zeros((len(counts), z.size(1))).index_add_(0, index, z)
@@ -184,7 +211,10 @@ class KVCompressor:
             return [tuple(t[None, :, None] for t in layer) for layer in first]
         mats = self.pca._mats(dev)
         ranks = [mat["U"].size(1) for mat in mats]
-        z = (_haar_decode if self.haar else self._dictionary_decode)(body, ranks, dev)
+        if self.project_only:
+            z = body.to(dev)
+        else:
+            z = (_haar_decode if self.haar else self._dictionary_decode)(body, ranks, dev)
         cos, sin = pca.rope_cos_sin(len(z) + 1, 128, dev)
         out = [[None, None] for _ in first]
         for m, (codes, mat) in enumerate(zip(z.split(ranks, dim=1), mats, strict=True)):

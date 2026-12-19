@@ -29,6 +29,16 @@ def contract(encoder, decoder, name, spec, out):
         torch.testing.assert_close(x[roots], torch.stack(means))
         codec._rotate(x, reversed(plan))
         torch.testing.assert_close(x, original)
+        if spec.get("protect") is not None:
+            flags = torch.arange(17) % 3 == 0
+            (roots, plan), scale = codec._plan(list(range(17)), sizes, x.device, flags, spec["step"])
+            scaled = original * scale
+            codec._rotate(scaled, plan)
+            means = [(a * s.square()).sum(0) / s.norm()
+                     for a, s in zip(original.split(sizes), scale.split(sizes), strict=True)]
+            torch.testing.assert_close(scaled[roots], torch.stack(means))
+            codec._rotate(scaled, reversed(plan))
+            torch.testing.assert_close(scaled / scale, original)
     for n, repeat in ((1, False), (17, False), (17, True)):
         kv = [tuple(torch.randn(1, 8, n, 128, device="cuda", dtype=torch.bfloat16)
                     for _ in range(2)) for _ in range(36)]
@@ -55,7 +65,7 @@ def contract(encoder, decoder, name, spec, out):
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--arms", help="step:boost:0|1 or key_step:value_step_ratio:h for Haar")
+    parser.add_argument("--arms", help="step:boost:0|1, key_step:value_step_ratio:h, coarse_step:fraction:w or fp32")
     parser.add_argument("--lengths", default="4096")
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument("--decode", action="store_true")
@@ -82,9 +92,18 @@ def main():
     try:
         lengths = [int(x) for x in args.lengths.split(",")]
         for name in args.arms.split(","):
+            if name == "fp32":
+                if name in specs:
+                    parser.error(f"duplicate arm {name}")
+                specs[name] = dict(step=1, boost=1, residual=False, haar=False, project_only=True)
+                continue
             step, boost, residual = name.split(":")
             spec = dict(step=float(step), boost=float(boost), residual=residual != "0", haar=residual == "h")
-            if residual not in ("0", "1", "h") or not all(0 < spec[k] < math.inf for k in ("step", "boost")):
+            if residual == "w":
+                spec.update(haar=True, boost=1.0, protect=float(boost))
+                if not 0 <= spec["protect"] <= 1 or spec["step"] < codec.BASE_STEP:
+                    parser.error(f"invalid priority fraction or coarse step {name}")
+            if residual not in ("0", "1", "h", "w") or not all(0 < spec[k] < math.inf for k in ("step", "boost")):
                 parser.error(f"invalid arm {name}")
             if not spec["haar"] and spec["boost"] < 1:
                 parser.error("dictionary boost must be at least one")
