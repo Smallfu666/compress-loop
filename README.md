@@ -1,56 +1,36 @@
 # compress-loop
 
-三人團隊在 Qwen3-8B 上做的 KV cache 壓縮研究。正式題目以 [kvhack/](kvhack/) 為入口，舊的 CPU practice judge 已暫停使用。
+三人團隊的 Qwen3-8B KV cache 壓縮研究。比賽於 2026 年 12 月 13 日結束，賽後研究於 12 月 20 日結案。此處保留程式、評測方法和實驗紀錄。
 
-## 最終結果（2026-12-13 比賽結束）
+## 結果
 
-團隊最終榜上版本為 **#1434，120.2740×、P 97.5163**。使用全位置 PCA，保留每個 token。
+| 評測範圍 | 版本 | 壓縮倍率 | P |
+|---|---|---:|---:|
+| **官方榜上成績** | [#1434 全位置 PCA](kvhack/notes/final-method.md) | **120.2740×** | **97.5163** |
+| 公開 RULER 39 題，4K、8K、16K 各 13 題 | [`p82tree` 上下文殘差](kvhack/notes/latent_residual/README.md) | 307.31× | 99.44 |
+| 上述 39 題中，實際長度為 4,096 至 16,384 的 24 題 | 同一設定 | 306.49× | 99.13 |
+| 另組 13 題開發集 | 同一設定 | 320.16× | 92.31 |
 
-- [最終方法與全部數字](kvhack/notes/final-method.md)
-- [官方成績與交叉驗證](RESULTS.md)
-- 程式：[`solutions/v17_pca_allpos.py`](kvhack/solutions/v17_pca_allpos.py)（#1434）、
-  [`solutions/v18_route.py`](kvhack/solutions/v18_route.py)（整題路由，已量測未送出）
+**只有第一列是官方成績。** 賽後實驗使用先前看過的公開題目，未送件，也未在隱藏集驗證。P 為候選總分除以同題完整模型總分再乘 100。封包倍率按整批原始 BF16 KV 與序列化封包的總位元組數計算。若將 86,716,109 bytes 的固定參數計入一次，39 題的倍率為 **207.55×**。
 
-## 賽後研究與全隊封存
+## 從哪裡開始
 
-- [逐層還原後預測下一層 KV](kvhack/notes/closed_loop/README.md)在相同 39 題測得 **461.59×、P 5.83**。相較下列共用 KV 版本，傳輸量增加且得分下降。未送件。
-- [重複上下文共用 KV 與兩層預測](kvhack/notes/context_ar2/README.md)在 39 題公開 RULER 4K、8K、16K 確認集測得 **530.32×、P 35.23**，計入一次固定參數後為 284.16×。未達 P 95，沒有送件。
-- [兩層預測與 SVD 殘差實驗](kvhack/notes/palu_ar2/README.md)在 26 題公開 RULER 4K 測得 **492.92×、P 22.84**，未達 P 95，沒有送件。計入一次固定參數後，這批題目的倍率為 154.26×。
-- [分支索引與還原方式](kvhack/notes/team-archive/README.md)涵蓋賽後實驗前全部 156 個分支的歷史，包含先前未合併的研究。可直接依提交 ID 查閱當時的原始檔。
+- **官方版本**　[#1434 程式](kvhack/solutions/v17_pca_allpos.py)以 PCA 壓縮每個位置，保留全部 token。[成績紀錄](RESULTS.md)列出最後三次送件與交叉驗證。[路由版](kvhack/solutions/v18_route.py)只做過本地評測。
+- **賽後版本**　[`p82tree` 的方法與重現步驟](kvhack/notes/latent_residual/README.md)說明如何配對同一 token 的不同上下文、用量化後的 K 預測 V，再補回殘差。[程式](kvhack/notes/latent_residual/conditional.py)需要另備 P82 309× 的 `compress.py` 和 `assets.pt`，兩者均未收錄在 Git。
+- **歷史版本**　[全隊分支索引與還原方式](kvhack/notes/team-archive/README.md)記錄 156 個原始分支的提交 ID。[研究日誌](kvhack/notes/log.md)、[歷次送件](kvhack/notes/submissions.md)與[已結案的實驗](https://github.com/Smallfu666/compress-loop/issues?q=is%3Aissue+is%3Aclosed)保留各輪判斷依據。
 
-## 重現研究
+## 其他賽後實驗
 
-```bash
-git clone https://github.com/Smallfu666/compress-loop.git
-cd compress-loop
-git switch -c research/<who>/<idea>
-cd kvhack
-```
+| 方法 | 公開樣本 | 封包倍率 | P |
+|---|---|---:|---:|
+| [兩層預測與 SVD 殘差](kvhack/notes/palu_ar2/README.md) | 26 題，4K | 492.92× | 22.84 |
+| [共用 KV 與兩層預測](kvhack/notes/context_ar2/README.md) | 39 題，4K 至 16K | 530.32× | 35.23 |
+| [逐層還原與量化回授](kvhack/notes/closed_loop/README.md) | 同上 | 461.59× | 5.83 |
 
-使用自己的 GPU 環境；先看 [kvhack README](kvhack/README.md)。不要用根目錄的 CPU PyTorch lockfile 安裝正式題目的環境。
+這三組均未達 P 95。另有 [Palu 四頭分組實作](kvhack/notes/palu_grouped/README.md)及[殘差編碼各輪比較](kvhack/notes/latent_residual/README.md)。
 
-- 先讀既有實驗： [research log](kvhack/notes/log.md)、[submission history](kvhack/notes/submissions.md)。
-- 先以 `solutions/identity.py` 取得同一模型的基準，再用同一份 harness 和完全相同的題目評估候選方案。
-- 壓縮時尚未看到 question：harness 預設為 question-agnostic；舊模式僅供診斷。
-- 做過的實驗不重做，成功和失敗都寫在 GitHub issue；做法見 [kvhack/SHARING.md](kvhack/SHARING.md)。
-- 比賽已結束。歷史送件及其限制見 [SHARING.md](kvhack/SHARING.md)。
+## 重現與工具
 
-## 去哪裡看？
+[GPU 環境說明](kvhack/README.md)涵蓋模型、資料及依賴。評估時先以 [identity](kvhack/solutions/identity.py) 取得完整模型基準，再以相同題目與 [harness](kvhack/harness.py) 測試[候選方案](kvhack/solutions/)。壓縮時只提供上下文，解碼後才輸入問題。
 
-| 需求 | 入口 |
-|---|---|
-| 正式題目本地研究 | [kvhack/README.md](kvhack/README.md) |
-| 誰在試什麼、已有結果 | GitHub issues（[怎麼用](kvhack/SHARING.md)） |
-| 早期研究紀錄 | [kvhack/notes/](kvhack/notes/) |
-| 評分器 | [kvhack/harness.py](kvhack/harness.py) |
-| 壓縮實作 | [kvhack/solutions/](kvhack/solutions/) |
-| Agent 規則 | [AGENTS.md](AGENTS.md) |
-| 專業知識 | [Skills index](.agents/skills/INDEX.json)、`./x skills <keywords>` |
-| nano4 資源設定 | [nano4 skill](.agents/skills/nano4/SKILL.md) |
-| 舊練習題 | [task/TASK.md](task/TASK.md)、[原 Quickstart](https://github.com/Smallfu666/compress-loop/blob/2d50ba3aa00216b6bf54a562a64dea98a82902c5/README.md) |
-
-## 協作
-
-每人一個 clone；研究使用獨立 branch/worktree。日常探索不必每次開 PR。需要共享實作、重要發現或修改共用 harness、工具、依賴、規則時，開小 PR 供隊友 review。不要直接 push main、force-push 或改別人的 branch。
-
-`./x eval` / `./x land` / `./x board` 仍是 **practice-only**；不要拿練習題分數當正式成績。GPU wrapper 與 skills 保留為工具箱。沒有新增 CI 或 Scheduler。
+根目錄的 CPU 環境與 `./x` 指令僅供[早期練習題](task/TASK.md)使用。舊流程與工具見[原始說明](https://github.com/Smallfu666/compress-loop/blob/2d50ba3aa00216b6bf54a562a64dea98a82902c5/README.md)、[團隊分工](kvhack/SHARING.md)、[協作規則](AGENTS.md)、[技能索引](.agents/skills/INDEX.json)和 [GPU 工具](.agents/skills/nano4/SKILL.md)。
