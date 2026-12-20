@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 288" width="960" height="288" role="img" aria-labelledby="title desc">
+  <title id="title">公開 RULER 39 題的分組對照</title>
+  <desc id="desc">橫軸為相對表現 P，虛線標示門檻 95。原版 P82 得 91.11，p82pair 得 94.17，p82tree 得 99.44。三者封包倍率依序為 311.24、307.23、307.31 倍。</desc>
+  <rect width="960" height="288" rx="14" fill="#101c30"/>
+  <g font-family="Arial, 'PingFang TC', 'Microsoft JhengHei', sans-serif" fill="#f5f8ff">
+    <g font-size="19" font-weight="600">
+      <text x="34" y="40">分組方式</text>
+      <text x="208" y="40">相對表現 P</text>
+      <text x="458" y="40" fill="#ffce83" text-anchor="middle">門檻 95</text>
+      <text x="915" y="40" text-anchor="end">封包倍率</text>
+    </g>
+    <path d="M34 59H926 M34 231H926" stroke="#35465f"/>
+    <rect x="458" y="60" width="250" height="170" fill="#53dbc5" opacity=".07"/>
+    <path d="M208 60V231 M308 60V231 M408 60V231 M508 60V231 M608 60V231 M708 60V231" stroke="#35465f"/>
+    <path d="M458 53V231" stroke="#ffce83" stroke-width="2" stroke-dasharray="5 5"/>
+    <path d="M208 92H263.56 M208 145H416.33" stroke="#b5abff" stroke-width="3"/>
+    <path d="M208 198H680.22" stroke="#53dbc5" stroke-width="3"/>
+    <g fill="#b5abff">
+      <circle cx="263.56" cy="92" r="7"/>
+      <circle cx="416.33" cy="145" r="7"/>
+    </g>
+    <circle cx="680.22" cy="198" r="8" fill="#53dbc5"/>
+    <g font-size="22" font-weight="600">
+      <text x="34" y="99">P82</text>
+      <text x="34" y="152">p82pair</text>
+      <text x="34" y="205" fill="#8eedd9">p82tree</text>
+      <text x="263.56" y="82" text-anchor="middle">91.11</text>
+      <text x="416.33" y="135" text-anchor="middle">94.17</text>
+      <text x="680.22" y="188" text-anchor="middle" fill="#8eedd9">99.44</text>
+      <g text-anchor="end">
+        <text x="915" y="99">311.24×</text>
+        <text x="915" y="152">307.23×</text>
+        <text x="915" y="205" fill="#8eedd9">307.31×</text>
+      </g>
+    </g>
+    <g text-anchor="middle" fill="#b3c4dd" font-size="18">
+      <text x="208" y="264">90</text>
+      <text x="308" y="264">92</text>
+      <text x="408" y="264">94</text>
+      <text x="508" y="264">96</text>
+      <text x="608" y="264">98</text>
+      <text x="708" y="264">100</text>
+    </g>
+  </g>
+</svg>
