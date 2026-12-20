@@ -1,8 +1,8 @@
 # kvhack — Qwen3-8B KV cache contest (TA site)
 
-Our own work for the real task. It is separate from the `./x` loop, which targets the practice task.
+Development ended on 20 December 2026. The [official leaderboard entry](../RESULTS.md) was #1434 at 120.2740× and P97.5163. The root `./x` loop belongs to the earlier practice task.
 
-[Post-contest context residuals](notes/latent_residual/README.md) reached 307.31× at P99.44 on 39 public RULER pairs and 306.49× at P99.13 on the 24 in-range pairs. The 13-pair development set scored P92.31. The team did not submit this experiment.
+[Post-contest context residuals](notes/latent_residual/README.md) reached 307.31× at P99.44 on 39 previously used public RULER pairs and 306.49× at P99.13 on the 24 in-range pairs. The separate 13-pair development set scored P92.31. Including the fixed asset once reduces the 39-pair ratio to 207.55×. The team did not submit this experiment. Reproduction needs the external P82 309× files described in the linked notes.
 
 - `harness.py`: local stand-in for the judge (prefill → compress → torch.save → decompress → greedy decode).
   Question-agnostic mode is now the default (based on the team's calibration; `KVH_AGNOSTIC=0` is legacy diagnostics): only the context is compressed, and the question is fed afterwards.
