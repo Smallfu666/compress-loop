@@ -46,7 +46,7 @@ def center(codes, h, plan):
     return result
 
 
-def factory(frozen):
+def factory(frozen, *, fp32=False, full_side=False):
     class Codec(frozen.Frozen):
         def __init__(self, params):
             super().__init__(None, None)
@@ -60,7 +60,12 @@ def factory(frozen):
                     and len(order) == len(keys) == len(ids)):
                 raise ValueError("invalid lag packet")
             _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
-            z = pq.decode(ids, scales, self.books)
+            if fp32:
+                if ids.shape != (n - 1, 3072) or ids.dtype != torch.float32 or scales is not None:
+                    raise ValueError("invalid FP32 control")
+                z = ids.cuda()
+            else:
+                z = pq.decode(ids, scales, self.books)
             _rotate(z, reversed(plan))
             h = design(keys, self.embedding) @ self.regression.cuda().float()
             # Base adds K @ pred in the full V space. Undo its projected
@@ -72,6 +77,8 @@ def factory(frozen):
 
         def unpack(self, extra):
             n, wire = extra
+            if full_side:
+                return super().unpack(wire)
             return side.unpack(wire, n, super().unpack)
 
         def decompress(self, packet):
@@ -87,7 +94,13 @@ def factory(frozen):
             order, sizes = layout(ids, 1)
             _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
             h = design(keys, self.embedding) @ self.regression.cuda().float()
-            data = pq.encode(center(self.analyze(kv), h, plan), self.books)
+            codes = center(self.analyze(kv), h, plan)
+            if fp32:
+                values = [part for k, v, cross in codes
+                          for part in (k, v - k @ cross if cross is not None else v)]
+                data = torch.cat(values, 1).cpu(), None
+            else:
+                data = pq.encode(codes, self.books)
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
             base = n, 1., sink, (keys, order, sizes, *data)
             approx = frozen.Base.decompress(self, base)
@@ -100,6 +113,7 @@ def factory(frozen):
                     delta = frozen.rope(delta[:, None], cos[1:], sin[1:], inverse=True)[:, 0]
                 residual.append((delta - mu) @ analysis)
             x = torch.cat(residual, 1)
-            return base, side.pack(super().pack(x), n, projected=x)
+            packed = super().pack(x)
+            return base, packed if full_side else side.pack(packed, n, projected=x)
 
     return Codec
