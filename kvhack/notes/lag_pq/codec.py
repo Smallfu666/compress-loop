@@ -88,7 +88,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
             n, wire = extra
             if full_side:
                 return super().unpack(wire)
-            return side.unpack(wire, n, super().unpack)
+            return side.unpack(wire, n, super().unpack, independent=rate == "marginal")
 
         def _restore(self, packet):
             base, wire = packet
@@ -134,6 +134,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
                 residual.append((delta - mu) @ analysis)
             x = torch.cat(residual, 1)
             packed = super().pack(x)
+            if rate == "marginal":
+                return base, side.marginal(packed, x, super().unpack(packed), budget)
             body = base, packed if full_side else side.pack(packed, n, projected=x, budget=budget)
             if rate in rates.PROBES:
                 del approx
