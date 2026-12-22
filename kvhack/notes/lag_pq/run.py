@@ -12,7 +12,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import anchor, attention, codec, entropy, feedback, moments, pq, probe, projected, rates, separation, side, value
+from notes.lag_pq import (anchor, attention, codec, entropy, feedback, moments, pq, predictor, probe, projected,
+                          rates, separation, side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -60,7 +61,7 @@ def train(frozen, model, tok, out):
     return check
 
 
-def train_value(frozen, model, chunks, params, sink, path, *, output_metric):
+def train_value(frozen, model, chunks, params, sink, path, learner):
     build = codec.factory(frozen, rate="anchor", reference=sink)
     enc, dec = (build(torch.load(params, weights_only=True)) for _ in range(2))
     errors, keys, stats = [], [], []
@@ -69,13 +70,18 @@ def train_value(frozen, model, chunks, params, sink, path, *, output_metric):
         queries = [harness.ST["queries"][i] for i in range(len(kv))]
         packet = enc.compress(kv, queries, {"input_ids": ids[None]})
         decoded = dec.decompress(packet)
-        if output_metric:
+        if learner is projected:
             stats.append(projected.statistics(model, kv, decoded, queries))
         else:
             errors.append(value.error(frozen, enc.blocks, kv, decoded))
-            keys.append(ids[1:].short())
+            if learner is predictor:
+                stats.append(predictor.features(dec, decoded))
+            else:
+                keys.append(ids[1:].short())
         del kv, packet, decoded
-    if output_metric:
+    if learner is predictor:
+        asset, info = predictor.fit(stats, errors)
+    elif learner is projected:
         asset, info = projected.fit(stats)
         info["rank"] = max(projected.WIDTH.values())
     else:
@@ -86,7 +92,7 @@ def train_value(frozen, model, chunks, params, sink, path, *, output_metric):
            size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False):
+def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False, measure_values=None):
     kv = prefill(model, ids)
     order, sizes = layout(ids[1:], 1)
     roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
@@ -120,6 +126,9 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     assert size <= packet_cap(name) * len(ids)
     if measure_output:
         record("output_error", arm=name, **attention.measure(kv, restored, queries))
+    if measure_values:
+        error = value.error(measure_values, decoder.blocks, kv, restored)
+        record("value_error", arm=name, mse=float(error.square().mean()))
 
 
 def packet_cap(name):
@@ -192,11 +201,12 @@ def main():
     variant.add_argument("--separate", action="store_true")
     variant.add_argument("--value-basis", action="store_true")
     variant.add_argument("--projected", action="store_true")
+    variant.add_argument("--predict-values", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    learn_values = args.value_basis or args.projected
-    anchored = args.joint or args.moments or args.separate or learn_values
+    learner = predictor if args.predict_values else projected if args.projected else value if args.value_basis else None
+    anchored = args.joint or args.moments or args.separate or learner is not None
     measure_output = args.attention or anchored
     if (args.corrections or args.marginal or measure_output) and not (args.rates or args.replay_rates):
         parser.error("rate variants require --rates or --replay-rates")
@@ -219,6 +229,8 @@ def main():
         profiles = ("anchor", *value.STANDARD)
     elif args.projected:
         profiles = ("anchor", *projected.WIDTH)
+    elif args.predict_values:
+        profiles = ("anchor", *predictor.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -226,15 +238,15 @@ def main():
     existing = args.controls or args.split or args.rates or args.replay_rates
     params = existing or out / "params.pt"
     reference_path = out / "reference.pt"
-    value_path = out / ("projected.pt" if args.projected else "value.pt")
-    load_values = projected.load if args.projected else value.load
+    if learner:
+        value_path = out / (learner.__name__.split(".")[-1] + ".pt")
     value_model = None
     sink = None
     if args.decode or args.replay_rates:
         if anchored:
             sink = torch.load(reference_path, weights_only=True, map_location="cpu")
-        if learn_values:
-            value_model = load_values(torch.load(value_path, weights_only=True, map_location="cpu"))
+        if learner:
+            value_model = learner.load(torch.load(value_path, weights_only=True, map_location="cpu"))
         for name in (profiles if args.replay_rates else ["pq"]):
             directory = out if args.decode else out / name
             build = make if args.decode else codec.factory(frozen, rate=name, reference=sink, value_model=value_model)
@@ -265,18 +277,21 @@ def main():
         if anchored:
             sink = chat_reference(model, tok, first)
             torch.save(sink, reference_path)
-        if learn_values:
+        if learner:
             if args.projected:
                 projected.check()
                 record("projected_checks", passed=True)
-            train_value(frozen, model, (first, second, third), params, sink, value_path, output_metric=args.projected)
+            if args.predict_values:
+                predictor.check()
+                record("prediction_checks", passed=True)
+            train_value(frozen, model, (first, second, third), params, sink, value_path, learner)
             asset = torch.load(value_path, weights_only=True, map_location="cpu")
-            value_model = load_values(asset)
+            value_model = learner.load(asset)
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
     if anchored:
         reference_size = reference_path.stat().st_size
         fixed += reference_size
-    if learn_values:
+    if learner:
         fixed += value_path.stat().st_size
     assert fixed <= 100 * 2**20
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
@@ -292,7 +307,7 @@ def main():
             record("attention_checks", passed=True)
         if anchored:
             anchor.check(sink)
-        if learn_values:
+        if args.value_basis or args.projected:
             value.check(frozen)
             record("value_checks", passed=True)
         if args.moments:
@@ -326,7 +341,10 @@ def main():
     if args.rates:
         for name, pair in pairs.items():
             (out / name).mkdir()
-            diagnostic(model, check, *pair, out / name, name, measure_output=measure_output)
+            diagnostic(model, check, *pair, out / name, name, measure_output=measure_output,
+                       measure_values=frozen if args.predict_values else None)
+            if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
+                assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:
         diagnostic(model, check, *pairs["pq"], out)
     harness.check_hooks(model)
