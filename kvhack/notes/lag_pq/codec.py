@@ -1,7 +1,7 @@
 """K-first product codes on the prediction errors of two 18-layer blocks."""
 import torch
 
-from notes.lag_pq import anchor, attention, feedback, moments, pq, predictor, probe, rates, side, value
+from notes.lag_pq import anchor, attention, feedback, moments, pairing, pq, predictor, probe, rates, side, value
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import _rotate, _tree
 
@@ -47,7 +47,9 @@ def center(codes, h, plan):
 
 
 def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None, float_side=False,
-            value_model=None):
+            value_model=None, layout_mode=None):
+    if layout_mode is not None and (rate != "calibrated" or layout_mode not in pairing.PROFILES):
+        raise ValueError("pairing requires the calibrated decoder")
     learned = rate in value.WIDTH or rate in predictor.PROFILES
     if learned and value_model is None:
         raise ValueError("missing value predictor")
@@ -131,13 +133,19 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 raise ValueError("expected 2..32768 prefix positions")
             keys = labels(ids)
             order, sizes = layout(ids, 1)
-            _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
             h = design(keys, self.embedding) @ self.regression.cuda().float()
-            codes = center(self.analyze(kv), h, plan)
+            original = self.analyze(kv)
+            if layout_mode:
+                order, sizes = pairing.arrange(layout_mode, original, h, order, sizes)
+            roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+            codes = center(original, h, plan)
+            del original
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
             first = anchor.pack(sink, reference) if anchored else sink
             first_bytes = first.numel() * first.element_size()
             self.last_stats = {"first_bytes": first_bytes, "edits": 0, "extra_bytes": 0}
+            if rate == "calibrated":
+                self.last_stats.update(pairing.energy(codes, roots, plan))
             budget = None
             if rate:
                 saved = sink.numel() * sink.element_size() - first_bytes

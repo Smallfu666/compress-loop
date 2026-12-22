@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import (anchor, attention, codec, entropy, feedback, moments, pq, predictor, probe, projected,
+from notes.lag_pq import (anchor, attention, codec, entropy, feedback, moments, pairing, pq, predictor, probe, projected,
                           rates, separation, side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
@@ -129,11 +129,15 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     if measure_values:
         error = value.error(measure_values, decoder.blocks, kv, restored)
         record("value_error", arm=name, mse=float(error.square().mean()))
+    if "detail_fraction" in getattr(encoder, "last_stats", {}):
+        record("pairing", arm=name, **encoder.last_stats)
 
 
 def packet_cap(name):
     if name in rates.CORRECTIONS:
         return 245
+    if name in pairing.PROFILES:
+        return rates.PROFILES["calibrated"][0]
     return 240 if name == "pq" else rates.PROFILES[name][0]
 
 
@@ -202,10 +206,13 @@ def main():
     variant.add_argument("--value-basis", action="store_true")
     variant.add_argument("--projected", action="store_true")
     variant.add_argument("--predict-values", action="store_true")
+    variant.add_argument("--pairing", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    learner = predictor if args.predict_values else projected if args.projected else value if args.value_basis else None
+    learner = predictor if args.predict_values or args.pairing else None
+    if args.projected or args.value_basis:
+        learner = projected if args.projected else value
     anchored = args.joint or args.moments or args.separate or learner is not None
     measure_output = args.attention or anchored
     if (args.corrections or args.marginal or measure_output) and not (args.rates or args.replay_rates):
@@ -231,6 +238,8 @@ def main():
         profiles = ("anchor", *projected.WIDTH)
     elif args.predict_values:
         profiles = ("anchor", *predictor.PROFILES)
+    elif args.pairing:
+        profiles = ("anchor", "calibrated", *pairing.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -240,6 +249,16 @@ def main():
     reference_path = out / "reference.pt"
     if learner:
         value_path = out / (learner.__name__.split(".")[-1] + ".pt")
+    if args.pairing:
+        value_path = params.with_name("predictor.pt")
+        digest = hashlib.sha256(value_path.read_bytes()).hexdigest()
+        if digest != "f3ba95e68be22f8fd2b98a97105dcd27a19a6940d4bf25d91788ad88063e63e0":
+            raise ValueError("expected the frozen #285 predictor")
+
+    def decoder_type(name):
+        rate = "calibrated" if name in pairing.PROFILES else name
+        return codec.factory(frozen, rate=rate, reference=sink, value_model=value_model)
+
     value_model = None
     sink = None
     if args.decode or args.replay_rates:
@@ -249,7 +268,7 @@ def main():
             value_model = learner.load(torch.load(value_path, weights_only=True, map_location="cpu"))
         for name in (profiles if args.replay_rates else ["pq"]):
             directory = out if args.decode else out / name
-            build = make if args.decode else codec.factory(frozen, rate=name, reference=sink, value_model=value_model)
+            build = make if args.decode else decoder_type(name)
             decoder = build(torch.load(params, weights_only=True))
             actual = fingerprint(decoder.decompress(torch.load(directory / "wire.pt", weights_only=True)))
             assert actual == (directory / "expected").read_text()
@@ -284,7 +303,11 @@ def main():
             if args.predict_values:
                 predictor.check()
                 record("prediction_checks", passed=True)
-            train_value(frozen, model, (first, second, third), params, sink, value_path, learner)
+            if args.pairing:
+                pairing.check()
+                record("pairing_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+            else:
+                train_value(frozen, model, (first, second, third), params, sink, value_path, learner)
             asset = torch.load(value_path, weights_only=True, map_location="cpu")
             value_model = learner.load(asset)
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
@@ -326,7 +349,7 @@ def main():
             assert torch.equal(fit, (ones / ones.new_tensor([0.75, 1., 1.])).half())
             assert energy[1] == (ones[1] / 1.375).half() and energy[2] == 1
             record("correction_checks", passed=True)
-        arms = {name: codec.factory(frozen, rate=name, reference=sink, value_model=value_model) for name in profiles}
+        arms = {name: decoder_type(name) for name in profiles}
     elif args.split:
         check_split(torch.load(params, weights_only=True)[2])
         arms.update(k_only=codec.factory(frozen, only="k"),
@@ -336,13 +359,17 @@ def main():
         arms.update(pq4=codec.factory(frozen, full_side=True),
                     fp32=codec.factory(frozen, fp32=True),
                     fp32_4=codec.factory(frozen, fp32=True, full_side=True))
-    pairs = {name: tuple(build(torch.load(params, weights_only=True)) for _ in range(2))
-             for name, build in arms.items()}
+    pairs = {}
+    for name, build in arms.items():
+        encode = build
+        if name in pairing.PROFILES:
+            encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, layout_mode=name)
+        pairs[name] = encode(torch.load(params, weights_only=True)), build(torch.load(params, weights_only=True))
     if args.rates:
         for name, pair in pairs.items():
             (out / name).mkdir()
             diagnostic(model, check, *pair, out / name, name, measure_output=measure_output,
-                       measure_values=frozen if args.predict_values else None)
+                       measure_values=frozen if learner is predictor else None)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:
