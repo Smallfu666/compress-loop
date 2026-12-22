@@ -11,6 +11,8 @@ PROFILES = {
 }
 DEFAULT_PROFILES = tuple(PROFILES)
 ATTENTION = {"blend": 0.25, "output": 0.90}
+JOINT = ("blend", "anchor", "feedback", "coupled")
+ATTENTION.update(dict.fromkeys(JOINT[1:], ATTENTION["blend"]))
 INDEPENDENT = ("marginal", *ATTENTION)
 for profile in INDEPENDENT:
     PROFILES[profile] = PROFILES["query"]
@@ -39,12 +41,12 @@ def importance(blocks, queries):
     return (weights / weights.mean().clamp_min(1e-8)).sqrt().clamp(0.5, 2).half()
 
 
-def encode(codes, blocks, queries, books, name):
+def encode(codes, blocks, queries, books, name, *, saved=0):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
     weights = importance(blocks, queries) if weighted else x.new_ones(2048, dtype=torch.float16)
-    room = cap * (m + 1) - 168000 - 40 * m - (m + 3) // 4
+    room = cap * (m + 1) - 168000 - 40 * m - (m + 3) // 4 + saved
     budget = max(8192 + 16 * m, room - minimum * m * 24)
     packet, delta, restored = entropy.encode(x * weights, budget)
     if name in ("regression", "energy", "combined"):

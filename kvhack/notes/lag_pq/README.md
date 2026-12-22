@@ -104,3 +104,24 @@ Add `--marginal` to both rate commands for one paired arm and independent replay
 The reduction in squared output error is `2 (target - o) · d - ||d||²`. Sum it over affected heads and queries. To retain coverage of positions unseen in the probes, mix the projected gains with the new gains after equalizing their sums of absolute values. The output contribution is 25% for `blend` and 90% for `output`. Separate group gains do not include interactions when several rows change together.
 
 Use `--attention` on both rate commands to run `marginal`, `blend` and `output`. For only the 4,096-token WikiText diagnostic, add `--diagnostic-only` on the encoding command. It skips the RULER panel and reports no P. The program checks the single-row formula against direct softmax recomputation for K, V and joint changes, then measures actual output NMSE over all heads after decoding. Both measurements attend to the prefix before the last 64 positions. Ranking uses every fourth query from the first 48 of those 64. The last 16 are excluded from the new scoring rule. The fixed main quantizer still estimates channel energy from all 64 queries, so this check does not measure unseen questions.
+
+The [13-pair comparison](https://github.com/Smallfu666/compress-loop/issues/273#issuecomment-7944668667) measured 614.52× for all three. P was 83.08, 83.85 and 75.00 respectively. The strongest output weighting scored lowest despite the smallest diagnostic output error.
+
+## Exact first position and joint K/V feedback
+
+[#275](https://github.com/Smallfu666/compress-loop/issues/275) uses the 25% blend and 244 bytes per position throughout. Add `--joint` to both rate commands for four paired arms and independent diagnostic replay. Keep the saved `reference.pt` with the existing fixed files. Its full serialized size is charged once to every arm in the fixed-file comparison.
+
+| Arm | First position | K symbols |
+|---|---|---|
+| blend | Original BF16 | Nearest |
+| anchor | Lossless difference | Nearest |
+| feedback | Original BF16 | Joint feedback |
+| coupled | Lossless difference | Joint feedback |
+
+The fixed first-position predictor comes from an ordinary user message containing 256 WikiText training tokens. Encode the bitwise XOR with that tensor using zlib, falling back to the original tensor if smaller or equal. Verify exact bits on every encode. Any saved space goes back to the main packet budget. A different prefix or chat format can reduce or eliminate the savings.
+
+Feedback first decodes the main packet. Let E and F be its K and V residuals in standardized coordinates after undoing RoPE on K. Keep the V innovation symbols fixed. A K edit d changes the two reconstructions by dU and dP, with U the key synthesis basis and P the value predictor. In the Haar domain the change in squared error is a reduction of
+
+    2 d · H(E Uᵀ + F Pᵀ) − d (U Uᵀ + P Pᵀ) dᵀ
+
+H acts on the rows. Test a single quantization step in the improving direction of each coordinate. Select up to 16 positive individual gains per row and reject the entire row update if the joint expression is nonpositive. Repack the actual integer symbols. If the extra bytes consume more than half the budget for optional side groups, try 4 edits, then 1, then keep the original stream. Decode the result again before computing the side correction. The expression is a local proxy before final BF16 rounding and side allocation. A positive gain need not improve answer quality.
