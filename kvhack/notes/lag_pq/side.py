@@ -41,7 +41,7 @@ def projected_gain(projected, restored):
     return (restored * (2 * projected - restored)).view(-1, 4, 96).sum(2)
 
 
-def marginal(pair, gain, budget):
+def marginal(pair, gain, budget, *, max_groups=None):
     code, table = pair
     m = len(code)
     if gain.shape != (m, 4) or code.shape != (m, 96) or not m <= budget <= 4 * m:
@@ -49,6 +49,8 @@ def marginal(pair, gain, budget):
     # Four presence bits instead of a two-bit count. Pay for the larger mask first.
     cost = (m + 1) // 2 - (m + 3) // 4
     limit = (24 * budget - cost) // 24
+    if max_groups is not None:
+        limit = min(limit, max_groups)
     gain = gain.flatten().cpu()
     if not torch.isfinite(gain).all():
         raise ValueError("nonfinite marginal gain")

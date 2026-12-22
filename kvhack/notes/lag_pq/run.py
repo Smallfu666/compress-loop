@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import anchor, attention, codec, entropy, feedback, pq, probe, rates, side
+from notes.lag_pq import anchor, attention, codec, entropy, feedback, moments, pq, probe, rates, side
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -162,10 +162,12 @@ def main():
     variant.add_argument("--marginal", action="store_true")
     variant.add_argument("--attention", action="store_true")
     variant.add_argument("--joint", action="store_true")
+    variant.add_argument("--moments", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    measure_output = args.attention or args.joint
+    anchored = args.joint or args.moments
+    measure_output = args.attention or anchored
     if (args.corrections or args.marginal or measure_output) and not (args.rates or args.replay_rates):
         parser.error("rate variants require --rates or --replay-rates")
     if args.diagnostic_only and not (args.rates and args.attention):
@@ -179,6 +181,8 @@ def main():
         profiles = ("marginal", "blend", "output")
     elif args.joint:
         profiles = rates.JOINT
+    elif args.moments:
+        profiles = ("anchor", *moments.KINDS)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -188,7 +192,7 @@ def main():
     reference_path = out / "reference.pt"
     sink = None
     if args.decode or args.replay_rates:
-        if args.joint:
+        if anchored:
             sink = torch.load(reference_path, weights_only=True, map_location="cpu")
         for name in (profiles if args.replay_rates else ["pq"]):
             directory = out if args.decode else out / name
@@ -217,16 +221,16 @@ def main():
         check = train(frozen, model, tok, out)
     elif args.rates:
         first, _, _, check = windows(tok)
-        if args.joint:
+        if anchored:
             sink = chat_reference(model, tok, first)
             torch.save(sink, reference_path)
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
-    if args.joint:
+    if anchored:
         reference_size = reference_path.stat().st_size
         fixed += reference_size
     assert fixed <= 100 * 2**20
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
-    if args.joint:
+    if anchored:
         record("reference", size=reference_size, sha256=hashlib.sha256(reference_path.read_bytes()).hexdigest())
     arms = {"pq": make}
     if args.rates:
@@ -236,8 +240,12 @@ def main():
         if measure_output:
             attention.check()
             record("attention_checks", passed=True)
-        if args.joint:
+        if anchored:
             anchor.check(sink)
+        if args.moments:
+            moments.check(frozen)
+            record("moment_checks", passed=True)
+        if args.joint:
             feedback.check()
             record("joint_checks", passed=True)
         if args.corrections:
@@ -288,7 +296,7 @@ def main():
                 assert row["nbytes"] <= row["n"] * packet_cap(name)
             row["reference"] = None if base is None else base["score"]
             results[name].append(row)
-            extra = {"details": pair[0].last_stats} if args.joint else {}
+            extra = {"details": pair[0].last_stats} if anchored else {}
             record("item", arm=name, item_hash=digest, **extra, **{k: row[k] for k in
                    ("id", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
     if args.defer_reference:
