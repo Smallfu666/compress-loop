@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import codec, entropy, pq, probe, rates, side
+from notes.lag_pq import attention, codec, entropy, pq, probe, rates, side
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -50,7 +50,7 @@ def train(frozen, model, tok, out):
     return check
 
 
-def diagnostic(model, ids, encoder, decoder, out, name="pq"):
+def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False):
     kv = prefill(model, ids)
     order, sizes = layout(ids[1:], 1)
     roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
@@ -82,6 +82,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq"):
     record("diagnostic", arm=name, n=len(ids), detail_count=int(detail.sum()), lag_energy_ratio=float(energy),
            payload=size, ratio=147456 * len(ids) / size, expected=digest)
     assert size <= packet_cap(name) * len(ids)
+    if measure_output:
+        record("output_error", arm=name, **attention.measure(kv, restored, queries))
 
 
 def packet_cap(name):
@@ -99,7 +101,7 @@ def check_marginal(decode):
     x[0, 288:] = 4
     x[1, :96] = 1
     x[2, 96:192] = 2
-    wire = side.marginal(pair, x, decode(pair), 3)
+    wire = side.marginal(pair, side.projected_gain(x, decode(pair)), 3)
     assert wire[0].tolist() == [8, 2] and wire[1].shape == (2, 24)
     got = side.unpack(wire, 4, decode, independent=True)
     x[1].zero_()
@@ -148,15 +150,21 @@ def main():
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--corrections", action="store_true")
     variant.add_argument("--marginal", action="store_true")
+    variant.add_argument("--attention", action="store_true")
+    parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    if (args.corrections or args.marginal) and not (args.rates or args.replay_rates):
+    if (args.corrections or args.marginal or args.attention) and not (args.rates or args.replay_rates):
         parser.error("rate variants require --rates or --replay-rates")
+    if args.diagnostic_only and not (args.rates and args.attention):
+        parser.error("--diagnostic-only requires --rates and --attention")
     if args.defer_reference and not (args.rates and args.marginal):
         parser.error("--defer-reference requires --rates and --marginal")
     profiles = rates.CORRECTIONS if args.corrections else rates.DEFAULT_PROFILES
     if args.marginal:
         profiles = ("marginal",)
+    elif args.attention:
+        profiles = ("marginal", "blend", "output")
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -177,7 +185,8 @@ def main():
     assert os.environ["KVH_DATA"] == harness.DATA
     assert torch.cuda.device_count() == 1 and torch.ones(1, device="cuda").item() == 1
     out.mkdir(exist_ok=False)
-    items, hashes = panel([4096], 1, 8)
+    if not args.diagnostic_only:
+        items, hashes = panel([4096], 1, 8)
     torch.manual_seed(262)
     path = os.environ["AR_MODEL"]
     tok = AutoTokenizer.from_pretrained(path, local_files_only=True)
@@ -194,8 +203,11 @@ def main():
     arms = {"pq": make}
     if args.rates:
         entropy.check()
-        if args.marginal:
+        if args.marginal or args.attention:
             check_marginal(frozen.Frozen.unpack)
+        if args.attention:
+            attention.check()
+            record("attention_checks", passed=True)
         if args.corrections:
             probe.check()
             restored = torch.tensor([[2., 1., 0.], [0., 1., 0.]], device="cuda")
@@ -222,10 +234,12 @@ def main():
         check = windows(tok)[-1]
         for name, pair in pairs.items():
             (out / name).mkdir()
-            diagnostic(model, check, *pair, out / name, name)
+            diagnostic(model, check, *pair, out / name, name, measure_output=args.attention)
     elif not existing:
         diagnostic(model, check, *pairs["pq"], out)
     harness.check_hooks(model)
+    if args.diagnostic_only:
+        return
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
     results = {name: [] for name in arms}
     for item, digest in zip(items, hashes, strict=True):

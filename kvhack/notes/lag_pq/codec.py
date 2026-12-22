@@ -1,7 +1,7 @@
 """K-first product codes on the prediction errors of two 18-layer blocks."""
 import torch
 
-from notes.lag_pq import pq, probe, rates, side
+from notes.lag_pq import attention, pq, probe, rates, side
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import _rotate, _tree
 
@@ -88,7 +88,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
             n, wire = extra
             if full_side:
                 return super().unpack(wire)
-            return side.unpack(wire, n, super().unpack, independent=rate == "marginal")
+            return side.unpack(wire, n, super().unpack, independent=rate in rates.INDEPENDENT)
 
         def _restore(self, packet):
             base, wire = packet
@@ -134,8 +134,13 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
                 residual.append((delta - mu) @ analysis)
             x = torch.cat(residual, 1)
             packed = super().pack(x)
-            if rate == "marginal":
-                return base, side.marginal(packed, x, super().unpack(packed), budget)
+            if rate in rates.INDEPENDENT:
+                restored = super().unpack(packed)
+                gain = side.projected_gain(x, restored)
+                if rate in rates.ATTENTION:
+                    benefit = attention.scores((kv, approx, queries), self.side, restored, (frozen.rope, cos, sin))
+                    gain = attention.blend(gain, benefit, rates.ATTENTION[rate])
+                return base, side.marginal(packed, gain, budget)
             body = base, packed if full_side else side.pack(packed, n, projected=x, budget=budget)
             if rate in rates.PROBES:
                 del approx

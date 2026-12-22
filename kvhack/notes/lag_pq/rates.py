@@ -10,7 +10,10 @@ PROFILES = {
     "wide": (344, True, 2),
 }
 DEFAULT_PROFILES = tuple(PROFILES)
-PROFILES["marginal"] = PROFILES["query"]
+ATTENTION = {"blend": 0.25, "output": 0.90}
+INDEPENDENT = ("marginal", *ATTENTION)
+for profile in INDEPENDENT:
+    PROFILES[profile] = PROFILES["query"]
 CORRECTIONS = ("regression", "energy", "probe", "combined")
 PROBES = ("probe", "combined")
 
