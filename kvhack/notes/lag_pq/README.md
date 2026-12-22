@@ -39,3 +39,20 @@ AR_OUT="$PWD/out/controls" python -u -m notes.lag_pq.run --controls "$AR_OUT/par
 | fp32_4 | Unquantized projected innovations | All 384 |
 
 The three diagnostic arms relax the packet budget. All retain projection error and two-bit side quantization. The adaptive arms use the same group-count budget and recompute priorities from the error of their own decoded main stream. See [#262](https://github.com/Smallfu666/compress-loop/issues/262) for results.
+
+## Separating K and V quantization
+
+[#265](https://github.com/Smallfu666/compress-loop/issues/265) pairs the two mixed arms below with `pq`, `fp32` and identity. Use the saved pilot parameters and a fresh output directory.
+
+```sh
+AR_OUT="$PWD/out/split" python -u -m notes.lag_pq.run --split "$AR_OUT/params.pt"
+```
+
+| Arm | Projected K | V innovation | Main bytes per body position |
+|---|---|---|---:|
+| pq | 96 indices | 32 indices | 132 |
+| k_only | 96 indices | 1,024 FP32 coefficients | 4,194 |
+| v_only | 2,048 FP32 coefficients | 32 indices | 8,226 |
+| fp32 | 2,048 FP32 coefficients | 1,024 FP32 coefficients | 12,288 |
+
+Main bytes include one FP16 scale per quantized stream. The measured packet also includes the first position, metadata and adaptive residuals. Each arm computes the V innovation from its own reconstructed K and selects side groups from its own reconstruction errors. The V codebook was fitted with quantized K. The mixed arms have different byte costs and measure sensitivity of this particular codec. They cannot establish a universal priority for K or V.

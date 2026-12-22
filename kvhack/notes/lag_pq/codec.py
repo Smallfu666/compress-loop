@@ -46,7 +46,10 @@ def center(codes, h, plan):
     return result
 
 
-def factory(frozen, *, fp32=False, full_side=False):
+def factory(frozen, *, fp32=False, full_side=False, only=None):
+    if only is not None and (fp32 or only not in ("k", "v")):
+        raise ValueError("expected mixed K or V quantization")
+
     class Codec(frozen.Frozen):
         def __init__(self, params):
             super().__init__(None, None)
@@ -64,6 +67,8 @@ def factory(frozen, *, fp32=False, full_side=False):
                 if ids.shape != (n - 1, 3072) or ids.dtype != torch.float32 or scales is not None:
                     raise ValueError("invalid FP32 control")
                 z = ids.cuda()
+            elif only:
+                z = pq.decode_mixed(ids, scales, self.books, only)
             else:
                 z = pq.decode(ids, scales, self.books)
             _rotate(z, reversed(plan))
@@ -99,6 +104,8 @@ def factory(frozen, *, fp32=False, full_side=False):
                 values = [part for k, v, cross in codes
                           for part in (k, v - k @ cross if cross is not None else v)]
                 data = torch.cat(values, 1).cpu(), None
+            elif only:
+                data = pq.encode_mixed(codes, self.books, only)
             else:
                 data = pq.encode(codes, self.books)
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
