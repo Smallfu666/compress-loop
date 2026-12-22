@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import anchor, attention, codec, entropy, feedback, moments, pq, probe, rates, side
+from notes.lag_pq import anchor, attention, codec, entropy, feedback, moments, pq, probe, rates, separation, side
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -163,10 +163,11 @@ def main():
     variant.add_argument("--attention", action="store_true")
     variant.add_argument("--joint", action="store_true")
     variant.add_argument("--moments", action="store_true")
+    variant.add_argument("--separate", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    anchored = args.joint or args.moments
+    anchored = args.joint or args.moments or args.separate
     measure_output = args.attention or anchored
     if (args.corrections or args.marginal or measure_output) and not (args.rates or args.replay_rates):
         parser.error("rate variants require --rates or --replay-rates")
@@ -183,6 +184,8 @@ def main():
         profiles = rates.JOINT
     elif args.moments:
         profiles = ("anchor", *moments.KINDS)
+    elif args.separate:
+        profiles = ("anchor",)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -279,8 +282,16 @@ def main():
     harness.check_hooks(model)
     if args.diagnostic_only:
         return
+    if args.separate:
+        separation.check()
+        build = codec.factory(frozen, fp32=True, full_side=True, float_side=True)
+        floating = tuple(build(torch.load(params, weights_only=True)) for _ in range(2))
+        for name in separation.CONTROLS:
+            encoder = separation.Control(name, floating, pairs["anchor"])
+            pairs[name] = encoder, identity.KVCompressor(None, None)
+        record("separation_checks", passed=True)
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
-    results = {name: [] for name in arms}
+    results = {name: [] for name in pairs}
     for item, digest in zip(items, hashes, strict=True):
         base = None if args.defer_reference else harness.run_item(model, tok, *reference, item)
         for name, pair in pairs.items():
@@ -292,11 +303,13 @@ def main():
                 assert all(row[k] == base[k] for k in ("id", "n", "orig"))
             if name == "pq" and row["n"] >= 2106:
                 assert row["nbytes"] <= row["n"] * 240
-            if args.rates:
+            if args.separate and name in separation.CONTROLS:
+                assert row["orig"] <= row["nbytes"] < row["orig"] + 2**20
+            elif args.rates:
                 assert row["nbytes"] <= row["n"] * packet_cap(name)
             row["reference"] = None if base is None else base["score"]
             results[name].append(row)
-            extra = {"details": pair[0].last_stats} if anchored else {}
+            extra = {"details": pair[0].last_stats} if anchored and name in arms else {}
             record("item", arm=name, item_hash=digest, **extra, **{k: row[k] for k in
                    ("id", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
     if args.defer_reference:

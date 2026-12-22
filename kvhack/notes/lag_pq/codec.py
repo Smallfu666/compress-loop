@@ -46,7 +46,9 @@ def center(codes, h, plan):
     return result
 
 
-def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None):
+def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None, float_side=False):
+    if float_side and not (fp32 and full_side):
+        raise ValueError("floating side coefficients require the full FP32 control")
     anchored = rate in ("anchor", "coupled") or rate in moments.KINDS
     if anchored and reference is None:
         raise ValueError("missing fixed first-position reference")
@@ -89,6 +91,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
 
         def unpack(self, extra):
             n, wire = extra
+            if float_side:
+                if wire.shape != (n - 1, 384) or wire.dtype != torch.float32:
+                    raise ValueError("invalid floating side coordinates")
+                return wire.cuda()
             if full_side:
                 return super().unpack(wire)
             return side.unpack(wire, n, super().unpack, independent=rate in rates.INDEPENDENT)
@@ -156,7 +162,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     delta = frozen.rope(delta[:, None], cos[1:], sin[1:], inverse=True)[:, 0]
                 residual.append((delta - mu) @ analysis)
             x = torch.cat(residual, 1)
-            packed = super().pack(x)
+            packed = x.cpu() if float_side else super().pack(x)
             if rate in rates.INDEPENDENT:
                 restored = super().unpack(packed)
                 gain = side.projected_gain(x, restored)
