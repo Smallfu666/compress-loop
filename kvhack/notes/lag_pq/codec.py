@@ -1,7 +1,7 @@
 """K-first product codes on the prediction errors of two 18-layer blocks."""
 import torch
 
-from notes.lag_pq import pq, rates, side
+from notes.lag_pq import pq, probe, rates, side
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import _rotate, _tree
 
@@ -47,7 +47,7 @@ def center(codes, h, plan):
 
 
 def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
-    if rate and (rate not in rates.PROFILES or fp32 or full_side or only):
+    if rate and ((rate not in rates.PROFILES and rate not in rates.CORRECTIONS) or fp32 or full_side or only):
         raise ValueError("invalid rate profile")
     if only is not None and (fp32 or only not in ("k", "v")):
         raise ValueError("expected mixed K or V quantization")
@@ -90,9 +90,15 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
                 return super().unpack(wire)
             return side.unpack(wire, n, super().unpack)
 
-        def decompress(self, packet):
+        def _restore(self, packet):
             base, wire = packet
             return super().decompress((base, (base[0], wire)))
+
+        def decompress(self, packet):
+            if rate in rates.PROBES:
+                body, gains = packet
+                return probe.apply(self._restore(body), gains)
+            return self._restore(packet)
 
         def compress(self, kv, queries, info):
             n = kv[0][0].shape[2]
@@ -128,6 +134,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
                 residual.append((delta - mu) @ analysis)
             x = torch.cat(residual, 1)
             packed = super().pack(x)
-            return base, packed if full_side else side.pack(packed, n, projected=x, budget=budget)
+            body = base, packed if full_side else side.pack(packed, n, projected=x, budget=budget)
+            if rate in rates.PROBES:
+                del approx
+                return body, probe.fit(kv, self._restore(body), queries)
+            return body
 
     return Codec
