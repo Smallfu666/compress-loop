@@ -1,7 +1,7 @@
 """K-first product codes on the prediction errors of two 18-layer blocks."""
 import torch
 
-from notes.lag_pq import pq, side
+from notes.lag_pq import pq, rates, side
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import _rotate, _tree
 
@@ -46,7 +46,9 @@ def center(codes, h, plan):
     return result
 
 
-def factory(frozen, *, fp32=False, full_side=False, only=None):
+def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
+    if rate and (rate not in rates.PROFILES or fp32 or full_side or only):
+        raise ValueError("invalid rate profile")
     if only is not None and (fp32 or only not in ("k", "v")):
         raise ValueError("expected mixed K or V quantization")
 
@@ -63,7 +65,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None):
                     and len(order) == len(keys) == len(ids)):
                 raise ValueError("invalid lag packet")
             _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
-            if fp32:
+            if rate:
+                z = rates.decode(ids, scales, self.books)
+            elif fp32:
                 if ids.shape != (n - 1, 3072) or ids.dtype != torch.float32 or scales is not None:
                     raise ValueError("invalid FP32 control")
                 z = ids.cuda()
@@ -100,7 +104,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None):
             _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
             h = design(keys, self.embedding) @ self.regression.cuda().float()
             codes = center(self.analyze(kv), h, plan)
-            if fp32:
+            budget = None
+            if rate:
+                data, budget = rates.encode(codes, self.blocks, queries, self.books, rate)
+            elif fp32:
                 values = [part for k, v, cross in codes
                           for part in (k, v - k @ cross if cross is not None else v)]
                 data = torch.cat(values, 1).cpu(), None
@@ -121,6 +128,6 @@ def factory(frozen, *, fp32=False, full_side=False, only=None):
                 residual.append((delta - mu) @ analysis)
             x = torch.cat(residual, 1)
             packed = super().pack(x)
-            return base, packed if full_side else side.pack(packed, n, projected=x)
+            return base, packed if full_side else side.pack(packed, n, projected=x, budget=budget)
 
     return Codec

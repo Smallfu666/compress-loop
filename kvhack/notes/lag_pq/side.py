@@ -12,11 +12,11 @@ def groups(n, cap=240):
     return min(4 * m, max(m, (cap * n - fixed) // 24))
 
 
-def pack(pair, n, *, projected, cap=240):
+def pack(pair, n, *, projected, cap=240, budget=None):
     code, table = pair
-    budget = groups(n, cap)
+    budget = groups(n, cap) if budget is None else budget
     m = n - 1
-    if code.shape != (m, 96) or projected.shape != (m, 384):
+    if not m <= budget <= 4 * m or code.shape != (m, 96) or projected.shape != (m, 384):
         raise ValueError("wrong residual dimensions")
     # Each upgrade removes the current omitted tail. Stable ties preserve prefixes.
     energy = projected.float().view(m, 4, 96)[:, 1:].square().sum(-1)

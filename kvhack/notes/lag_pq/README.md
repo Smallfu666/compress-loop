@@ -56,3 +56,27 @@ AR_OUT="$PWD/out/split" python -u -m notes.lag_pq.run --split "$AR_OUT/params.pt
 | fp32 | 2,048 FP32 coefficients | 1,024 FP32 coefficients | 12,288 |
 
 Main bytes include one FP16 scale per quantized stream. The measured packet also includes the first position, metadata and adaptive residuals. Each arm computes the V innovation from its own reconstructed K and selects side groups from its own reconstruction errors. The V codebook was fitted with quantized K. The mixed arms have different byte costs and measure sensitivity of this particular codec. They cannot establish a universal priority for K or V.
+
+## Scalar keys and residual allocation
+
+[#265](https://github.com/Smallfu666/compress-loop/issues/265) lost eleven points when K was quantized. [#267](https://github.com/Smallfu666/compress-loop/issues/267) replaces K product codes with signed scalar symbols and rANS. Eight adjacent transformed coordinates share a histogram. The search estimates entropy, checks the actual rANS tensors, and coarsens the step if necessary. V keeps its 32 product codes and uses the received K to form its innovation. Spare bytes pay for more groups of the error measured after decoding.
+
+| Arm | Packet target in B/position | K step | Reserved side groups per position |
+|---|---:|---|---:|
+| scalar | 244 | Uniform | 1 |
+| query | 244 | Prefix-weighted | 1 |
+| side2 | 244 | Prefix-weighted | 2 |
+| wide | 344 | Prefix-weighted | 2 |
+
+The encoder averages squared prefix queries across the last 64 positions, grouped query heads and pairs of rotary coordinates. Each projected K direction receives the sum of this energy times its squared synthesis coefficients and squared channel scales. Before rounding, multiply by the square root of relative sensitivity clipped to [0.5, 2]. The FP16 factors travel in the packet. This diagonal proxy ignores cross-channel covariance, attention probabilities and future questions.
+
+The method draws on [KVTC](https://arxiv.org/abs/2511.01815), [KVQuant](https://arxiv.org/abs/2401.18079) and the attention-weighted distortion objective of [AATC](https://arxiv.org/abs/2608.14191). The byte target applies to this panel. The fixed sink and minimum stream allocation can exceed it on short inputs. The driver checks the full serialized size on every item.
+
+Use the original trained file and a fresh directory. Both commands use the fixed P82 pair. The second process needs only the saved packets, expected hashes and fixed assets.
+
+```sh
+params="$AR_OUT/params.pt"
+export AR_OUT="$PWD/out/rates"
+python -u -m notes.lag_pq.run --rates "$params"
+env -u AR_MODEL -u KVH_DATA python -u -m notes.lag_pq.run --replay-rates "$params"
+```

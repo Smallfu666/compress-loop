@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import codec, pq
+from notes.lag_pq import codec, entropy, pq, rates
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -29,11 +29,15 @@ def flat(codes):
     return torch.cat([part for k, v, _ in codes for part in (k, v)], 1)
 
 
-def train(frozen, model, tok, out):
+def windows(tok):
     source = Path(harness.DATA) / "wikitext-2-raw-v1/train-00000-of-00001.parquet"
     text = "\n".join(parquet.read_table(source, columns=["text"])["text"].to_pylist()[:4000])
     ids = tok(text, add_special_tokens=False, return_tensors="pt", truncation=True, max_length=28672).input_ids[0].cuda()
-    a, b, c, check = ids.split((8192, 8192, 8192, 4096))
+    return ids.split((8192, 8192, 8192, 4096))
+
+
+def train(frozen, model, tok, out):
+    a, b, c, check = windows(tok)
     base = frozen.Base(None, None)
     embed = codec.dictionary(a[1:], flat(base.analyze(prefill(model, a))))
     reg = codec.fit(b[1:], flat(base.analyze(prefill(model, b))), embed)
@@ -46,7 +50,7 @@ def train(frozen, model, tok, out):
     return check
 
 
-def diagnostic(model, ids, encoder, decoder, out):
+def diagnostic(model, ids, encoder, decoder, out, name="pq"):
     kv = prefill(model, ids)
     order, sizes = layout(ids[1:], 1)
     roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
@@ -64,7 +68,8 @@ def diagnostic(model, ids, encoder, decoder, out):
     torch.testing.assert_close(raw[detail], centered[detail], rtol=1e-4, atol=1e-3)
     energy = lagged[detail].square().sum() / raw[detail].square().sum()
     buf = io.BytesIO()
-    torch.save(encoder.compress(kv, None, {"input_ids": ids[None]}), buf)
+    queries = [harness.ST["queries"][i] for i in range(len(kv))]
+    torch.save(encoder.compress(kv, queries, {"input_ids": ids[None]}), buf)
     size = buf.tell()
     (out / "wire.pt").write_bytes(buf.getvalue())
     restored = decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
@@ -74,9 +79,9 @@ def diagnostic(model, ids, encoder, decoder, out):
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
     (out / "expected").write_text(digest)
-    record("diagnostic", n=len(ids), detail_count=int(detail.sum()), lag_energy_ratio=float(energy),
+    record("diagnostic", arm=name, n=len(ids), detail_count=int(detail.sum()), lag_energy_ratio=float(energy),
            payload=size, ratio=147456 * len(ids) / size, expected=digest)
-    assert size <= 240 * len(ids)
+    assert size <= (240 if name == "pq" else rates.PROFILES[name][0]) * len(ids)
 
 
 def check_split(books):
@@ -114,17 +119,23 @@ def main():
     mode.add_argument("--decode", action="store_true")
     mode.add_argument("--controls", type=Path)
     mode.add_argument("--split", type=Path)
+    mode.add_argument("--rates", type=Path)
+    mode.add_argument("--replay-rates", type=Path)
     args = parser.parse_args()
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
     make = codec.factory(frozen)
-    params = out / "params.pt"
-    if args.decode:
-        decoder = make(torch.load(params, weights_only=True))
-        actual = fingerprint(decoder.decompress(torch.load(out / "wire.pt", weights_only=True)))
-        assert actual == (out / "expected").read_text()
-        record("replay", sha256=actual, match=True)
+    existing = args.controls or args.split or args.rates or args.replay_rates
+    params = existing or out / "params.pt"
+    if args.decode or args.replay_rates:
+        for name in (rates.PROFILES if args.replay_rates else ["pq"]):
+            directory = out if args.decode else out / name
+            build = make if args.decode else codec.factory(frozen, rate=name)
+            decoder = build(torch.load(params, weights_only=True))
+            actual = fingerprint(decoder.decompress(torch.load(directory / "wire.pt", weights_only=True)))
+            assert actual == (directory / "expected").read_text()
+            record("replay", arm=name, sha256=actual, match=True)
         return
 
     assert harness.PROTOCOL == "agnostic:mask=normal" and not os.environ.get("KVH_SDPA")
@@ -140,15 +151,16 @@ def main():
     record("setup", protocol=harness.PROTOCOL, seed=262, panel_seed="kvh", skip=8,
            gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
            transformers=transformers.__version__)
-    if args.controls or args.split:
-        params = args.controls or args.split
-    else:
+    if not existing:
         check = train(frozen, model, tok, out)
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
     assert fixed <= 100 * 2**20
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
     arms = {"pq": make}
-    if args.split:
+    if args.rates:
+        entropy.check()
+        arms = {name: codec.factory(frozen, rate=name) for name in rates.PROFILES}
+    elif args.split:
         check_split(torch.load(params, weights_only=True)[2])
         arms.update(k_only=codec.factory(frozen, only="k"),
                     v_only=codec.factory(frozen, only="v"),
@@ -159,7 +171,12 @@ def main():
                     fp32_4=codec.factory(frozen, fp32=True, full_side=True))
     pairs = {name: tuple(build(torch.load(params, weights_only=True)) for _ in range(2))
              for name, build in arms.items()}
-    if not (args.controls or args.split):
+    if args.rates:
+        check = windows(tok)[-1]
+        for name, pair in pairs.items():
+            (out / name).mkdir()
+            diagnostic(model, check, *pair, out / name, name)
+    elif not existing:
         diagnostic(model, check, *pairs["pq"], out)
     harness.check_hooks(model)
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
@@ -174,6 +191,8 @@ def main():
             assert row["orig"] == base["orig"] == row["n"] * 147456 and row["nbytes"] > 0
             if name == "pq" and row["n"] >= 2106:
                 assert row["nbytes"] <= row["n"] * 240
+            if args.rates:
+                assert row["nbytes"] <= row["n"] * rates.PROFILES[name][0]
             row["reference"] = base["score"]
             results[name].append(row)
             record("item", arm=name, item_hash=digest, **{k: row[k] for k in
