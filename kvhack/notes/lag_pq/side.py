@@ -35,15 +35,42 @@ def pack(pair, n, *, projected, cap=240, budget=None):
     return levels, data, table
 
 
-def unpack(wire, n, decode):
+def marginal(pair, projected, restored, budget):
+    code, table = pair
+    m = len(code)
+    if (projected.shape != (m, 384) or restored.shape != projected.shape
+            or code.shape != (m, 96) or not m <= budget <= 4 * m):
+        raise ValueError("wrong marginal residual dimensions")
+    # Four presence bits instead of a two-bit count. Pay for the larger mask first.
+    cost = (m + 1) // 2 - (m + 3) // 4
+    limit = (24 * budget - cost) // 24
+    gain = (restored * (2 * projected - restored)).view(m * 4, 96).sum(1).cpu()
+    if not torch.isfinite(gain).all():
+        raise ValueError("nonfinite marginal gain")
+    order = gain.argsort(descending=True, stable=True)[:limit]
+    keep = torch.zeros(m * 4, dtype=torch.bool)
+    keep[order] = gain[order] > 0
+    bits = torch.zeros((m + 1) // 2, dtype=torch.uint8)
+    for i in range(8):
+        bits[:len(keep[i::8])] |= keep[i::8].byte() << i
+    return bits, code.reshape(-1, 24)[keep], table
+
+
+def unpack(wire, n, decode, *, independent=False):
     levels, data, table = wire
     m = n - 1
-    if (not 2 <= n <= 32768 or levels.shape != ((m + 3) // 4,) or levels.dtype != torch.uint8
+    count = (m + 1) // 2 if independent else (m + 3) // 4
+    if (not 2 <= n <= 32768 or levels.shape != (count,) or levels.dtype != torch.uint8
             or data.dtype != torch.uint8 or table.dtype != torch.float16
             or table.shape != (4, 384) or not torch.isfinite(table).all()):
         raise ValueError("invalid residual packet")
-    extra = (levels[:, None] >> torch.arange(0, 8, 2)) & 3
-    keep = torch.arange(4) <= extra.flatten()[:m, None]
+    if independent:
+        if m % 2 and levels[-1] > 15:
+            raise ValueError("nonzero residual mask padding")
+        keep = ((levels[:, None] >> torch.arange(8)) & 1).bool().view(-1, 4)[:m]
+    else:
+        extra = (levels[:, None] >> torch.arange(0, 8, 2)) & 3
+        keep = torch.arange(4) <= extra.flatten()[:m, None]
     if data.shape != (int(keep.sum()), 24):
         raise ValueError("residual payload length mismatch")
     code = torch.zeros(m, 4, 24, dtype=torch.uint8)

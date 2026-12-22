@@ -9,6 +9,8 @@ PROFILES = {
     "side2": (244, True, 2),
     "wide": (344, True, 2),
 }
+DEFAULT_PROFILES = tuple(PROFILES)
+PROFILES["marginal"] = PROFILES["query"]
 CORRECTIONS = ("regression", "energy", "probe", "combined")
 PROBES = ("probe", "combined")
 

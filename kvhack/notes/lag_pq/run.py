@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import codec, entropy, pq, probe, rates
+from notes.lag_pq import codec, entropy, pq, probe, rates, side
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -90,6 +90,24 @@ def packet_cap(name):
     return 240 if name == "pq" else rates.PROFILES[name][0]
 
 
+def check_marginal(decode):
+    code = torch.zeros(3, 96, dtype=torch.uint8)
+    code[0, 72:] = 255
+    table = torch.arange(1, 5, dtype=torch.float16)[:, None].repeat(1, 384)
+    pair = code, table
+    x = torch.zeros(3, 384, device="cuda")
+    x[0, 288:] = 4
+    x[1, :96] = 1
+    x[2, 96:192] = 2
+    wire = side.marginal(pair, x, decode(pair), 3)
+    assert wire[0].tolist() == [8, 2] and wire[1].shape == (2, 24)
+    got = side.unpack(wire, 4, decode, independent=True)
+    x[1].zero_()
+    x[2, 96:192] = 1
+    assert torch.equal(got, x)
+    record("marginal_checks", passed=True)
+
+
 def check_split(books):
     k = torch.randn(11, 2, 1024, device="cuda")
     v = torch.randn(11, 2, 512, device="cuda")
@@ -127,11 +145,18 @@ def main():
     mode.add_argument("--split", type=Path)
     mode.add_argument("--rates", type=Path)
     mode.add_argument("--replay-rates", type=Path)
-    parser.add_argument("--corrections", action="store_true")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--corrections", action="store_true")
+    variant.add_argument("--marginal", action="store_true")
+    parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    if args.corrections and not (args.rates or args.replay_rates):
-        parser.error("--corrections requires --rates or --replay-rates")
-    profiles = rates.CORRECTIONS if args.corrections else rates.PROFILES
+    if (args.corrections or args.marginal) and not (args.rates or args.replay_rates):
+        parser.error("rate variants require --rates or --replay-rates")
+    if args.defer_reference and not (args.rates and args.marginal):
+        parser.error("--defer-reference requires --rates and --marginal")
+    profiles = rates.CORRECTIONS if args.corrections else rates.DEFAULT_PROFILES
+    if args.marginal:
+        profiles = ("marginal",)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -169,6 +194,8 @@ def main():
     arms = {"pq": make}
     if args.rates:
         entropy.check()
+        if args.marginal:
+            check_marginal(frozen.Frozen.unpack)
         if args.corrections:
             probe.check()
             restored = torch.tensor([[2., 1., 0.], [0., 1., 0.]], device="cuda")
@@ -202,21 +229,25 @@ def main():
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
     results = {name: [] for name in arms}
     for item, digest in zip(items, hashes, strict=True):
-        base = harness.run_item(model, tok, *reference, item)
+        base = None if args.defer_reference else harness.run_item(model, tok, *reference, item)
         for name, pair in pairs.items():
             row = harness.run_item(model, tok, *pair, item)
             harness.check_hooks(model)
             assert row["kept_frac"] == 1 and not harness.ST["masks"] and harness.ST["observe"] is None
-            assert row["id"] == base["id"] == item["id"] and row["n"] == base["n"]
-            assert row["orig"] == base["orig"] == row["n"] * 147456 and row["nbytes"] > 0
+            assert row["id"] == item["id"] and row["orig"] == row["n"] * 147456 and row["nbytes"] > 0
+            if base is not None:
+                assert all(row[k] == base[k] for k in ("id", "n", "orig"))
             if name == "pq" and row["n"] >= 2106:
                 assert row["nbytes"] <= row["n"] * 240
             if args.rates:
                 assert row["nbytes"] <= row["n"] * packet_cap(name)
-            row["reference"] = base["score"]
+            row["reference"] = None if base is None else base["score"]
             results[name].append(row)
             record("item", arm=name, item_hash=digest, **{k: row[k] for k in
                    ("id", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
+    if args.defer_reference:
+        record("unpaired", count=len(results["marginal"]))
+        return
     for name, rows in results.items():
         report(name, rows, fixed)
 
