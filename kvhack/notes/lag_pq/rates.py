@@ -1,6 +1,6 @@
 import torch
 
-from notes.lag_pq import entropy, pq
+from notes.lag_pq import entropy, moments, pq
 
 
 PROFILES = {
@@ -13,6 +13,7 @@ DEFAULT_PROFILES = tuple(PROFILES)
 ATTENTION = {"blend": 0.25, "output": 0.90}
 JOINT = ("blend", "anchor", "feedback", "coupled")
 ATTENTION.update(dict.fromkeys(JOINT[1:], ATTENTION["blend"]))
+ATTENTION.update(dict.fromkeys(moments.KINDS, ATTENTION["blend"]))
 INDEPENDENT = ("marginal", *ATTENTION)
 for profile in INDEPENDENT:
     PROFILES[profile] = PROFILES["query"]

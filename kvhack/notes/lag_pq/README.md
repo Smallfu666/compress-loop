@@ -125,3 +125,20 @@ Feedback first decodes the main packet. Let E and F be its K and V residuals in 
     2 d · H(E Uᵀ + F Pᵀ) − d (U Uᵀ + P Pᵀ) dᵀ
 
 H acts on the rows. Test a single quantization step in the improving direction of each coordinate. Select up to 16 positive individual gains per row and reject the entire row update if the joint expression is nonpositive. Repack the actual integer symbols. If the extra bytes consume more than half the budget for optional side groups, try 4 edits, then 1, then keep the original stream. Decode the result again before computing the side correction. The expression is a local proxy before final BF16 rounding and side allocation. A positive gain need not improve answer quality.
+
+## Correcting the full-space residual
+
+[#277](https://github.com/Smallfu666/compress-loop/issues/277) reuses the exact first position and main stream of anchor. Add `--moments` to both rate commands in a fresh output directory. The six profiles are fixed before evaluation.
+
+| Profile | Post-decode correction to non-first positions |
+|---|---|
+| anchor | None |
+| key_mean | Mean K residual in pre-RoPE space |
+| value_mean | Mean V residual |
+| both_mean | Both means |
+| moments | Both means and centered RMS per head |
+| response | V shift fit to prefix attention outputs, regularized toward the mean residual |
+
+For original x and reconstructed y, send the bias `mean(x) - g mean(y)`. The gain g is one except for moments, which uses the ratio of centered norms clipped to [0.75, 1.5]. Rotate the K bias to each position when adding it. Each stream stores 128 signed four-bit offsets, one FP16 step and one FP16 gain per KV head, or 19,584 bytes across 36 layers. The encoder serializes a full packet with matching table shapes, removes low-ranked 24-byte side groups if necessary, then measures residuals on that trimmed reconstruction. The harness checks the actual final size against 244 bytes per position through the paired driver.
+
+For response, the first 48 of the last 64 prefix queries attend only to positions preceding those 64. A constant V shift b changes output by m b, where m is the decoded attention mass outside position zero. Given output residual e and mean V residual u, minimize the sum of squared errors `||e - m b||²` plus `λ ||b - u||²`. Pool the four query heads per KV head and set λ to one eighth of the number of queries. The last 16 positions are excluded from this fit, but the main key quantizer still uses them. No future question is available to the encoder.
