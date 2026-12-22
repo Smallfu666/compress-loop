@@ -189,3 +189,15 @@ Fit on the first two 8192-token WikiText windows. Standardize the features and a
 * `head_gain` fits 288 FP16 gains on the current prefix and sends them. `joint_gain` then fits one additional FP16 gain per non-first position. For prediction d and target e use the dot product divided by the squared norm of d, clipped to [0, 2]. These gains use only the prefix and are included in the measured packet.
 
 The fourth WikiText window provides a separate check of the standardized V error, output error and decoder hash. The model and training windows are unavailable during replay. A reduction in error on these windows does not establish answer quality.
+
+## Pairing similar KV innovations
+
+[#287](https://github.com/Smallfu666/compress-loop/issues/287) uses `--pairing` on both rate commands. Place the [#285](https://github.com/Smallfu666/compress-loop/issues/285#issuecomment-7964483934) predictor next to `params.pt` before running. The driver checks its SHA-256. All new modes decode with the calibrated decoder. Only the encoder chooses the permutation. No new decoding tables are needed.
+
+Start with the 3072 projected K and V coordinates minus the lag prediction, before subtracting the received K contribution from V. For each segment choose the coordinate with the widest range. Stably sort by that coordinate and split at the largest power of two strictly below the segment length. Recurse down to pairs. This aligns the splits with the bottom-up Haar merges, including incomplete final groups. The encoder sends the existing permutation and lengths in full.
+
+* `same_token` refines the permutation within the original token partitions.
+* `single_tree` keeps the original lexical permutation but combines all partitions, allowing different tokens to share a parent.
+* `spatial_tree` applies the geometric ordering to the single tree.
+
+The pairing record reports the fraction of squared innovation energy on non-root rows. The number of roots changes with the grouping. Compare energy fractions at the same root count, and compare quality using the actual serialized packet sizes across all profiles.
