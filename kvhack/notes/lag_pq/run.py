@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import codec, entropy, pq, rates
+from notes.lag_pq import codec, entropy, pq, probe, rates
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -81,7 +81,13 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq"):
     (out / "expected").write_text(digest)
     record("diagnostic", arm=name, n=len(ids), detail_count=int(detail.sum()), lag_energy_ratio=float(energy),
            payload=size, ratio=147456 * len(ids) / size, expected=digest)
-    assert size <= (240 if name == "pq" else rates.PROFILES[name][0]) * len(ids)
+    assert size <= packet_cap(name) * len(ids)
+
+
+def packet_cap(name):
+    if name in rates.CORRECTIONS:
+        return 245
+    return 240 if name == "pq" else rates.PROFILES[name][0]
 
 
 def check_split(books):
@@ -121,7 +127,11 @@ def main():
     mode.add_argument("--split", type=Path)
     mode.add_argument("--rates", type=Path)
     mode.add_argument("--replay-rates", type=Path)
+    parser.add_argument("--corrections", action="store_true")
     args = parser.parse_args()
+    if args.corrections and not (args.rates or args.replay_rates):
+        parser.error("--corrections requires --rates or --replay-rates")
+    profiles = rates.CORRECTIONS if args.corrections else rates.PROFILES
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -129,7 +139,7 @@ def main():
     existing = args.controls or args.split or args.rates or args.replay_rates
     params = existing or out / "params.pt"
     if args.decode or args.replay_rates:
-        for name in (rates.PROFILES if args.replay_rates else ["pq"]):
+        for name in (profiles if args.replay_rates else ["pq"]):
             directory = out if args.decode else out / name
             build = make if args.decode else codec.factory(frozen, rate=name)
             decoder = build(torch.load(params, weights_only=True))
@@ -159,7 +169,17 @@ def main():
     arms = {"pq": make}
     if args.rates:
         entropy.check()
-        arms = {name: codec.factory(frozen, rate=name) for name in rates.PROFILES}
+        if args.corrections:
+            probe.check()
+            restored = torch.tensor([[2., 1., 0.], [0., 1., 0.]], device="cuda")
+            exact = torch.tensor([[1.5, 2., 1.], [1., 0., 0.]], device="cuda")
+            ones = restored.new_ones(3)
+            fit = rates.synthesis_weights(exact, restored, ones, "regression")
+            energy = rates.synthesis_weights(exact, restored, ones, "energy")
+            assert torch.equal(fit, (ones / ones.new_tensor([0.75, 1., 1.])).half())
+            assert energy[1] == (ones[1] / 1.375).half() and energy[2] == 1
+            record("correction_checks", passed=True)
+        arms = {name: codec.factory(frozen, rate=name) for name in profiles}
     elif args.split:
         check_split(torch.load(params, weights_only=True)[2])
         arms.update(k_only=codec.factory(frozen, only="k"),
@@ -192,7 +212,7 @@ def main():
             if name == "pq" and row["n"] >= 2106:
                 assert row["nbytes"] <= row["n"] * 240
             if args.rates:
-                assert row["nbytes"] <= row["n"] * rates.PROFILES[name][0]
+                assert row["nbytes"] <= row["n"] * packet_cap(name)
             row["reference"] = base["score"]
             results[name].append(row)
             record("item", arm=name, item_hash=digest, **{k: row[k] for k in

@@ -80,3 +80,11 @@ export AR_OUT="$PWD/out/rates"
 python -u -m notes.lag_pq.run --rates "$params"
 env -u AR_MODEL -u KVH_DATA python -u -m notes.lag_pq.run --replay-rates "$params"
 ```
+
+## Correcting quantized key amplitudes
+
+[#269](https://github.com/Smallfu666/compress-loop/issues/269) keeps the quantized K symbols of the query-weighted arm in [#267](https://github.com/Smallfu666/compress-loop/issues/267). Use a new output directory and add `--corrections` to both commands above. The driver checks the full wire against 245 bytes per position.
+
+* `regression` fits each Haar coordinate to its reconstruction. For original x and restored z, the multiplier is their dot product divided by the squared norm of z. `energy` uses the ratio of their norms. Both clamp gains to [0.625, 1.375], keep zero columns unchanged and fold the gain into the existing FP16 synthesis divisor. V innovations and side corrections follow the updated K.
+* `probe` uses the prefix's last 64 query positions. For each KV head, it chooses a multiplier on decoded non-sink K by minimizing attention cross-entropy to the original over the first 48 query positions. Only keys before the last 256 positions enter the fit. A head reverts to identity unless the last 16 positions improve. The packet pays for 288 FP16 multipliers. The decoder applies them after the side correction and leaves V unchanged.
+* `combined` runs regression and then the probe. These prefix-only estimates do not guarantee improvement on a later question. The cross-entropy calculation uses FP32 before the final BF16 rounding.
