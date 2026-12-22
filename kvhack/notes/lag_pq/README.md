@@ -178,3 +178,14 @@ For each KV head, use the final 64 queries and decoded keys preceding those 64 p
 With common second moment C and zero cross-position second moments, the predicted squared contribution is tr(CG). Also measure the actual squared norm of Σⱼ Aⱼ E Wⱼᵀ divided by 64. Report how much actual energy falls in the highest 29 and lowest 144 heads by predicted contribution. This ignores other heads' interactions and changes to the keys.
 
 Add a diagonal ridge of 0.0001 times the mean diagonal of C with a floor of 1e-10 on the mean. Write the regularized matrix as LLᵀ. Pool the eigenvalues of LᵀGL across all heads. For each selected eigenvector u, send a two-bit quantization of E L⁻ᵀ u and reconstruct along (Lu)ᵀ. The fixed file stores the selected head indices, both FP32 basis rows for each direction and the head ordering. Profiles out16, out48 and out96 use the same wire budget and group trimming as #281. The top29 and bottom144 controls replace just those heads' V with originals after decoding anchor. They pay for the entire materialized cache and only test the ranking.
+
+## Predicting the remaining error from a decoded cache
+
+[#285](https://github.com/Smallfu666/compress-loop/issues/285) uses `--predict-values` on both rate commands and saves `predictor.pt`. The decoder reanalyzes the reconstructed anchor cache using the frozen K and V bases. This gives 3072 features per non-first token. The encoder and decoder preserve every anchor side group. The new decoder can apply either of two fixed corrections to the unchanged anchor packet.
+
+Fit on the first two 8192-token WikiText windows. Standardize the features and append a constant to make X. Let Y be the remaining V error divided by the original channel scales, and n the number of non-first rows. Factor XᵀX/n + 0.1 I = LLᵀ with no penalty on the intercept. Compute the leading 192 singular directions U, S, V of L⁻¹ XᵀY/n. The reduced-rank ridge prediction is X L⁻ᵀ U S Vᵀ. Store the left map in FP16, the right map in int8 with FP32 scales per direction and head, and the input mean and scale in FP32.
+
+* `direct` adds this prediction in standardized coordinates. `calibrated` scales it using fixed per-head gains fitted on the third training window. The diagnostic checks that both share the byte-identical anchor wire.
+* `head_gain` fits 288 FP16 gains on the current prefix and sends them. `joint_gain` then fits one additional FP16 gain per non-first position. For prediction d and target e use the dot product divided by the squared norm of d, clipped to [0, 2]. These gains use only the prefix and are included in the measured packet.
+
+The fourth WikiText window provides a separate check of the standardized V error, output error and decoder hash. The model and training windows are unavailable during replay. A reduction in error on these windows does not establish answer quality.

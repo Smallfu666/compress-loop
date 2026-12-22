@@ -94,11 +94,15 @@ def apply(frozen, blocks, model, name, decoded, keys, code):
             z[:, :width] += extra
     elif code is not None:
         raise ValueError("unexpected value coefficients")
-    for i, block in enumerate(blocks):
-        diff = z @ u[:z.size(1), i * 18432:(i + 1) * 18432]
-        if name not in projected.WIDTH:
+    parts = (z @ basis for basis in u[:z.size(1)].split(18432, 1))
+    return add(blocks, decoded, parts, raw=name in projected.WIDTH)
+
+
+def add(blocks, decoded, parts, *, raw=False):
+    for i, (block, diff) in enumerate(zip(blocks, parts, strict=True)):
+        if not raw:
             diff.mul_(block[4])
-        diff = diff.view(len(keys), 18, 8, 128)
+        diff = diff.view(len(diff), 18, 8, 128)
         for layer in range(18):
             value = decoded[18 * i + layer][1][0, :, 1:]
             value.copy_(value.float() + diff[:, layer].transpose(0, 1))
