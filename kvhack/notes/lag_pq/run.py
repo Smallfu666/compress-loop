@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import attention, codec, entropy, pq, probe, rates, side
+from notes.lag_pq import anchor, attention, codec, entropy, feedback, pq, probe, rates, side
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -34,6 +34,16 @@ def windows(tok):
     text = "\n".join(parquet.read_table(source, columns=["text"])["text"].to_pylist()[:4000])
     ids = tok(text, add_special_tokens=False, return_tensors="pt", truncation=True, max_length=28672).input_ids[0].cuda()
     return ids.split((8192, 8192, 8192, 4096))
+
+
+def chat_reference(model, tok, first):
+    messages = [{"role": "user", "content": tok.decode(first[:256].tolist())}]
+    prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    ids = tok(prompt, return_tensors="pt", add_special_tokens=False).input_ids[0].cuda()
+    kv = prefill(model, ids)
+    sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu().contiguous()
+    assert sink.shape == (72, 8, 128) and sink.dtype == torch.bfloat16
+    return sink
 
 
 def train(frozen, model, tok, out):
@@ -151,10 +161,12 @@ def main():
     variant.add_argument("--corrections", action="store_true")
     variant.add_argument("--marginal", action="store_true")
     variant.add_argument("--attention", action="store_true")
+    variant.add_argument("--joint", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    if (args.corrections or args.marginal or args.attention) and not (args.rates or args.replay_rates):
+    measure_output = args.attention or args.joint
+    if (args.corrections or args.marginal or measure_output) and not (args.rates or args.replay_rates):
         parser.error("rate variants require --rates or --replay-rates")
     if args.diagnostic_only and not (args.rates and args.attention):
         parser.error("--diagnostic-only requires --rates and --attention")
@@ -165,16 +177,22 @@ def main():
         profiles = ("marginal",)
     elif args.attention:
         profiles = ("marginal", "blend", "output")
+    elif args.joint:
+        profiles = rates.JOINT
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
     make = codec.factory(frozen)
     existing = args.controls or args.split or args.rates or args.replay_rates
     params = existing or out / "params.pt"
+    reference_path = out / "reference.pt"
+    sink = None
     if args.decode or args.replay_rates:
+        if args.joint:
+            sink = torch.load(reference_path, weights_only=True, map_location="cpu")
         for name in (profiles if args.replay_rates else ["pq"]):
             directory = out if args.decode else out / name
-            build = make if args.decode else codec.factory(frozen, rate=name)
+            build = make if args.decode else codec.factory(frozen, rate=name, reference=sink)
             decoder = build(torch.load(params, weights_only=True))
             actual = fingerprint(decoder.decompress(torch.load(directory / "wire.pt", weights_only=True)))
             assert actual == (directory / "expected").read_text()
@@ -197,17 +215,31 @@ def main():
            transformers=transformers.__version__)
     if not existing:
         check = train(frozen, model, tok, out)
+    elif args.rates:
+        first, _, _, check = windows(tok)
+        if args.joint:
+            sink = chat_reference(model, tok, first)
+            torch.save(sink, reference_path)
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
+    if args.joint:
+        reference_size = reference_path.stat().st_size
+        fixed += reference_size
     assert fixed <= 100 * 2**20
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
+    if args.joint:
+        record("reference", size=reference_size, sha256=hashlib.sha256(reference_path.read_bytes()).hexdigest())
     arms = {"pq": make}
     if args.rates:
         entropy.check()
-        if args.marginal or args.attention:
+        if args.marginal or measure_output:
             check_marginal(frozen.Frozen.unpack)
-        if args.attention:
+        if measure_output:
             attention.check()
             record("attention_checks", passed=True)
+        if args.joint:
+            anchor.check(sink)
+            feedback.check()
+            record("joint_checks", passed=True)
         if args.corrections:
             probe.check()
             restored = torch.tensor([[2., 1., 0.], [0., 1., 0.]], device="cuda")
@@ -218,7 +250,7 @@ def main():
             assert torch.equal(fit, (ones / ones.new_tensor([0.75, 1., 1.])).half())
             assert energy[1] == (ones[1] / 1.375).half() and energy[2] == 1
             record("correction_checks", passed=True)
-        arms = {name: codec.factory(frozen, rate=name) for name in profiles}
+        arms = {name: codec.factory(frozen, rate=name, reference=sink) for name in profiles}
     elif args.split:
         check_split(torch.load(params, weights_only=True)[2])
         arms.update(k_only=codec.factory(frozen, only="k"),
@@ -231,10 +263,9 @@ def main():
     pairs = {name: tuple(build(torch.load(params, weights_only=True)) for _ in range(2))
              for name, build in arms.items()}
     if args.rates:
-        check = windows(tok)[-1]
         for name, pair in pairs.items():
             (out / name).mkdir()
-            diagnostic(model, check, *pair, out / name, name, measure_output=args.attention)
+            diagnostic(model, check, *pair, out / name, name, measure_output=measure_output)
     elif not existing:
         diagnostic(model, check, *pairs["pq"], out)
     harness.check_hooks(model)
@@ -257,7 +288,8 @@ def main():
                 assert row["nbytes"] <= row["n"] * packet_cap(name)
             row["reference"] = None if base is None else base["score"]
             results[name].append(row)
-            record("item", arm=name, item_hash=digest, **{k: row[k] for k in
+            extra = {"details": pair[0].last_stats} if args.joint else {}
+            record("item", arm=name, item_hash=digest, **extra, **{k: row[k] for k in
                    ("id", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
     if args.defer_reference:
         record("unpaired", count=len(results["marginal"]))

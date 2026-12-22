@@ -1,7 +1,7 @@
 """K-first product codes on the prediction errors of two 18-layer blocks."""
 import torch
 
-from notes.lag_pq import attention, pq, probe, rates, side
+from notes.lag_pq import anchor, attention, feedback, pq, probe, rates, side
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import _rotate, _tree
 
@@ -46,7 +46,10 @@ def center(codes, h, plan):
     return result
 
 
-def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
+def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None):
+    anchored = rate in ("anchor", "coupled")
+    if anchored and reference is None:
+        raise ValueError("missing fixed first-position reference")
     if rate and ((rate not in rates.PROFILES and rate not in rates.CORRECTIONS) or fp32 or full_side or only):
         raise ValueError("invalid rate profile")
     if only is not None and (fp32 or only not in ("k", "v")):
@@ -92,6 +95,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
 
         def _restore(self, packet):
             base, wire = packet
+            if anchored:
+                n, step, first, data = base
+                base = n, step, anchor.unpack(first, reference), data
             return super().decompress((base, (base[0], wire)))
 
         def decompress(self, packet):
@@ -110,9 +116,14 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
             _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
             h = design(keys, self.embedding) @ self.regression.cuda().float()
             codes = center(self.analyze(kv), h, plan)
+            sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
+            first = anchor.pack(sink, reference) if anchored else sink
+            first_bytes = first.numel() * first.element_size()
+            self.last_stats = {"first_bytes": first_bytes, "edits": 0, "extra_bytes": 0}
             budget = None
             if rate:
-                data, budget = rates.encode(codes, self.blocks, queries, self.books, rate)
+                saved = sink.numel() * sink.element_size() - first_bytes
+                data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved)
             elif fp32:
                 values = [part for k, v, cross in codes
                           for part in (k, v - k @ cross if cross is not None else v)]
@@ -121,10 +132,19 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
                 data = pq.encode_mixed(codes, self.books, only)
             else:
                 data = pq.encode(codes, self.books)
-            sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
             base = n, 1., sink, (keys, order, sizes, *data)
             approx = frozen.Base.decompress(self, base)
             cos, sin = frozen.rope_cos_sin(n, 128, "cuda")
+            if rate in ("feedback", "coupled"):
+                errors = feedback.residuals(frozen, (kv, approx), self.blocks, (cos, sin))
+                data, budget, stats = feedback.refine(data, budget, errors, plan)
+                self.last_stats.update(stats)
+                if stats["edits"]:
+                    del approx
+                    base = n, 1., sink, (keys, order, sizes, *data)
+                    approx = frozen.Base.decompress(self, base)
+            if anchored:
+                base = n, 1., first, base[3]
             residual = []
             for idx, mu, analysis, _ in self.side:
                 layer, kind, head = idx // 16, (idx // 8) % 2, idx % 8
@@ -140,7 +160,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None):
                 if rate in rates.ATTENTION:
                     benefit = attention.scores((kv, approx, queries), self.side, restored, (frozen.rope, cos, sin))
                     gain = attention.blend(gain, benefit, rates.ATTENTION[rate])
-                return base, side.marginal(packed, gain, budget)
+                wire = side.marginal(packed, gain, budget)
+                self.last_stats["side_groups"] = len(wire[1])
+                return base, wire
             body = base, packed if full_side else side.pack(packed, n, projected=x, budget=budget)
             if rate in rates.PROBES:
                 del approx
