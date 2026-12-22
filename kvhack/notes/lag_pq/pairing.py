@@ -41,12 +41,14 @@ def arrange(name, codes, h, order, sizes):
     return order, sizes
 
 
-def energy(codes, roots):
+def energy(codes, roots, plan):
     x = torch.cat([z for k, v, _ in codes for z in (k, v)], 1)
     row_energy = x.square().sum(1)
     total = row_energy.sum().clamp_min(1e-12)
     row_energy[roots] = 0
-    return dict(detail_count=len(x) - len(roots), detail_fraction=float(row_energy.sum() / total))
+    finest = float(row_energy[plan[0][1]].sum() / total) if plan else 0.
+    return dict(detail_count=len(x) - len(roots), detail_fraction=float(row_energy.sum() / total),
+                finest_fraction=finest, mean_abs=float(x.abs().mean()))
 
 
 def check():
@@ -64,5 +66,8 @@ def check():
         _rotate(y, plan)
         assert len(roots) == len(lengths)
         torch.testing.assert_close(y.square().sum(), x.square().sum())
+        data = energy([(y, y, None)], roots, plan)
+        assert 0 <= data["finest_fraction"] <= data["detail_fraction"] + 1e-6
+        assert abs(data["mean_abs"] - float(y.abs().mean())) < 1e-5
         _rotate(y, reversed(plan))
         torch.testing.assert_close(x, y)

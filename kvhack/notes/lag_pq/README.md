@@ -200,4 +200,4 @@ Start with the 3072 projected K and V coordinates minus the lag prediction, befo
 * `single_tree` keeps the original lexical permutation but combines all partitions, allowing different tokens to share a parent.
 * `spatial_tree` applies the geometric ordering to the single tree.
 
-The pairing record reports the fraction of squared innovation energy on non-root rows. The number of roots changes with the grouping. Compare energy fractions at the same root count, and compare quality using the actual serialized packet sizes across all profiles.
+When group membership is fixed, root energy is invariant to within-group permutations and so is total detail energy. Use that fraction as a consistency check. Compare the first level's fraction of squared energy and mean absolute transformed coefficient to check how well the permutation concentrates the signal. Use measured packet sizes and paired scores to judge the codec.

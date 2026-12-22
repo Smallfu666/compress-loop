@@ -145,7 +145,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             first_bytes = first.numel() * first.element_size()
             self.last_stats = {"first_bytes": first_bytes, "edits": 0, "extra_bytes": 0}
             if rate == "calibrated":
-                self.last_stats.update(pairing.energy(codes, roots))
+                self.last_stats.update(pairing.energy(codes, roots, plan))
             budget = None
             if rate:
                 saved = sink.numel() * sink.element_size() - first_bytes
