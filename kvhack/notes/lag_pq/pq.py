@@ -37,22 +37,38 @@ def _group(x, width, book):
     return ids, book
 
 
-def _assign(codes, books):
-    (k0, v0, c0), (k1, v1, c1) = codes
-    k = torch.stack((k0, k1), 1)
+def _keys(k, a, b):
     sk = _scale(k)
     k = k / sk.float()[:, None, None]
-    a, b, c = books
     ia, a = _group(k[:, :, :512], 16, a)
     ib, b = _group(k[:, :, 512:], 32, b)
-    ka = _lookup(ia, a.cuda().float())
-    kb = _lookup(ib, b.cuda().float())
-    received = torch.cat((ka, kb), 2) * sk.float()[:, None, None]
-    v = torch.stack([y - received[:, i] @ cross if cross is not None else y
-                     for i, (y, cross) in enumerate(((v0, c0), (v1, c1)))], 1)
+    return torch.cat((ia, ib), 1), sk, a, b
+
+
+def _decode_keys(ids, scale, books):
+    ia, ib = ids.split((64, 32), 1)
+    ka = _lookup(ia, books[0].cuda().float())
+    kb = _lookup(ib, books[1].cuda().float())
+    return torch.cat((ka, kb), 2) * scale.float()[:, None, None]
+
+
+def _innovations(codes, received):
+    return torch.stack([y - received[:, i] @ cross if cross is not None else y
+                        for i, (_, y, cross) in enumerate(codes)], 1)
+
+
+def _values(v, c):
     sv = _scale(v)
     ic, c = _group(v / sv.float()[:, None, None], 32, c)
-    return (a, b, c), torch.cat((ia, ib, ic), 1), torch.stack((sk, sv), 1)
+    return ic, sv, c
+
+
+def _assign(codes, books):
+    k = torch.stack([x for x, _, _ in codes], 1)
+    ik, sk, a, b = _keys(k, *books[:2])
+    v = _innovations(codes, _decode_keys(ik, sk, (a, b)))
+    iv, sv, c = _values(v, books[2])
+    return (a, b, c), torch.cat((ik, iv), 1), torch.stack((sk, sv), 1)
 
 
 @torch.no_grad()
@@ -75,8 +91,40 @@ def decode(ids, scales, books):
             or scales.dtype != torch.float16 or scales.shape != (len(ids), 2)
             or not torch.isfinite(scales).all() or not (scales > 0).all()):
         raise ValueError("invalid PQ packet")
-    a, b, v = [_lookup(i, book.cuda().float()) for i, book in
-               zip(ids.cuda().split((64, 32, 32), 1), books, strict=True)]
+    ik, iv = ids.cuda().split((96, 32), 1)
     sk, sv = scales.cuda().float().unbind(1)
-    k = torch.cat((a, b), 2) * sk[:, None, None]
+    k = _decode_keys(ik, sk, books)
+    v = _lookup(iv, books[2].cuda().float())
     return torch.cat((k, v * sv[:, None, None]), 2).flatten(1)
+
+
+def encode_mixed(codes, books, only):
+    k = torch.stack([x for x, _, _ in codes], 1)
+    if only == "k":
+        ids, scale, _, _ = _keys(k, *books[:2])
+        exact = _innovations(codes, _decode_keys(ids, scale, books))
+    elif only == "v":
+        ids, scale, _ = _values(_innovations(codes, k), books[2])
+        exact = k
+    else:
+        raise ValueError("expected k or v")
+    return ids.contiguous().cpu(), (scale.cpu(), exact.cpu())
+
+
+def decode_mixed(ids, extra, books, only):
+    scale, exact = extra
+    width, dim = {"k": (96, 512), "v": (32, 1024)}[only]
+    n = len(ids)
+    if (ids.shape != (n, width) or ids.dtype != torch.uint8
+            or scale.shape != (n,) or scale.dtype != torch.float16
+            or not torch.isfinite(scale).all() or not (scale > 0).all()
+            or exact.shape != (n, 2, dim) or exact.dtype != torch.float32
+            or not torch.isfinite(exact).all()):
+        raise ValueError("invalid mixed PQ packet")
+    if only == "k":
+        k = _decode_keys(ids.cuda(), scale.cuda(), books)
+        v = exact.cuda()
+    else:
+        k = exact.cuda()
+        v = _lookup(ids.cuda(), books[2].cuda().float()) * scale.cuda().float()[:, None, None]
+    return torch.cat((k, v), 2).flatten(1)

@@ -79,12 +79,41 @@ def diagnostic(model, ids, encoder, decoder, out):
     assert size <= 240 * len(ids)
 
 
+def check_split(books):
+    k = torch.randn(11, 2, 1024, device="cuda")
+    v = torch.randn(11, 2, 512, device="cuda")
+    cross = torch.randn(1024, 512, device="cuda") / 32
+    codes = [(k[:, 0], v[:, 0], cross), (k[:, 1], v[:, 1], None)]
+    joint = pq.decode(*pq.encode(codes, books), books).view(11, 2, 1536)
+    for only in ("k", "v"):
+        buf = io.BytesIO()
+        torch.save(pq.encode_mixed(codes, books, only), buf)
+        buf.seek(0)
+        ids, extra = torch.load(buf, weights_only=True)
+        received = pq.decode_mixed(ids, extra, books, only).view(11, 2, 1536)
+        keys, innovations = received.split((1024, 512), 2)
+        assert torch.equal(keys, joint[:, :, :1024] if only == "k" else k)
+        target = v.clone()
+        target[:, 0] -= keys[:, 0] @ cross
+        if only == "k":
+            torch.testing.assert_close(innovations, target)
+        else:
+            scale = target.square().mean((1, 2)).sqrt().half().float()
+            x = (target / scale[:, None, None]).reshape(11, 32, 32)
+            centers = books[2].cuda().float()
+            best = (x[:, :, None] - centers[None]).square().sum(-1).amin(-1)
+            got = (innovations / scale[:, None, None]).reshape_as(x)
+            torch.testing.assert_close((got - x).square().sum(-1), best, rtol=1e-5, atol=1e-5)
+    record("mixed_contract", rows=len(k), passed=True)
+
+
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--decode", action="store_true")
     mode.add_argument("--controls", type=Path)
+    mode.add_argument("--split", type=Path)
     args = parser.parse_args()
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
@@ -111,21 +140,26 @@ def main():
     record("setup", protocol=harness.PROTOCOL, seed=262, panel_seed="kvh", skip=8,
            gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
            transformers=transformers.__version__)
-    if args.controls:
-        params = args.controls
+    if args.controls or args.split:
+        params = args.controls or args.split
     else:
         check = train(frozen, model, tok, out)
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
     assert fixed <= 100 * 2**20
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
     arms = {"pq": make}
-    if args.controls:
+    if args.split:
+        check_split(torch.load(params, weights_only=True)[2])
+        arms.update(k_only=codec.factory(frozen, only="k"),
+                    v_only=codec.factory(frozen, only="v"),
+                    fp32=codec.factory(frozen, fp32=True))
+    elif args.controls:
         arms.update(pq4=codec.factory(frozen, full_side=True),
                     fp32=codec.factory(frozen, fp32=True),
                     fp32_4=codec.factory(frozen, fp32=True, full_side=True))
     pairs = {name: tuple(build(torch.load(params, weights_only=True)) for _ in range(2))
              for name, build in arms.items()}
-    if not args.controls:
+    if not (args.controls or args.split):
         diagnostic(model, check, *pairs["pq"], out)
     harness.check_hooks(model)
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
