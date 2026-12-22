@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import anchor, attention, codec, entropy, feedback, moments, pq, probe, rates, separation, side
+from notes.lag_pq import anchor, attention, codec, entropy, feedback, moments, pq, probe, rates, separation, side, value
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -58,6 +58,23 @@ def train(frozen, model, tok, out):
     books = pq.train(codec.center(base.analyze(prefill(model, c)), h, plan))
     torch.save((embed, reg, books), out / "params.pt")
     return check
+
+
+def train_value(frozen, model, chunks, params, sink, path):
+    build = codec.factory(frozen, rate="anchor", reference=sink)
+    enc, dec = (build(torch.load(params, weights_only=True)) for _ in range(2))
+    errors, keys = [], []
+    for ids in chunks:
+        kv = prefill(model, ids)
+        queries = [harness.ST["queries"][i] for i in range(len(kv))]
+        packet = enc.compress(kv, queries, {"input_ids": ids[None]})
+        errors.append(value.error(frozen, enc.blocks, kv, dec.decompress(packet)))
+        keys.append(ids[1:].short())
+        del kv, packet
+    asset, energy = value.fit(torch.cat(errors), torch.cat(keys))
+    torch.save(asset, path)
+    record("value_fit", energy=energy, classes=len(asset[1]), rank=value.RANK,
+           size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
 def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False):
@@ -164,10 +181,11 @@ def main():
     variant.add_argument("--joint", action="store_true")
     variant.add_argument("--moments", action="store_true")
     variant.add_argument("--separate", action="store_true")
+    variant.add_argument("--value-basis", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    anchored = args.joint or args.moments or args.separate
+    anchored = args.joint or args.moments or args.separate or args.value_basis
     measure_output = args.attention or anchored
     if (args.corrections or args.marginal or measure_output) and not (args.rates or args.replay_rates):
         parser.error("rate variants require --rates or --replay-rates")
@@ -186,6 +204,8 @@ def main():
         profiles = ("anchor", *moments.KINDS)
     elif args.separate:
         profiles = ("anchor",)
+    elif args.value_basis:
+        profiles = ("anchor", *value.WIDTH)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -193,13 +213,17 @@ def main():
     existing = args.controls or args.split or args.rates or args.replay_rates
     params = existing or out / "params.pt"
     reference_path = out / "reference.pt"
+    value_path = out / "value.pt"
+    value_model = None
     sink = None
     if args.decode or args.replay_rates:
         if anchored:
             sink = torch.load(reference_path, weights_only=True, map_location="cpu")
+        if args.value_basis:
+            value_model = value.load(torch.load(value_path, weights_only=True, map_location="cpu"))
         for name in (profiles if args.replay_rates else ["pq"]):
             directory = out if args.decode else out / name
-            build = make if args.decode else codec.factory(frozen, rate=name, reference=sink)
+            build = make if args.decode else codec.factory(frozen, rate=name, reference=sink, value_model=value_model)
             decoder = build(torch.load(params, weights_only=True))
             actual = fingerprint(decoder.decompress(torch.load(directory / "wire.pt", weights_only=True)))
             assert actual == (directory / "expected").read_text()
@@ -223,14 +247,19 @@ def main():
     if not existing:
         check = train(frozen, model, tok, out)
     elif args.rates:
-        first, _, _, check = windows(tok)
+        first, second, third, check = windows(tok)
         if anchored:
             sink = chat_reference(model, tok, first)
             torch.save(sink, reference_path)
+        if args.value_basis:
+            train_value(frozen, model, (first, second, third), params, sink, value_path)
+            value_model = value.load(torch.load(value_path, weights_only=True, map_location="cpu"))
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
     if anchored:
         reference_size = reference_path.stat().st_size
         fixed += reference_size
+    if args.value_basis:
+        fixed += value_path.stat().st_size
     assert fixed <= 100 * 2**20
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
     if anchored:
@@ -245,6 +274,9 @@ def main():
             record("attention_checks", passed=True)
         if anchored:
             anchor.check(sink)
+        if args.value_basis:
+            value.check(frozen)
+            record("value_checks", passed=True)
         if args.moments:
             moments.check(frozen)
             record("moment_checks", passed=True)
@@ -261,7 +293,7 @@ def main():
             assert torch.equal(fit, (ones / ones.new_tensor([0.75, 1., 1.])).half())
             assert energy[1] == (ones[1] / 1.375).half() and energy[2] == 1
             record("correction_checks", passed=True)
-        arms = {name: codec.factory(frozen, rate=name, reference=sink) for name in profiles}
+        arms = {name: codec.factory(frozen, rate=name, reference=sink, value_model=value_model) for name in profiles}
     elif args.split:
         check_split(torch.load(params, weights_only=True)[2])
         arms.update(k_only=codec.factory(frozen, only="k"),
