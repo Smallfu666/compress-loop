@@ -22,3 +22,20 @@ env -u AR_MODEL -u KVH_DATA python -u -m notes.lag_pq.run --decode
 ```
 
 The second process reads the saved packet and fixed assets and compares the reconstructed BF16 cache hash. The diagnostic uses WikiText-2 tokens 24,576–28,671. The paired quality test uses the unchanged harness and identity on 13 previously used 4K RULER items (seed `kvh`, skip 8). Report aggregate serialized bytes and P, the actual-length subset, and the cost of counting both fixed files once. The pilot cannot establish generalization.
+
+## Quality controls
+
+The [pilot](https://github.com/Smallfu666/compress-loop/issues/262#issuecomment-7939317164) scored 1/13 against 13/13, or P 7.69 at 625.53×. The standalone diagnostic decoded identically. To separate main-code quantization from residual truncation, reuse its exact trained file and change only the two factors below. All four arms use the same 13 questions with a fresh identity reference.
+
+```sh
+AR_OUT="$PWD/out/controls" python -u -m notes.lag_pq.run --controls "$AR_OUT/params.pt"
+```
+
+| Arm | Main coefficients | Side coordinates |
+|---|---|---|
+| pq | Product codes | Adaptive 96–384 |
+| pq4 | Product codes | All 384 |
+| fp32 | Unquantized projected innovations | Adaptive 96–384 |
+| fp32_4 | Unquantized projected innovations | All 384 |
+
+The three diagnostic arms relax the packet budget. All retain projection error and two-bit side quantization. The adaptive arms use the same group-count budget and recompute priorities from the error of their own decoded main stream. See [#262](https://github.com/Smallfu666/compress-loop/issues/262) for results.

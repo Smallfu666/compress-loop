@@ -32,7 +32,7 @@ def flat(codes):
 def train(frozen, model, tok, out):
     source = Path(harness.DATA) / "wikitext-2-raw-v1/train-00000-of-00001.parquet"
     text = "\n".join(parquet.read_table(source, columns=["text"])["text"].to_pylist()[:4000])
-    ids = tok(text, add_special_tokens=False, return_tensors="pt").input_ids[0, :28672].cuda()
+    ids = tok(text, add_special_tokens=False, return_tensors="pt", truncation=True, max_length=28672).input_ids[0].cuda()
     a, b, c, check = ids.split((8192, 8192, 8192, 4096))
     base = frozen.Base(None, None)
     embed = codec.dictionary(a[1:], flat(base.analyze(prefill(model, a))))
@@ -82,7 +82,9 @@ def diagnostic(model, ids, encoder, decoder, out):
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--decode", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--decode", action="store_true")
+    mode.add_argument("--controls", type=Path)
     args = parser.parse_args()
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
@@ -109,35 +111,51 @@ def main():
     record("setup", protocol=harness.PROTOCOL, seed=262, panel_seed="kvh", skip=8,
            gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
            transformers=transformers.__version__)
-    check = train(frozen, model, tok, out)
+    if args.controls:
+        params = args.controls
+    else:
+        check = train(frozen, model, tok, out)
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
     assert fixed <= 100 * 2**20
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
-    pair = tuple(make(torch.load(params, weights_only=True)) for _ in range(2))
-    diagnostic(model, check, *pair, out)
+    arms = {"pq": make}
+    if args.controls:
+        arms.update(pq4=codec.factory(frozen, full_side=True),
+                    fp32=codec.factory(frozen, fp32=True),
+                    fp32_4=codec.factory(frozen, fp32=True, full_side=True))
+    pairs = {name: tuple(build(torch.load(params, weights_only=True)) for _ in range(2))
+             for name, build in arms.items()}
+    if not args.controls:
+        diagnostic(model, check, *pairs["pq"], out)
     harness.check_hooks(model)
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
-    rows = []
+    results = {name: [] for name in arms}
     for item, digest in zip(items, hashes, strict=True):
         base = harness.run_item(model, tok, *reference, item)
-        row = harness.run_item(model, tok, *pair, item)
-        harness.check_hooks(model)
-        assert row["kept_frac"] == 1 and not harness.ST["masks"] and harness.ST["observe"] is None
-        assert row["id"] == base["id"] == item["id"] and row["n"] == base["n"]
-        assert row["orig"] == base["orig"] == row["n"] * 147456 and row["nbytes"] > 0
-        if row["n"] >= 2106:
-            assert row["nbytes"] <= row["n"] * 240
-        row["reference"] = base["score"]
-        rows.append(row)
-        record("item", item_hash=digest, **{k: row[k] for k in
-               ("id", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
+        for name, pair in pairs.items():
+            row = harness.run_item(model, tok, *pair, item)
+            harness.check_hooks(model)
+            assert row["kept_frac"] == 1 and not harness.ST["masks"] and harness.ST["observe"] is None
+            assert row["id"] == base["id"] == item["id"] and row["n"] == base["n"]
+            assert row["orig"] == base["orig"] == row["n"] * 147456 and row["nbytes"] > 0
+            if name == "pq" and row["n"] >= 2106:
+                assert row["nbytes"] <= row["n"] * 240
+            row["reference"] = base["score"]
+            results[name].append(row)
+            record("item", arm=name, item_hash=digest, **{k: row[k] for k in
+                   ("id", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
+    for name, rows in results.items():
+        report(name, rows, fixed)
+
+
+def report(name, rows, fixed):
     assert len(rows) == 13
     for scope, subset in [("full", rows), ("actual_prefix", [r for r in rows if 4096 <= r["n"] <= 16384])]:
         full = sum(r["reference"] for r in subset)
         score = sum(r["score"] for r in subset)
         payload = sum(r["nbytes"] for r in subset)
         orig = sum(r["orig"] for r in subset)
-        record("result", scope=scope, count=len(subset), score=score, full=full, orig=orig,
+        record("result", arm=name, scope=scope, count=len(subset), score=score, full=full, orig=orig,
                payload=payload, P=100 * score / full if full else None, ratio=orig / payload if payload else None,
                including_asset=orig / (payload + fixed), worst=max((r["t_total"] for r in subset), default=None))
 
