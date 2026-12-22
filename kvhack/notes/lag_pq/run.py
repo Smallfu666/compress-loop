@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import anchor, attention, codec, entropy, feedback, moments, pq, probe, rates, separation, side, value
+from notes.lag_pq import anchor, attention, codec, entropy, feedback, moments, pq, probe, projected, rates, separation, side, value
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -60,20 +60,29 @@ def train(frozen, model, tok, out):
     return check
 
 
-def train_value(frozen, model, chunks, params, sink, path):
+def train_value(frozen, model, chunks, params, sink, path, *, output_metric):
     build = codec.factory(frozen, rate="anchor", reference=sink)
     enc, dec = (build(torch.load(params, weights_only=True)) for _ in range(2))
-    errors, keys = [], []
+    errors, keys, stats = [], [], []
     for ids in chunks:
         kv = prefill(model, ids)
         queries = [harness.ST["queries"][i] for i in range(len(kv))]
         packet = enc.compress(kv, queries, {"input_ids": ids[None]})
-        errors.append(value.error(frozen, enc.blocks, kv, dec.decompress(packet)))
-        keys.append(ids[1:].short())
-        del kv, packet
-    asset, energy = value.fit(torch.cat(errors), torch.cat(keys))
+        decoded = dec.decompress(packet)
+        if output_metric:
+            stats.append(projected.statistics(model, kv, decoded, queries))
+        else:
+            errors.append(value.error(frozen, enc.blocks, kv, decoded))
+            keys.append(ids[1:].short())
+        del kv, packet, decoded
+    if output_metric:
+        asset, info = projected.fit(stats)
+        info["rank"] = max(projected.WIDTH.values())
+    else:
+        asset, energy = value.fit(torch.cat(errors), torch.cat(keys))
+        info = dict(energy=energy, classes=len(asset[1]), rank=value.RANK)
     torch.save(asset, path)
-    record("value_fit", energy=energy, classes=len(asset[1]), rank=value.RANK,
+    record("value_fit", **info,
            size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
@@ -182,10 +191,12 @@ def main():
     variant.add_argument("--moments", action="store_true")
     variant.add_argument("--separate", action="store_true")
     variant.add_argument("--value-basis", action="store_true")
+    variant.add_argument("--projected", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    anchored = args.joint or args.moments or args.separate or args.value_basis
+    learn_values = args.value_basis or args.projected
+    anchored = args.joint or args.moments or args.separate or learn_values
     measure_output = args.attention or anchored
     if (args.corrections or args.marginal or measure_output) and not (args.rates or args.replay_rates):
         parser.error("rate variants require --rates or --replay-rates")
@@ -205,7 +216,9 @@ def main():
     elif args.separate:
         profiles = ("anchor",)
     elif args.value_basis:
-        profiles = ("anchor", *value.WIDTH)
+        profiles = ("anchor", *value.STANDARD)
+    elif args.projected:
+        profiles = ("anchor", *projected.WIDTH)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -213,14 +226,15 @@ def main():
     existing = args.controls or args.split or args.rates or args.replay_rates
     params = existing or out / "params.pt"
     reference_path = out / "reference.pt"
-    value_path = out / "value.pt"
+    value_path = out / ("projected.pt" if args.projected else "value.pt")
+    load_values = projected.load if args.projected else value.load
     value_model = None
     sink = None
     if args.decode or args.replay_rates:
         if anchored:
             sink = torch.load(reference_path, weights_only=True, map_location="cpu")
-        if args.value_basis:
-            value_model = value.load(torch.load(value_path, weights_only=True, map_location="cpu"))
+        if learn_values:
+            value_model = load_values(torch.load(value_path, weights_only=True, map_location="cpu"))
         for name in (profiles if args.replay_rates else ["pq"]):
             directory = out if args.decode else out / name
             build = make if args.decode else codec.factory(frozen, rate=name, reference=sink, value_model=value_model)
@@ -251,14 +265,18 @@ def main():
         if anchored:
             sink = chat_reference(model, tok, first)
             torch.save(sink, reference_path)
-        if args.value_basis:
-            train_value(frozen, model, (first, second, third), params, sink, value_path)
-            value_model = value.load(torch.load(value_path, weights_only=True, map_location="cpu"))
+        if learn_values:
+            if args.projected:
+                projected.check()
+                record("projected_checks", passed=True)
+            train_value(frozen, model, (first, second, third), params, sink, value_path, output_metric=args.projected)
+            asset = torch.load(value_path, weights_only=True, map_location="cpu")
+            value_model = load_values(asset)
     fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
     if anchored:
         reference_size = reference_path.stat().st_size
         fixed += reference_size
-    if args.value_basis:
+    if learn_values:
         fixed += value_path.stat().st_size
     assert fixed <= 100 * 2**20
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
@@ -274,7 +292,7 @@ def main():
             record("attention_checks", passed=True)
         if anchored:
             anchor.check(sink)
-        if args.value_basis:
+        if learn_values:
             value.check(frozen)
             record("value_checks", passed=True)
         if args.moments:
@@ -322,6 +340,10 @@ def main():
             encoder = separation.Control(name, floating, pairs["anchor"])
             pairs[name] = encoder, identity.KVCompressor(None, None)
         record("separation_checks", passed=True)
+    if args.projected:
+        for name in projected.CONTROLS:
+            encoder = projected.Control(name, pairs["anchor"], asset[-1])
+            pairs[name] = encoder, identity.KVCompressor(None, None)
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
     results = {name: [] for name in pairs}
     for item, digest in zip(items, hashes, strict=True):
@@ -335,7 +357,7 @@ def main():
                 assert all(row[k] == base[k] for k in ("id", "n", "orig"))
             if name == "pq" and row["n"] >= 2106:
                 assert row["nbytes"] <= row["n"] * 240
-            if args.separate and name in separation.CONTROLS:
+            if (args.separate and name in separation.CONTROLS) or (args.projected and name in projected.CONTROLS):
                 assert row["orig"] <= row["nbytes"] < row["orig"] + 2**20
             elif args.rates:
                 assert row["nbytes"] <= row["n"] * packet_cap(name)
