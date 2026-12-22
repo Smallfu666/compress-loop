@@ -35,16 +35,21 @@ def pack(pair, n, *, projected, cap=240, budget=None):
     return levels, data, table
 
 
-def marginal(pair, projected, restored, budget):
+def projected_gain(projected, restored):
+    if projected.shape != restored.shape or projected.ndim != 2 or projected.shape[1] != 384:
+        raise ValueError("wrong projected residual dimensions")
+    return (restored * (2 * projected - restored)).view(-1, 4, 96).sum(2)
+
+
+def marginal(pair, gain, budget):
     code, table = pair
     m = len(code)
-    if (projected.shape != (m, 384) or restored.shape != projected.shape
-            or code.shape != (m, 96) or not m <= budget <= 4 * m):
+    if gain.shape != (m, 4) or code.shape != (m, 96) or not m <= budget <= 4 * m:
         raise ValueError("wrong marginal residual dimensions")
     # Four presence bits instead of a two-bit count. Pay for the larger mask first.
     cost = (m + 1) // 2 - (m + 3) // 4
     limit = (24 * budget - cost) // 24
-    gain = (restored * (2 * projected - restored)).view(m * 4, 96).sum(1).cpu()
+    gain = gain.flatten().cpu()
     if not torch.isfinite(gain).all():
         raise ValueError("nonfinite marginal gain")
     order = gain.argsort(descending=True, stable=True)[:limit]
