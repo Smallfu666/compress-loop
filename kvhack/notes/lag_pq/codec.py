@@ -1,7 +1,7 @@
 """K-first product codes on the prediction errors of two 18-layer blocks."""
 import torch
 
-from notes.lag_pq import anchor, attention, feedback, moments, pq, probe, rates, side
+from notes.lag_pq import anchor, attention, feedback, moments, pq, probe, rates, side, value
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import _rotate, _tree
 
@@ -46,10 +46,13 @@ def center(codes, h, plan):
     return result
 
 
-def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None, float_side=False):
+def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None, float_side=False,
+            value_model=None):
+    if rate in value.WIDTH and value_model is None:
+        raise ValueError("missing value predictor")
     if float_side and not (fp32 and full_side):
         raise ValueError("floating side coefficients require the full FP32 control")
-    anchored = rate in ("anchor", "coupled") or rate in moments.KINDS
+    anchored = rate in ("anchor", "coupled") or rate in moments.KINDS or rate in value.WIDTH
     if anchored and reference is None:
         raise ValueError("missing fixed first-position reference")
     if rate and ((rate not in rates.PROFILES and rate not in rates.CORRECTIONS) or fp32 or full_side or only):
@@ -107,6 +110,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             return super().decompress((base, (base[0], wire)))
 
         def decompress(self, packet):
+            if rate in value.WIDTH:
+                body, code = packet
+                return value.apply(frozen, self.blocks, value_model, rate, self._restore(body), body[0][3][0], code)
             if rate in moments.KINDS:
                 body, table = packet
                 return moments.apply(frozen, rate, self._restore(body), table)
@@ -170,6 +176,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     benefit = attention.scores((kv, approx, queries), self.side, restored, (frozen.rope, cos, sin))
                     gain = attention.blend(gain, benefit, rates.ATTENTION[rate])
                 wire = side.marginal(packed, gain, budget)
+                if rate in value.WIDTH:
+                    del approx
+                    return value.encode(frozen, self, value_model, rate, kv, base, wire, packed, gain, budget)
                 if rate in moments.KINDS:
                     del approx
                     return moments.encode(frozen, self, rate, kv, queries, base, wire, packed, gain, budget)

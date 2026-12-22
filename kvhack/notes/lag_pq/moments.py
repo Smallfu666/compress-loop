@@ -51,10 +51,7 @@ def _rotation(frozen, cache):
     return tuple(t[1:].transpose(0, 1) for t in frozen.rope_cos_sin(k.size(2), 128, k.device))
 
 
-def encode(frozen, codec, name, source, queries, base, wire, packed, scores, budget):
-    kinds = KINDS[name]
-    shape = (len(source), len(kinds), 8)
-    table = torch.zeros(*shape, 64, dtype=torch.uint8), torch.zeros(*shape, 2, dtype=torch.float16)
+def reserve(base, wire, packed, scores, budget, table):
     buf = io.BytesIO()
     torch.save(((base, wire), table), buf)
     excess = buf.tell() - 244 * base[0]
@@ -62,8 +59,16 @@ def encode(frozen, codec, name, source, queries, base, wire, packed, scores, bud
         alignment_margin = 128
         limit = len(wire[1]) - (excess + alignment_margin + 23) // 24
         if limit < 0:
-            raise ValueError("moment table exceeds the packet budget")
+            raise ValueError("correction exceeds the packet budget")
         wire = side.marginal(packed, scores, budget, max_groups=limit)
+    return wire
+
+
+def encode(frozen, codec, name, source, queries, base, wire, packed, scores, budget):
+    kinds = KINDS[name]
+    shape = (len(source), len(kinds), 8)
+    table = torch.zeros(*shape, 64, dtype=torch.uint8), torch.zeros(*shape, 2, dtype=torch.float16)
+    wire = reserve(base, wire, packed, scores, budget, table)
     body = base, wire
     decoded = codec._restore(body)
     rot = _rotation(frozen, source)

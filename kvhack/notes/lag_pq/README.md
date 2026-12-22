@@ -148,3 +148,18 @@ For response, the first 48 of the last 64 prefix queries attend only to position
 [#279](https://github.com/Smallfu666/compress-loop/issues/279) uses `--separate` on both rate commands. Only anchor is a compression candidate and gets a saved diagnostic wire and independent replay. Six diagnostic controls each send the complete materialized BF16 cache. They do not compete on rate.
 
 Let X be the original, A the frozen reconstruction with FP32 main and all 384 floating side coordinates, and C the anchor reconstruction. A keeps the intermediate and final BF16 casts. The projection control returns A. The coding control returns X + (C − A), computed in FP32 then rounded to BF16. The project_k and project_v controls use only that component of A and the other original stream. The coded_k and coded_v controls do the same with C. These substitutions isolate differences at the cache interface. C also changes the K-conditioned V predictor and residual selection, so C − A includes their interactions. Answer scores need not add or vary monotonically with reconstruction error.
+
+## Learning the remaining value error
+
+[#281](https://github.com/Smallfu666/compress-loop/issues/281) follows the stream substitutions in [#279](https://github.com/Smallfu666/compress-loop/issues/279#issuecomment-7963108977). With original V and coded K the control scored 13/13. Original K and coded V scored 12/13. These controls transmitted entire caches.
+
+Add `--value-basis` to both rate commands in a fresh output directory. Keep `value.pt` with the other fixed files. For each of the first three WikiText training windows, decode anchor and divide its non-first V errors by the frozen channel scales. Compute a randomized uncentered SVD of the combined 24,573 by 36,864 matrix. Keep 192 right singular vectors with int8 entries and an FP32 step per vector and KV head. In this decoded basis, estimate a coefficient vector per recurring low-16-bit token class as the sum divided by the count plus two. Quantize those estimates to int8 with one scale per class. Unseen and singleton classes contribute zero.
+
+| Profile | Coefficients beyond anchor |
+|---|---|
+| anchor | None |
+| lexical | Class estimate from transmitted labels |
+| v16, v48, v96 | First 16, 48 or 96 coefficients of the measured value residual |
+| lexical48 | Class estimate plus the first 48 coordinates of its error |
+
+For r transmitted coordinates, the two-bit code costs r/4 bytes per non-first position and 8r bytes for four FP16 levels per coordinate, plus serialization. Reuse the measured-size reservation from #277 before fitting these coefficients. Removing original side groups can affect K as well as V. The first position and K main symbols are unchanged. Charge the entire saved predictor once to every fixed-file comparison. Rebuild the predictor only from training data, never the diagnostic window, task identities or evaluation examples.
