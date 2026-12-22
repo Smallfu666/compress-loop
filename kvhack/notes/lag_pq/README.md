@@ -163,3 +163,18 @@ Add `--value-basis` to both rate commands in a fresh output directory. Keep `val
 | lexical48 | Class estimate plus the first 48 coordinates of its error |
 
 For r transmitted coordinates, the two-bit code costs r/4 bytes per non-first position and 8r bytes for four FP16 levels per coordinate, plus serialization. Reuse the measured-size reservation from #277 before fitting these coefficients. Removing original side groups can affect K as well as V. The first position and K main symbols are unchanged. Charge the entire saved predictor once to every fixed-file comparison. Rebuild the predictor only from training data, never the diagnostic window, task identities or evaluation examples.
+
+The [paired result](https://github.com/Smallfu666/compress-loop/issues/281#issuecomment-7963596502) peaked at P92.31 and 604.41× for both 48-coordinate variants. At 96 coordinates, the last-16 attention output NMSE dropped to 0.3292 but P fell to 84.62.
+
+## Weighting value errors by their projected output
+
+[#283](https://github.com/Smallfu666/compress-loop/issues/283) uses `--projected` on the two rate commands. Keep `projected.pt` for replay. Only training reads the model's output projections. The calibration prefixes are the same three WikiText windows as in #281.
+
+For each KV head, use the final 64 queries and decoded keys preceding those 64 positions. Keep the first position in the softmax, then exclude it from the error calculation. The four query heads sharing the values have attention matrices Aⱼ and output projection blocks Wⱼ with shape 4096 by 128. Use the raw value error E on the same non-first key positions. Average the following two matrices separately over the three windows.
+
+    C = Eᵀ E / rows(E)
+    G = Σⱼₖ ⟨Aⱼ, Aₖ⟩ Wⱼᵀ Wₖ / 64
+
+With common second moment C and zero cross-position second moments, the predicted squared contribution is tr(CG). Also measure the actual squared norm of Σⱼ Aⱼ E Wⱼᵀ divided by 64. Report how much actual energy falls in the highest 29 and lowest 144 heads by predicted contribution. This ignores other heads' interactions and changes to the keys.
+
+Add a diagonal ridge of 0.0001 times the mean diagonal of C with a floor of 1e-10 on the mean. Write the regularized matrix as LLᵀ. Pool the eigenvalues of LᵀGL across all heads. For each selected eigenvector u, send a two-bit quantization of E L⁻ᵀ u and reconstruct along (Lu)ᵀ. The fixed file stores the selected head indices, both FP32 basis rows for each direction and the head ordering. Profiles out16, out48 and out96 use the same wire budget and group trimming as #281. The top29 and bottom144 controls replace just those heads' V with originals after decoding anchor. They pay for the entire materialized cache and only test the ranking.

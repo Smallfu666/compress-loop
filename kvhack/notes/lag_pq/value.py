@@ -1,9 +1,10 @@
 import torch
 
-from notes.lag_pq import moments
+from notes.lag_pq import moments, projected
 
 
-WIDTH = {"lexical": 0, "v16": 16, "v48": 48, "v96": 96, "lexical48": 48}
+STANDARD = {"lexical": 0, "v16": 16, "v48": 48, "v96": 96, "lexical48": 48}
+WIDTH = {**STANDARD, **projected.WIDTH}
 RANK = 192
 
 
@@ -17,12 +18,13 @@ def _restore(pair):
     return data.cuda().float() * step.cuda()
 
 
-def error(frozen, blocks, source, decoded):
+def error(frozen, blocks, source, decoded, *, raw=False):
     parts = []
     for i, block in enumerate(blocks):
         x = frozen.features(source, i, 1, None)
         y = frozen.features(decoded, i, 1, None)
-        parts.append(x.sub_(y).div_(block[4]))
+        x.sub_(y)
+        parts.append(x if raw else x.div_(block[4]))
     return torch.cat(parts, 1)
 
 
@@ -49,7 +51,7 @@ def load(asset):
             or table.shape != (len(labels), RANK) or not torch.isfinite(table).all()
             or not torch.isfinite(u).all()):
         raise ValueError("invalid value predictor")
-    return u, labels.cuda().long(), table
+    return u, u, labels.cuda().long(), table
 
 
 def lookup(keys, labels, table):
@@ -65,9 +67,9 @@ def encode(frozen, codec, model, name, source, base, wire, packed, scores, budge
     if width:
         blank = torch.zeros(m, width // 4, dtype=torch.uint8), torch.zeros(4, width, dtype=torch.float16)
         wire = moments.reserve(base, wire, packed, scores, budget, blank)
-        u, labels, table = model
+        u, _, labels, table = model
         restored = codec._restore((base, wire))
-        z = error(frozen, codec.blocks, source, restored) @ u[:width].T
+        z = error(frozen, codec.blocks, source, restored, raw=name in projected.WIDTH) @ u[:width].T
         if name == "lexical48":
             z -= lookup(base[3][0], labels, table)[:, :width]
         code = frozen.Frozen.pack(z)
@@ -77,7 +79,7 @@ def encode(frozen, codec, model, name, source, base, wire, packed, scores, budge
 
 def apply(frozen, blocks, model, name, decoded, keys, code):
     width = WIDTH[name]
-    u, labels, table = model
+    _, u, labels, table = model
     z = lookup(keys, labels, table) if name in ("lexical", "lexical48") else None
     if width:
         data, levels = code
@@ -94,7 +96,9 @@ def apply(frozen, blocks, model, name, decoded, keys, code):
         raise ValueError("unexpected value coefficients")
     for i, block in enumerate(blocks):
         diff = z @ u[:z.size(1), i * 18432:(i + 1) * 18432]
-        diff = diff.mul_(block[4]).view(len(keys), 18, 8, 128)
+        if name not in projected.WIDTH:
+            diff.mul_(block[4])
+        diff = diff.view(len(keys), 18, 8, 128)
         for layer in range(18):
             value = decoded[18 * i + layer][1][0, :, 1:]
             value.copy_(value.float() + diff[:, layer].transpose(0, 1))
