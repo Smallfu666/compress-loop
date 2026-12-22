@@ -1,0 +1,146 @@
+import argparse
+import hashlib
+import io
+import os
+from pathlib import Path
+
+import pyarrow.parquet as parquet
+import torch
+import transformers
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+
+import harness
+from notes.closed_loop.diagnose import fingerprint
+from notes.context_ar2.run import panel, record
+from notes.lag_pq import codec, pq
+from notes.latent_residual.conditional import layout, load_frozen
+from solutions import identity
+from solutions.latent_residual import _rotate, _tree
+
+
+def prefill(model, ids):
+    harness.ST.update(mode="prefill", W=64, queries={})
+    cache = DynamicCache()
+    model(input_ids=ids[None], past_key_values=cache, use_cache=True, logits_to_keep=1)
+    return [(layer.keys, layer.values) for layer in cache.layers]
+
+
+def flat(codes):
+    return torch.cat([part for k, v, _ in codes for part in (k, v)], 1)
+
+
+def train(frozen, model, tok, out):
+    source = Path(harness.DATA) / "wikitext-2-raw-v1/train-00000-of-00001.parquet"
+    text = "\n".join(parquet.read_table(source, columns=["text"])["text"].to_pylist()[:4000])
+    ids = tok(text, add_special_tokens=False, return_tensors="pt").input_ids[0, :28672].cuda()
+    a, b, c, check = ids.split((8192, 8192, 8192, 4096))
+    base = frozen.Base(None, None)
+    embed = codec.dictionary(a[1:], flat(base.analyze(prefill(model, a))))
+    reg = codec.fit(b[1:], flat(base.analyze(prefill(model, b))), embed)
+    assert torch.isfinite(reg).all()
+    order, sizes = layout(c[1:], 1)
+    _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+    h = codec.design(codec.labels(c[1:]), embed) @ reg.cuda().float()
+    books = pq.train(codec.center(base.analyze(prefill(model, c)), h, plan))
+    torch.save((embed, reg, books), out / "params.pt")
+    return check
+
+
+def diagnostic(model, ids, encoder, decoder, out):
+    kv = prefill(model, ids)
+    order, sizes = layout(ids[1:], 1)
+    roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+    detail = torch.ones(len(order), device="cuda", dtype=torch.bool)
+    detail[roots] = False
+    x = flat(encoder.analyze(kv))
+    a = codec.design(codec.labels(ids[1:]), encoder.embedding)
+    beta = encoder.regression.cuda().float()
+    token_only = a[:, :64] @ beta[:64] + beta[-1]
+    raw = x.clone()
+    centered = x - token_only
+    lagged = x - a @ beta
+    for z in (raw, centered, lagged):
+        _rotate(z, plan)
+    torch.testing.assert_close(raw[detail], centered[detail], rtol=1e-4, atol=1e-3)
+    energy = lagged[detail].square().sum() / raw[detail].square().sum()
+    buf = io.BytesIO()
+    torch.save(encoder.compress(kv, None, {"input_ids": ids[None]}), buf)
+    size = buf.tell()
+    (out / "wire.pt").write_bytes(buf.getvalue())
+    restored = decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
+    for src, dst in zip(kv, restored, strict=True):
+        for x, y in zip(src, dst, strict=True):
+            assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
+            assert torch.equal(x[:, :, 0], y[:, :, 0])
+    digest = fingerprint(restored)
+    (out / "expected").write_text(digest)
+    record("diagnostic", n=len(ids), detail_count=int(detail.sum()), lag_energy_ratio=float(energy),
+           payload=size, ratio=147456 * len(ids) / size, expected=digest)
+    assert size <= 240 * len(ids)
+
+
+@torch.no_grad()
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--decode", action="store_true")
+    args = parser.parse_args()
+    root = Path(os.environ["AR_P82"])
+    out = Path(os.environ["AR_OUT"])
+    frozen = load_frozen(root)
+    make = codec.factory(frozen)
+    params = out / "params.pt"
+    if args.decode:
+        decoder = make(torch.load(params, weights_only=True))
+        actual = fingerprint(decoder.decompress(torch.load(out / "wire.pt", weights_only=True)))
+        assert actual == (out / "expected").read_text()
+        record("replay", sha256=actual, match=True)
+        return
+
+    assert harness.PROTOCOL == "agnostic:mask=normal" and not os.environ.get("KVH_SDPA")
+    assert os.environ["KVH_DATA"] == harness.DATA
+    assert torch.cuda.device_count() == 1 and torch.ones(1, device="cuda").item() == 1
+    out.mkdir(exist_ok=False)
+    items, hashes = panel([4096], 1, 8)
+    torch.manual_seed(262)
+    path = os.environ["AR_MODEL"]
+    tok = AutoTokenizer.from_pretrained(path, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, device_map="cuda",
+                                                local_files_only=True, attn_implementation="kvh").eval()
+    record("setup", protocol=harness.PROTOCOL, seed=262, panel_seed="kvh", skip=8,
+           gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
+           transformers=transformers.__version__)
+    check = train(frozen, model, tok, out)
+    fixed = params.stat().st_size + (root / "assets.pt").stat().st_size
+    assert fixed <= 100 * 2**20
+    record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
+    pair = tuple(make(torch.load(params, weights_only=True)) for _ in range(2))
+    diagnostic(model, check, *pair, out)
+    harness.check_hooks(model)
+    reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
+    rows = []
+    for item, digest in zip(items, hashes, strict=True):
+        base = harness.run_item(model, tok, *reference, item)
+        row = harness.run_item(model, tok, *pair, item)
+        harness.check_hooks(model)
+        assert row["kept_frac"] == 1 and not harness.ST["masks"] and harness.ST["observe"] is None
+        assert row["id"] == base["id"] == item["id"] and row["n"] == base["n"]
+        assert row["orig"] == base["orig"] == row["n"] * 147456 and row["nbytes"] > 0
+        if row["n"] >= 2106:
+            assert row["nbytes"] <= row["n"] * 240
+        row["reference"] = base["score"]
+        rows.append(row)
+        record("item", item_hash=digest, **{k: row[k] for k in
+               ("id", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
+    assert len(rows) == 13
+    for scope, subset in [("full", rows), ("actual_prefix", [r for r in rows if 4096 <= r["n"] <= 16384])]:
+        full = sum(r["reference"] for r in subset)
+        score = sum(r["score"] for r in subset)
+        payload = sum(r["nbytes"] for r in subset)
+        orig = sum(r["orig"] for r in subset)
+        record("result", scope=scope, count=len(subset), score=score, full=full, orig=orig,
+               payload=payload, P=100 * score / full if full else None, ratio=orig / payload if payload else None,
+               including_asset=orig / (payload + fixed), worst=max((r["t_total"] for r in subset), default=None))
+
+
+if __name__ == "__main__":
+    main()
