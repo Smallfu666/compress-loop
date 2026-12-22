@@ -5,11 +5,13 @@ def _gain(q, weights, values, target, dk, dv):
     output = weights @ values
     error = target - output
     shift = q @ dk.T
-    change = weights * torch.expm1(shift)
-    scaled = weights * shift.exp()
-    denominator = (1 - weights) + scaled
-    alpha = change / denominator
-    beta = scaled / denominator
+    decay = (-shift.abs()).exp()
+    change = weights * (-shift.abs()).expm1()
+    scaled = torch.where(shift > 0, weights, weights * decay)
+    denominator = scaled + torch.where(shift > 0, (1 - weights) * decay, 1 - weights)
+    interior = (weights > 0) & (weights < 1)
+    alpha = torch.where(interior, torch.where(shift > 0, -change, change) / denominator, 0.)
+    beta = torch.where(interior, scaled / denominator, weights)
     error_v = error @ values.T - (error * output).sum(1, keepdim=True)
     spread = values.square().sum(1) + output.square().sum(1, keepdim=True) - 2 * (output @ values.T)
     cross = (values * dv).sum(1) - output @ dv.T
@@ -113,7 +115,7 @@ def check():
     q = q / 8 ** .5
     weights = (q @ k.T).softmax(-1)
     original = (target - weights @ v).square().sum()
-    for key, value in ((dk, dv), (dk, dv * 0), (dk * 0, dv)):
+    for key, value in ((dk, dv), (dk, dv * 0), (dk * 0, dv), (dk * 150, dv)):
         predicted = _gain(q, weights, v, target, key, value)
         direct = []
         for j in range(len(k)):
