@@ -20,7 +20,7 @@ def layout(ids, depth):
     return torch.tensor(order, dtype=dtype), torch.tensor(sizes, dtype=dtype)
 
 
-def factory(root):
+def load_frozen(root):
     path = root / "compress.py"
     asset = root / "assets.pt"
     if (hashlib.sha256(path.read_bytes()).hexdigest() != SOURCE
@@ -29,6 +29,11 @@ def factory(root):
     spec = importlib.util.spec_from_file_location("frozen_p82", path)
     frozen = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(frozen)
+    return frozen
+
+
+def factory(root):
+    frozen = load_frozen(root)
 
     class Tree(frozen.KVCompressor):
         def quantized(self, codes, n):

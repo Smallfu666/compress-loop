@@ -1,0 +1,105 @@
+"""K-first product codes on the prediction errors of two 18-layer blocks."""
+import torch
+
+from notes.lag_pq import pq, side
+from notes.latent_residual.conditional import layout
+from solutions.latent_residual import _rotate, _tree
+
+
+def labels(ids):
+    # Only the low 16 bits are transmitted. Collisions share a predictor.
+    return ids.to(device="cpu", dtype=torch.int16)
+
+
+def dictionary(ids, x):
+    # Sixteen leading coordinates per K/V block give a 64-dimensional feature.
+    features = torch.cat([part[:, :16] for part in x.split((1024, 512, 1024, 512), 1)], 1)
+    ix = labels(ids).cuda().long() & 65535
+    table = x.new_zeros(65536, 64).index_add_(0, ix, features - features.mean(0))
+    table /= torch.bincount(ix, minlength=65536)[:, None] + 1
+    scale = table.abs().amax(0).clamp_min(1e-6) / 127
+    return (table / scale).round().to(torch.int8).cpu(), scale.cpu()
+
+
+def design(keys, embedding):
+    table, scale = embedding
+    h = table.cuda()[keys.cuda().long() & 65535].float() * scale.cuda()
+    past = [torch.cat((torch.zeros_like(h[:lag]), h[:-lag])) for lag in (1, 2, 4, 8)]
+    return torch.cat([h, *past, h.new_ones(len(h), 1)], 1)
+
+
+def fit(ids, x, embedding):
+    a = design(labels(ids), embedding)
+    gram = a.T @ a
+    gram.diagonal()[:-1].add_(gram.diagonal()[:-1].mean() * 0.05)
+    return torch.linalg.solve(gram, a.T @ x).half().cpu()
+
+
+def center(codes, h, plan):
+    result = []
+    for (k, v, cross), pred in zip(codes, h.split(1536, 1), strict=True):
+        k = k - pred[:, :1024]
+        v = v - pred[:, 1024:]
+        _rotate(k, plan)
+        _rotate(v, plan)
+        result.append((k, v, cross))
+    return result
+
+
+def factory(frozen):
+    class Codec(frozen.Frozen):
+        def __init__(self, params):
+            super().__init__(None, None)
+            self.embedding, self.regression, self.books = params
+            self.cross = [pred @ uv.T if pred is not None else None
+                          for _, _, _, _, _, uv, pred in self.blocks]
+
+        def symbols(self, archive):
+            n, _, _, (keys, order, sizes, ids, scales) = archive
+            if not (2 <= n <= 32768 and keys.shape == (n - 1,) and keys.dtype == torch.int16
+                    and len(order) == len(keys) == len(ids)):
+                raise ValueError("invalid lag packet")
+            _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+            z = pq.decode(ids, scales, self.books)
+            _rotate(z, reversed(plan))
+            h = design(keys, self.embedding) @ self.regression.cuda().float()
+            # Base adds K @ pred in the full V space. Undo its projected
+            # contribution from the K centroid, already included in h_V.
+            for part, cross in zip(h.split(1536, 1), self.cross, strict=True):
+                if cross is not None:
+                    part[:, 1024:] -= part[:, :1024] @ cross
+            return (z + h).T
+
+        def unpack(self, extra):
+            n, wire = extra
+            return side.unpack(wire, n, super().unpack)
+
+        def decompress(self, packet):
+            base, wire = packet
+            return super().decompress((base, (base[0], wire)))
+
+        def compress(self, kv, queries, info):
+            n = kv[0][0].shape[2]
+            ids = info["input_ids"][0, 1:]
+            if len(ids) != n - 1 or not 2 <= n <= 32768:
+                raise ValueError("expected 2..32768 prefix positions")
+            keys = labels(ids)
+            order, sizes = layout(ids, 1)
+            _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+            h = design(keys, self.embedding) @ self.regression.cuda().float()
+            data = pq.encode(center(self.analyze(kv), h, plan), self.books)
+            sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
+            base = n, 1., sink, (keys, order, sizes, *data)
+            approx = frozen.Base.decompress(self, base)
+            cos, sin = frozen.rope_cos_sin(n, 128, "cuda")
+            residual = []
+            for idx, mu, analysis, _ in self.side:
+                layer, kind, head = idx // 16, (idx // 8) % 2, idx % 8
+                delta = kv[layer][kind][0, head, 1:].float() - approx[layer][kind][0, head, 1:].float()
+                if kind == 0:
+                    delta = frozen.rope(delta[:, None], cos[1:], sin[1:], inverse=True)[:, 0]
+                residual.append((delta - mu) @ analysis)
+            x = torch.cat(residual, 1)
+            return base, side.pack(super().pack(x), n, projected=x)
+
+    return Codec
