@@ -3,7 +3,7 @@ import math
 
 import torch
 
-from notes.lag_pq import channel, distill, response, side
+from notes.lag_pq import channel, distill, radial, response, side
 from solutions.latent_residual import _rotate, _tree
 
 
@@ -11,7 +11,7 @@ SHRINK = ("copy_min", "copy_kl")
 STABLE = {"stable_full": "copy_both", "stable_min": "copy_min", "stable_kl": "copy_kl"}
 COVERAGE = ("span_pool", "span_cycle")
 ROOT = {"root_step": math.sqrt(2), "detail_step": 1 / math.sqrt(2)}
-PATH = ("step_balanced", "refill_step", *ROOT)
+PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -182,9 +182,31 @@ def factory(parent, name, cap, model=None):
             self.last_stats.update(accepted=accept, fit=True, old_fit=a, old_check=b, new_fit=c, new_check=d)
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
+            if accept and name in radial.PROFILES:
+                kind = radial.PROFILES[name]
+                current = channel.apply(decoded, code, kinds)
+                factors = radial.fit(kv, current, kind)
+                if response._size((body, code, factors)) <= cap * n:
+                    adjusted = radial.apply(current, factors, kind)
+                    before = radial.error(kv, current, kind)
+                    after = radial.error(kv, adjusted, kind)
+                    u, v = losses(adjusted)
+                    if not all(map(math.isfinite, (before, after, u, v))):
+                        raise ValueError("nonfinite radial loss")
+                    take = after < before and u < a and v < b
+                    self.last_stats.update(radial=take, error_before=before, error_after=after,
+                                           radial_fit=u, radial_check=v)
+                    if take:
+                        return body, code, factors
             return body, code if accept else None
 
         def decompress(self, packet):
+            if name in radial.PROFILES and len(packet) == 3:
+                body, code, factors = packet
+                if code is None:
+                    raise ValueError("radial packet without joint correction")
+                cache = channel.apply(super().decompress(body), code, kinds)
+                return radial.apply(cache, factors, radial.PROFILES[name])
             body, code = packet
             return channel.apply(super().decompress(body), code, kinds)
 

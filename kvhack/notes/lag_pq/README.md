@@ -340,3 +340,9 @@ Run the #320 checkpoint selection on the expanded reconstruction. The diagnostic
 [#324](https://github.com/Smallfu666/compress-loop/issues/324) uses `--haar-precision` for encoding and replay. Compare `step_balanced` with two new fixed profiles. After the forward Haar transform, multiply both K and V root rows by √2 for `root_step` or 1/√2 for `detail_step`. The entropy coder chooses a global step for each stream as before. Changing the relative magnitude changes which coefficients are rounded away.
 
 The decoder derives roots from the existing order and group sizes. Divide received root keys and V innovations by the same factor before inverse Haar synthesis. This works because the per-row linear key predictor commutes with a common scale. Use the same profile on both sides. The original `band_repack` supplies an extra diagnostic packet to check layout and replay. Only the three calibrated profiles enter the paired screen.
+
+## Position-dependent residual gains
+
+[#326](https://github.com/Smallfu666/compress-loop/issues/326) uses `--radial-residual` on both rate commands. After an accepted #320 correction, project each residual x−y onto the reconstructed head vector y. Clip the coefficient to ±0.25 and approximate the position-by-head matrix with its top four singular directions. Send int8 position factors and FP16 scaled directions for keys in `radial_k` or values in `radial_v`.
+
+Reconstruct the actual gains, clip and apply them to the interior in BF16. Only send the factors if the full packet fits, squared reconstruction error falls for the affected stream, and both copy losses remain below the uncorrected base. Otherwise send the original #320 packet. Use the same profile for replay. The decoder uses no model or prefix probes.

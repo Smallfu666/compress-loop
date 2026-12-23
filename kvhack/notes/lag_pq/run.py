@@ -13,7 +13,7 @@ import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
 from notes.lag_pq import (affine, anchor, attention, channel, codec, distill, entropy, feedback, moments, neighbors,
-                          pairing, pq, predictor, probe, projected, rates, recall, repairs, reread, response, separation,
+                          pairing, pq, predictor, probe, projected, radial, rates, recall, repairs, reread, response, separation,
                           side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
@@ -362,11 +362,13 @@ def main():
     variant.add_argument("--recall-path", action="store_true")
     variant.add_argument("--residual-refill", action="store_true")
     variant.add_argument("--haar-precision", action="store_true")
+    variant.add_argument("--radial-residual", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
-    stable = args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill or args.haar_precision
+    stable = (args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
+              or args.haar_precision or args.radial_residual)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -440,6 +442,8 @@ def main():
         profiles = ("band_repack", "step_balanced", "refill_step")
     elif args.haar_precision:
         profiles = ("band_repack", "step_balanced", *recall.ROOT)
+    elif args.radial_residual:
+        profiles = ("band_repack", "step_balanced", *radial.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -556,6 +560,9 @@ def main():
                 record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or stable:
                 recall.check()
+                if args.radial_residual:
+                    radial.check()
+                    record("radial_checks", passed=True)
                 record("recall_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
                 if args.prefix_reread:
                     reread.check(frozen)
@@ -661,7 +668,7 @@ def main():
     harness.check_hooks(model)
     if args.diagnostic_only:
         return
-    if args.haar_precision:
+    if args.haar_precision or args.radial_residual:
         del pairs["band_repack"]
     if args.separate:
         separation.check()
