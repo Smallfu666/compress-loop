@@ -13,7 +13,8 @@ COVERAGE = ("span_pool", "span_cycle")
 ROOT = {"root_step": math.sqrt(2), "detail_step": 1 / math.sqrt(2)}
 INFORMATION = ("rare_step", "transition_step")
 SECOND = {"refine_mid": 1, "refine_end": 2}
-PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY)
+MARGIN = ("span_margin", "margin_copy")
+PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY, *MARGIN)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -69,14 +70,27 @@ def _probes(ids, view=0):
     return spans[::2].reshape(1, 64), spans[1::2].reshape(1, 64)
 
 
-def _read(log_probs, ids):
+def _read(log_probs, ids, objective=None):
     # The fourth token in each span predicts the fifth, through the seventh predicting the eighth.
     rows = log_probs.reshape(8, 8, -1)[:, 3:7]
-    return rows.gather(2, ids.reshape(8, 8)[:, 4:, None]).squeeze(-1)
+    target = ids.reshape(8, 8)[:, 4:]
+    observed = rows.gather(2, target[..., None]).squeeze(-1)
+    if objective is None:
+        return observed
+    candidates = target.T[None].expand(8, -1, -1)
+    other = candidates != target[..., None]
+    rivals = rows.gather(2, candidates).masked_fill(~other, -torch.inf)
+    best = torch.where(other.any(-1), rivals.max(-1).values, observed)
+    return torch.stack((observed, observed - best))
 
 
-def _loss(teacher, student):
-    return (teacher - student).clamp_min(0).square().mean()
+def _loss(teacher, student, objective=None):
+    error = (teacher - student).clamp_min(0).square()
+    if objective is None:
+        return error.mean()
+    eligible = teacher[1] > 0
+    margin = (error[1] * eligible).sum() / eligible.sum().clamp_min(1)
+    return margin if objective == "span_margin" else margin + error[0].mean()
 
 
 def _checkpoint(a, b, path):
@@ -86,7 +100,7 @@ def _checkpoint(a, b, path):
     return min(eligible, key=lambda i: max(path[i][0] / a, path[i][1] / b), default=None)
 
 
-def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0):
+def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -99,7 +113,7 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0):
         with torch.enable_grad():
             trial = channel.transform(decoded, offsets, kinds, rotary)
             logits, _ = distill._log_probs(model, trial, ids, track_cache=True)
-            loss = _loss(teacher, _read(logits, ids))
+            loss = _loss(teacher, _read(logits, ids, objective), objective)
             grad, = torch.autograd.grad(loss, offsets)
         del trial, logits, loss
         if not torch.isfinite(grad).all():
@@ -110,12 +124,12 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0):
     return channel.pack(offsets) if path is None else path[-1]
 
 
-def _stable_fit(model, decoded, probes, kinds, path, start=None, rotary=0):
+def _stable_fit(model, decoded, probes, kinds, path, start=None, rotary=0, objective=None):
     enabled = torch.are_deterministic_algorithms_enabled()
     warn = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
         torch.use_deterministic_algorithms(True)
-        return _fit(model, decoded, probes, kinds, path, start, rotary)
+        return _fit(model, decoded, probes, kinds, path, start, rotary, objective)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn)
 
@@ -125,6 +139,7 @@ def factory(parent, name, cap, model=None):
     policy = STABLE.get(name, "copy_both") if stable else name
     kinds = channel.PROFILES["copy_both" if policy in SHRINK else policy]
     rotary = channel.ROTARY.get(name, 0)
+    objective = name if name in MARGIN else None
 
     class Recall(parent):
         root_weight = ROOT.get(name, 1.)
@@ -149,14 +164,14 @@ def factory(parent, name, cap, model=None):
             spans = [_probes(info["input_ids"], i) for i in range(views)]
 
             def read(cache, ids):
-                return _read(distill._log_probs(model, cache, ids)[0], ids)
+                return _read(distill._log_probs(model, cache, ids)[0], ids, objective)
 
             fit = [(ids, read(kv, ids)) for ids, _ in spans]
             path = [] if name in PATH else None
             if stable:
                 self.last_stats.update(views=views)
                 probes = fit if name == "span_cycle" else fit[:1]
-                code = _stable_fit(model, decoded, probes, kinds, path, rotary=rotary)
+                code = _stable_fit(model, decoded, probes, kinds, path, rotary=rotary, objective=objective)
                 self.last_stats.update(full_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             else:
                 code = _fit(model, decoded, fit, kinds)
@@ -165,9 +180,12 @@ def factory(parent, name, cap, model=None):
                 return body, None
             trial = channel.apply(decoded, code, kinds, rotary)
             held = [(ids, read(kv, ids)) for _, ids in spans]
+            if objective:
+                counts = [int((scores[1] > 0).sum()) for _, scores in (fit[0], held[0])]
+                self.last_stats.update(positive_margins=counts)
 
             def mean_loss(cache, probes):
-                return sum(float(_loss(y, read(cache, ids))) for ids, y in probes) / len(probes)
+                return sum(float(_loss(y, read(cache, ids), objective)) for ids, y in probes) / len(probes)
 
             def losses(cache):
                 return mean_loss(cache, fit), mean_loss(cache, held)
@@ -239,6 +257,27 @@ def factory(parent, name, cap, model=None):
             return channel.apply(super().decompress(body), code, kinds, rotary)
 
     return Recall
+
+
+@torch.enable_grad()
+def check_margin():
+    ids = torch.zeros(8, 8, device="cuda", dtype=torch.long)
+    ids[2, 4], ids[3, 4] = 1, 2
+    scores = torch.zeros(1, 64, 3, device="cuda")
+    scores[0, 3] = scores.new_tensor([5, 1, 3])
+    teacher = _read(scores, ids, "span_margin")
+    assert teacher[1, 0, 0] == 2 and (teacher[1] != 0).sum() == 1
+    trial = torch.zeros_like(scores, requires_grad=True)
+    student = _read(trial, ids, "span_margin")
+    loss = _loss(teacher, student, "span_margin")
+    assert loss == 4 and _loss(teacher, student, "margin_copy") == 4 + 25 / 32
+    grad, = torch.autograd.grad(loss, trial)
+    assert grad[0, 3, 0] == -4 and grad[0, 3, 1:].sum() == 4
+    ids.zero_()
+    empty = _read(trial, ids, "span_margin")
+    loss = _loss(teacher * 0, empty, "span_margin")
+    grad, = torch.autograd.grad(loss, trial)
+    assert loss == 0 and not grad.any()
 
 
 def check():

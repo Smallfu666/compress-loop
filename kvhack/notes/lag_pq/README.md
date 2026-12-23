@@ -364,3 +364,9 @@ Require a changed correction, packet ratio above 600× and P above 95 on the 13 
 [#332](https://github.com/Smallfu666/compress-loop/issues/332) uses `--rotary-gain` with both rate commands. Independent scaling of the two coordinates in a key pair generally depends on absolute rotation. Instead, interpret the two offsets as a complex gain and map (x, y) to ((1+a)x − by, bx + (1+a)y). This commutes with every rotation in the pair. Qwen3 pairs channel i with i+64. Use all 64 pairs for `rotary_all` or the fastest 32 for `rotary_fast`. Keep independent gains for slower pairs in the latter and for all values.
 
 Use the same map during gradient fitting, rounded checkpoint selection and standalone replay. The #320 four-bit format and two copy losses stay fixed. Both endpoints must select the same profile. [CommVQ](https://arxiv.org/abs/2506.18879) and [PolarQuant](https://arxiv.org/abs/2502.00527) motivate the choice of coordinates.
+
+## Competing continuations
+
+[#334](https://github.com/Smallfu666/compress-loop/issues/334) uses `--span-margin` on both rate commands. For each split and each of the last four token offsets, take the eight observed tokens from the prefix spans. Exclude every occurrence of the target token from its rivals. The margin is the log probability of the target minus that of the most probable rival, or zero if no rival remains. Compute it separately on the original and reconstructed caches.
+
+`span_margin` averages squared positive margin shortfalls over positions with positive original margins. The loss is zero when none qualify. `margin_copy` adds the original #320 loss with unit weight. Use the same objective for fitting and checking all six rounded steps. Calibration uses only the prefix, with separate rivals for even and odd bins. Packet format and decoding are unchanged.
