@@ -12,14 +12,15 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import (affine, anchor, attention, codec, distill, entropy, feedback, moments, pairing, pq, predictor,
-                          probe, projected, rates, repairs, response, separation, side, value)
+from notes.lag_pq import (affine, anchor, attention, codec, distill, entropy, feedback, moments, neighbors, pairing, pq,
+                          predictor, probe, projected, rates, repairs, response, separation, side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
 
 CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS,
-                       *distill.PROFILES, *rates.LEVELS, *rates.BANDS, *repairs.PROFILES, *affine.PROFILES)
+                       *distill.PROFILES, *rates.LEVELS, *rates.BANDS, *repairs.PROFILES, *affine.PROFILES,
+                       *neighbors.PROFILES)
 
 
 def prefill(model, ids):
@@ -91,6 +92,26 @@ def train_books(frozen, model, ids, params, sink, out):
         torch.save((embedding, regression, (*books[:2], book)), path)
         assert path.stat().st_size == params.stat().st_size
         record("book_fit", arm=name, size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def train_neighbors(model, chunks, frozen, build, params, out):
+    base = build(torch.load(params, weights_only=True))
+    features, errors = [], []
+    for ids in chunks:
+        kv = prefill(model, ids)
+        queries = [harness.ST["queries"][i] for i in range(len(kv))]
+        packet = base.compress(kv, queries, {"input_ids": ids[None]})
+        decoded = base._restore(packet)
+        features.append(predictor.features(base, decoded))
+        errors.append(value.error(frozen, base.blocks, kv, decoded))
+        del kv, decoded, packet
+    for name in neighbors.PROFILES:
+        torch.manual_seed(307)
+        asset, stats = predictor.fit([neighbors.lift(name, x) for x in features], errors)
+        path = out / (name + ".pt")
+        torch.save(asset, path)
+        record("neighbor_fit", arm=name, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+               size=path.stat().st_size, **stats)
 
 
 def train_value(frozen, model, chunks, params, sink, path, learner):
@@ -182,6 +203,11 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     size = buf.tell()
     (out / "wire.pt").write_bytes(buf.getvalue())
     restored = decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
+    if name in neighbors.PROFILES:
+        assert buf.getvalue() == (out.parent / "band_repack" / "wire.pt").read_bytes()
+        before = decoder._restore(torch.load(out / "wire.pt", weights_only=True))
+        assert all(torch.equal(k, k2) for (k, _), (k2, _) in zip(before, restored, strict=True))
+        record("neighbor_check", arm=name, identical_wire=True, identical_keys=True)
     if name in distill.PROFILES or name in repairs.PROFILES or name in affine.PROFILES:
         before = decoder.decompress((torch.load(out.parent / parent / "wire.pt", weights_only=True), None))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
@@ -294,13 +320,14 @@ def main():
     variant.add_argument("--residual-bands", action="store_true")
     variant.add_argument("--exact-repairs", action="store_true")
     variant.add_argument("--prefix-affine", action="store_true")
+    variant.add_argument("--contextual-values", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
     if args.replicate and not args.value_rans:
         parser.error("--replicate requires --value-rans")
-    repack = args.exact_repairs or args.prefix_affine
+    repack = args.exact_repairs or args.prefix_affine or args.contextual_values
     frozen_predictor = (args.pairing or args.response_maps or args.innovation_fit or args.value_rans
                         or args.prefix_distill or args.conditional_levels or args.residual_bands or repack)
     learner = predictor if args.predict_values or frozen_predictor else None
@@ -349,6 +376,8 @@ def main():
         profiles = ("band_repack", *repairs.PROFILES)
     elif args.prefix_affine:
         profiles = ("band_repack", *affine.PROFILES)
+    elif args.contextual_values:
+        profiles = ("band_repack", *neighbors.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -372,8 +401,14 @@ def main():
 
     def decoder_type(name):
         rate = "calibrated" if name in CALIBRATED_VARIANTS else name
-        build = codec.factory(frozen, rate=rate, reference=sink, value_model=value_model,
+        correction = value_model
+        if name in neighbors.PROFILES:
+            asset = torch.load(out / (name + ".pt"), weights_only=True, map_location="cpu")
+            correction = predictor.load(asset, width=neighbors.width(name))
+        build = codec.factory(frozen, rate=rate, reference=sink, value_model=correction,
                               innovation="band_repack" if repack else None)
+        if name in neighbors.PROFILES:
+            return neighbors.factory(build, name, correction)
         if name in affine.PROFILES:
             return affine.factory(build, name, packet_cap(name))
         if name in repairs.PROFILES:
@@ -450,6 +485,9 @@ def main():
             elif args.prefix_affine:
                 affine.check()
                 record("affine_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+            elif args.contextual_values:
+                neighbors.check()
+                record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.value_rans or args.conditional_levels or args.residual_bands:
                 record("frozen_predictor", size=value_path.stat().st_size, sha256=digest)
             else:
@@ -463,6 +501,13 @@ def main():
     if learner:
         fixed += value_path.stat().st_size
     assert fixed <= 100 * 2**20
+    fixed_per_arm = {}
+    if args.contextual_values:
+        train_neighbors(model, (first, second, third), frozen, decoder_type("band_repack"), params, out)
+        for name in neighbors.PROFILES:
+            fixed_per_arm[name] = fixed - value_path.stat().st_size + (out / (name + ".pt")).stat().st_size
+            assert fixed_per_arm[name] <= 100 * 2**20
+            record("neighbor_assets", arm=name, total=fixed_per_arm[name])
     record("assets", total=fixed, trained=params.stat().st_size, sha256=hashlib.sha256(params.read_bytes()).hexdigest())
     if anchored:
         record("reference", size=reference_size, sha256=hashlib.sha256(reference_path.read_bytes()).hexdigest())
@@ -577,7 +622,7 @@ def main():
         record("unpaired", count=len(results["marginal"]))
         return
     for name, rows in results.items():
-        report(name, rows, fixed)
+        report(name, rows, fixed_per_arm.get(name, fixed))
 
 
 def report(name, rows, fixed):
