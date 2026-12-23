@@ -48,11 +48,61 @@ def importance(blocks, queries):
     return (weights / weights.mean().clamp_min(1e-8)).sqrt().clamp(0.5, 2).half()
 
 
-def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None):
+def _distant(keys, queries):
+    n, width = keys.size(2), queries.size(2)
+    q = queries[0].reshape(8, 4 * width, 128).float() * (128 ** -.5)
+    logits = (q @ keys[0].float().mT).view(8, 4, width, n)
+    gap = torch.arange(n - width, n, device=q.device)[:, None] - torch.arange(n, device=q.device)
+    probs = logits.masked_fill(gap < 0, -torch.inf).softmax(-1)
+    return probs[..., 1:].masked_fill(gap[:, 1:] < 256, 0.).square().sum(-1).mean((1, 2))
+
+
+def _project(scale, basis, heads):
+    energy = (basis * scale.flatten()).square().view(len(basis), -1, 128).sum(-1)
+    total = energy.sum(1)
+    ratio = (energy @ heads) / total.clamp_min(1e-20)
+    return torch.where(total > 0, ratio, 1.).sqrt().clamp(.75, 1.5)
+
+
+def far_weights(kv, queries, blocks, kind, stats):
+    scores = torch.cat([_distant(k, q) for (k, _), q in zip(kv, queries, strict=True)])
+    if not torch.isfinite(scores).all():
+        raise ValueError("nonfinite distant attention")
+    mean = scores.mean()
+    heads = torch.where(mean > 0, .5 + .5 * scores / mean.clamp_min(1e-20), 1.)
+    weights = torch.cat([_project(block[1 + 3 * kind], block[2 + 3 * kind], h)
+                         for block, h in zip(blocks, heads.split(144), strict=True)]).half()
+    stats.update(far_mean=float(mean), far_peak=float(scores.max()), far_min_scale=float(weights.min()),
+                 far_max_scale=float(weights.max()), far_changed=int((weights != 1).sum()))
+    return weights
+
+
+def check_far():
+    keys = torch.zeros(1, 8, 259, 128, device="cuda")
+    q = torch.ones(1, 32, 2, 128, device="cuda")
+    # Only the final query can reach non-sink position one.
+    expected = torch.ones(8, device="cuda") * (.5 / 258 ** 2)
+    torch.testing.assert_close(_distant(keys[:, :, :258], q), expected, atol=1e-10, rtol=1e-5)
+    keys[:, 3, -1] = 100
+    expected += 1 / 259 ** 2
+    expected[3] = .5 / 258 ** 2
+    torch.testing.assert_close(_distant(keys, q), expected, atol=1e-10, rtol=1e-5)
+    assert not _distant(keys[:, :, :257], q).any()
+    basis = torch.zeros(4, 256, device="cuda")
+    basis[0, 0], basis[1, 128], basis[2, 0], basis[2, 128] = 1., 1., 1., 1.
+    scale = torch.ones(256, device="cuda")
+    scale[0] = 2.
+    projected = _project(scale, basis, scale.new_tensor([.5, 3.]))
+    torch.testing.assert_close(projected, scale.new_tensor([.75, 1.5, 1., 1.]))
+
+
+def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None, key_gain=None):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
     weights = importance(blocks, queries) if weighted else x.new_ones(2048, dtype=torch.float16)
+    if key_gain is not None:
+        weights = weights * key_gain
     room = cap * (m + 1) - 168000 - 6 * m - (reserve if reserve is not None else 34 * m) - (m + 3) // 4 + saved
     budget = max(8192 + 16 * m, room - minimum * m * 24)
     packet, delta, restored = entropy.encode(x * weights, budget, levels=levels, banded=bands == "band_joint")
@@ -65,18 +115,26 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
     return k, weights, packet, delta, groups
 
 
-def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None):
+def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None,
+           key_gain=None, value_gain=None):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups = key_packet(codes, blocks, queries, name, saved=saved, reserve=reserve,
-                                                  levels=innovation in ("levels_k", "levels_both"), bands=innovation)
+                                                  levels=innovation in ("levels_k", "levels_both"), bands=innovation,
+                                                  key_gain=key_gain)
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)
+        if value_gain is not None:
+            weights = torch.cat((weights, value_gain))
+            reserve -= value_gain.nbytes
+            v = v * value_gain
         symbols, step, restored = entropy.encode(v, reserve, levels=innovation in ("levels_v", "levels_both"),
                                                  banded=innovation in ("band_v", "band_joint"))
         if innovation == "band_repack":
             symbols = entropy.repack(v, symbols, step)
+        if value_gain is not None:
+            v, restored = residual.flatten(1), restored / value_gain
         before = (v - restored).square().mean()
         if innovation == "centroid34":
             q = (v / step).round()
@@ -96,13 +154,18 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
     return (ids.contiguous().cpu(), (scale.cpu(), weights.cpu(), packet, delta)), groups
 
 
-def decode(ids, extra, books, m):
+def decode(ids, extra, books, m, *, weighted_values=False):
     scale, weights, packet, delta = extra
-    if (weights.shape != (2048,) or weights.dtype != torch.float16
+    if (weights.shape != (3072 if weighted_values else 2048,) or weights.dtype != torch.float16
             or not ((weights >= 0.25) & (weights <= 4)).all()):
         raise ValueError("invalid entropy packet")
+    if weighted_values and not isinstance(ids, dict):
+        raise ValueError("weighted values require an entropy stream")
     if isinstance(ids, dict):
         v = entropy.decode(ids, scale, m, width=1024).view(m, 2, 512)
+        if weighted_values:
+            weights, gain = weights.split((2048, 1024))
+            v.div_(gain.cuda().view(2, 512))
     else:
         if (ids.shape != (m, 32) or ids.dtype != torch.uint8 or scale.shape != (m,) or scale.dtype != torch.float16
                 or not torch.isfinite(scale).all() or not (scale > 0).all()):
