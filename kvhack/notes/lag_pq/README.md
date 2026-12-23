@@ -376,3 +376,9 @@ Use the same map during gradient fitting, rounded checkpoint selection and stand
 [#336](https://github.com/Smallfu666/compress-loop/issues/336) uses `--prefix-subspace` on both rate commands. Before #320, form a matrix of original minus decoded keys after RoPE (`prefix_svd_k`) or values (`prefix_svd_v`). Each interior position has 36,864 coordinates. Exclude position zero and the last 64 positions. Use a seeded randomized SVD with eight oversampling columns and two power iterations. Limit rank to eight and reduce it until the serialized packet fits with room for a full channel correction.
 
 Each right singular vector costs 5,184 bytes for one sign per coordinate and one FP16 mean absolute magnitude per head. Fit the position coefficients to these decoded directions with ridge penalty 0.0001, then quantize to int8 with one FP32 scale per direction. Keep the factors only if they reduce squared error after BF16 rounding. Run the original six-step calibration on that reconstruction. The decoder adds the transmitted factors before applying any channel correction.
+
+## Causal surprisal allocation
+
+[#338](https://github.com/Smallfu666/compress-loop/issues/338) uses `--surprise-allocation` on both rate commands. In a separate encoder pass, predict each prefix token after the first from its preceding context. Rank positions by negative log probability (`surprise_point`) or its mean over the position and up to two neighbors on each side (`surprise_span`). Double the scale in the weighted Haar transform for at most the top sixteenth. Exclude ties at the cutoff. Use #320 for channel fitting.
+
+All permutation entries lie in [0,32766]. If position i is protected, store the bitwise complement of the signed 16-bit permutation entry at slot i. The sign at that slot describes position i, independent of the permutation value. Recover both the flags and original order before building the inverse transform. The decoder uses no model or token likelihoods.
