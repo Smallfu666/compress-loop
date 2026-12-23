@@ -300,3 +300,9 @@ env -u AR_MODEL -u KVH_DATA python -u -m notes.lag_pq.confirm replay
 ```
 
 Each length uses skip 13, one per task, with a new identity evaluation. Capture the first accepted and first fallback packet if present per length. The harness measures the packet and inference before saving the sample. Replay in a new process compares the complete BF16 cache hash. Combine all 39 scores and serialized sizes by sums, then repeat on actual prefix lengths in [4096,16384]. These are public regression items used before in #257.
+
+## Second read at the encoder
+
+[#312](https://github.com/Smallfu666/compress-loop/issues/312) uses `--prefix-reread` on both rate commands. With the original cache as the past, feed positions 1 through n−1 again at positions n through 2n−2. Each second-pass row can attend to the entire original prefix. Keep the first row exactly. Average the remaining original values with the second-pass values in `reread_v`. In `reread_kv`, also rotate the repeated keys back by n−1 positions and average them with the original keys.
+
+The folded cache enters the #301 codec with the original queries. The #309 copy probes still compare against the original model cache. The same decoder applies to both variants. Compare against band_repack and copy_both on all 13 original development pairs. This adapts the motivation of [Re-Reading](https://arxiv.org/abs/2309.06275) and [prompt repetition](https://arxiv.org/abs/2512.14982) to the prefix alone. The actual question and generation remain unchanged.

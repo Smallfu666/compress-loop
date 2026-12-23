@@ -13,14 +13,15 @@ import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
 from notes.lag_pq import (affine, anchor, attention, channel, codec, distill, entropy, feedback, moments, neighbors,
-                          pairing, pq, predictor, probe, projected, rates, recall, repairs, response, separation, side, value)
+                          pairing, pq, predictor, probe, projected, rates, recall, repairs, reread, response, separation,
+                          side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
 
 CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS,
                        *distill.PROFILES, *rates.LEVELS, *rates.BANDS, *repairs.PROFILES, *affine.PROFILES,
-                       *neighbors.PROFILES, *channel.PROFILES)
+                       *neighbors.PROFILES, *channel.PROFILES, *reread.PROFILES)
 
 
 def prefill(model, ids):
@@ -211,6 +212,9 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         before = decoder._restore(torch.load(out / "wire.pt", weights_only=True))
         assert all(torch.equal(k, k2) for (k, _), (k2, _) in zip(before, restored, strict=True))
         record("neighbor_check", arm=name, identical_wire=True, identical_keys=True)
+    if name in reread.PROFILES:
+        assert encoder.last_stats["repeated"] == len(ids) - 1
+        record("second_read", arm=name, **encoder.last_stats)
     if tail_preserved:
         before = decoder.decompress((torch.load(out.parent / parent / "wire.pt", weights_only=True), None))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
@@ -325,13 +329,15 @@ def main():
     variant.add_argument("--prefix-affine", action="store_true")
     variant.add_argument("--contextual-values", action="store_true")
     variant.add_argument("--copy-calibration", action="store_true")
+    variant.add_argument("--prefix-reread", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
     if args.replicate and not args.value_rans:
         parser.error("--replicate requires --value-rans")
-    repack = args.exact_repairs or args.prefix_affine or args.contextual_values or args.copy_calibration
+    repack = (args.exact_repairs or args.prefix_affine or args.contextual_values or args.copy_calibration
+              or args.prefix_reread)
     frozen_predictor = (args.pairing or args.response_maps or args.innovation_fit or args.value_rans
                         or args.prefix_distill or args.conditional_levels or args.residual_bands or repack)
     learner = predictor if args.predict_values or frozen_predictor else None
@@ -384,6 +390,8 @@ def main():
         profiles = ("band_repack", *neighbors.PROFILES)
     elif args.copy_calibration:
         profiles = ("band_repack", *channel.PROFILES)
+    elif args.prefix_reread:
+        profiles = ("band_repack", "copy_both", *reread.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -417,6 +425,8 @@ def main():
             return neighbors.factory(build, name, correction)
         if name in channel.PROFILES:
             return recall.factory(build, name, packet_cap(name))
+        if name in reread.PROFILES:
+            return recall.factory(build, "copy_both", packet_cap(name))
         if name in affine.PROFILES:
             return affine.factory(build, name, packet_cap(name))
         if name in repairs.PROFILES:
@@ -496,9 +506,12 @@ def main():
             elif args.contextual_values:
                 neighbors.check()
                 record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
-            elif args.copy_calibration:
+            elif args.copy_calibration or args.prefix_reread:
                 recall.check()
                 record("recall_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+                if args.prefix_reread:
+                    reread.check(frozen)
+                    record("reread_checks", passed=True)
             elif args.value_rans or args.conditional_levels or args.residual_bands:
                 record("frozen_predictor", size=value_path.stat().st_size, sha256=digest)
             else:
@@ -575,6 +588,9 @@ def main():
             encode = affine.factory(arms["band_repack"], name, packet_cap(name), model)
         elif name in channel.PROFILES:
             encode = recall.factory(arms["band_repack"], name, packet_cap(name), model)
+        elif name in reread.PROFILES:
+            parent = reread.factory(arms["band_repack"], frozen, name, model)
+            encode = recall.factory(parent, "copy_both", packet_cap(name), model)
         elif name in distill.PROFILES:
             parent = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model,
                                    innovation="centroid34")
