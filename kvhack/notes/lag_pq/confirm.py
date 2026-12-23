@@ -48,7 +48,7 @@ class Capture:
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("mode", choices=(*LENGTHS, "replay"))
-    parser.add_argument("--arm", choices=("copy_both", *recall.SHRINK), default="copy_both")
+    parser.add_argument("--arm", choices=("copy_both", *recall.SHRINK, *recall.STABLE), default="copy_both")
     args = parser.parse_args()
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
