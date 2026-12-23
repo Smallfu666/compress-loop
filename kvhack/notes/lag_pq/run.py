@@ -180,9 +180,22 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         else:
             parent, event = "calibrated", "response"
         base = io.BytesIO()
-        torch.save(packet[0], base)
-        assert base.getvalue() == (out.parent / parent / "wire.pt").read_bytes()
-        record(event, arm=name, identical_base=True, **encoder.last_stats)
+        previous = out.parent / parent / "wire.pt"
+        if name == "refill_step":
+            main, (bits, rows, table) = torch.load(previous, weights_only=True)
+            new, (mask, data, levels) = packet[0]
+            original = io.BytesIO()
+            torch.save(main, original)
+            torch.save(new, base)
+            assert original.getvalue() == base.getvalue()
+            assert torch.equal(bits & mask, bits) and torch.equal(table, levels)
+            old, added = ((x[:, None] >> torch.arange(8)) & 1 for x in (bits, mask))
+            assert torch.equal(data[old[added.bool()].bool()], rows)
+            record(event, arm=name, identical_main=True, retained_side=True, **encoder.last_stats)
+        else:
+            torch.save(packet[0], base)
+            assert base.getvalue() == previous.read_bytes()
+            record(event, arm=name, identical_base=True, **encoder.last_stats)
     if name in rates.VALUE_FITS or rates.VALUE_RANS.get(name) == 34:
         control = torch.load(out.parent / "calibrated" / "wire.pt", weights_only=True)
         old = control[0][3][4][1:]
@@ -216,7 +229,9 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         assert encoder.last_stats["repeated"] == len(ids) - 1
         record("second_read", arm=name, **encoder.last_stats)
     if tail_preserved:
-        before = decoder.decompress((torch.load(out.parent / parent / "wire.pt", weights_only=True), None))
+        body = (torch.load(out / "wire.pt", weights_only=True)[0] if name == "refill_step" else
+                torch.load(out.parent / parent / "wire.pt", weights_only=True))
+        before = decoder.decompress((body, None))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
             assert torch.equal(k[:, :, -64:], new_k[:, :, -64:]) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
             if name in distill.PROFILES or name in ("exact_v", "copy_v"):
@@ -334,11 +349,12 @@ def main():
     variant.add_argument("--stable-recall", action="store_true")
     variant.add_argument("--span-coverage", action="store_true")
     variant.add_argument("--recall-path", action="store_true")
+    variant.add_argument("--residual-refill", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
-    stable = args.stable_recall or args.span_coverage or args.recall_path
+    stable = args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -408,6 +424,8 @@ def main():
         profiles = ("band_repack", "stable_full", *recall.COVERAGE)
     elif args.recall_path:
         profiles = ("band_repack", "stable_full", "step_balanced")
+    elif args.residual_refill:
+        profiles = ("band_repack", *recall.PATH)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)

@@ -130,6 +130,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 return probe.apply(self._restore(body), gains)
             return self._restore(packet)
 
+        def _side_wire(self, base, packed, gain, budget):
+            return side.marginal(packed, gain, budget)
+
         def compress(self, kv, queries, info):
             n = kv[0][0].shape[2]
             ids = info["input_ids"][0, 1:]
@@ -192,7 +195,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 if rate in rates.ATTENTION:
                     benefit = attention.scores((kv, approx, queries), self.side, restored, (frozen.rope, cos, sin))
                     gain = attention.blend(gain, benefit, rates.ATTENTION[rate])
-                wire = side.marginal(packed, gain, budget)
+                wire = self._side_wire(base, packed, gain, budget)
                 if rate in predictor.PROFILES:
                     del approx
                     return predictor.encode(frozen, self, value_model, rate, kv, (base, wire))

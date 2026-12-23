@@ -3,13 +3,29 @@ import math
 
 import torch
 
-from notes.lag_pq import channel, distill, response
+from notes.lag_pq import channel, distill, response, side
 
 
 SHRINK = ("copy_min", "copy_kl")
 STABLE = {"stable_full": "copy_both", "stable_min": "copy_min", "stable_kl": "copy_kl"}
 COVERAGE = ("span_pool", "span_cycle")
-PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, "step_balanced")
+PATH = ("step_balanced", "refill_step")
+PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
+
+
+def _refill(base, packed, gain, wire, limit):
+    reserve = torch.zeros(36, 2, 8, 64, dtype=torch.uint8)
+    lo = len(wire[1])
+    hi = gain.numel()
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        trial = side.marginal(packed, gain, gain.numel(), max_groups=mid)
+        if response._size(((base, trial), reserve)) <= limit:
+            wire = trial
+            lo = mid
+        else:
+            hi = mid - 1
+    return wire
 
 
 def _retains(old, full, candidate):
@@ -95,11 +111,18 @@ def _stable_fit(model, decoded, probes, kinds, path):
 
 
 def factory(parent, name, cap, model=None):
-    stable = name in STABLE or name in COVERAGE or name == "step_balanced"
+    stable = name in STABLE or name in COVERAGE or name in PATH
     policy = STABLE.get(name, "copy_both") if stable else name
     kinds = channel.PROFILES["copy_both" if policy in SHRINK else policy]
 
     class Recall(parent):
+        def _side_wire(self, base, packed, gain, budget):
+            wire = super()._side_wire(base, packed, gain, budget)
+            if name == "refill_step" and base[0] >= 193:
+                self.last_stats.update(initial_groups=len(wire[1]))
+                wire = _refill(base, packed, gain, wire, cap * base[0])
+            return wire
+
         @torch.no_grad()
         def compress(self, kv, queries, info):
             body = super().compress(kv, queries, info)
@@ -115,7 +138,7 @@ def factory(parent, name, cap, model=None):
                 return _read(distill._log_probs(model, cache, ids)[0], ids)
 
             fit = [(ids, read(kv, ids)) for ids, _ in spans]
-            path = [] if name == "step_balanced" else None
+            path = [] if name in PATH else None
             if stable:
                 self.last_stats.update(views=views)
                 code = _stable_fit(model, decoded, fit if name == "span_cycle" else fit[:1], kinds, path)
@@ -166,6 +189,15 @@ def factory(parent, name, cap, model=None):
 
 def check():
     channel.check()
+    packed = torch.zeros(32, 96, dtype=torch.uint8), torch.zeros(4, 384, dtype=torch.float16)
+    gain = torch.ones(32, 4)
+    wire = side.marginal(packed, gain, 32)
+    reserve = torch.zeros(36, 2, 8, 64, dtype=torch.uint8)
+    limit = response._size(((33, wire), reserve))
+    assert _refill(33, packed, gain, wire, limit - 1) is wire
+    expanded = _refill(33, packed, gain, wire, limit + 1024)
+    assert len(expanded[1]) > len(wire[1]) and response._size(((33, expanded), reserve)) <= limit + 1024
+    assert torch.equal(wire[0] & expanded[0], wire[0])
     assert _checkpoint(2., 4., [(1., 3.), (1., 2.), (1., 2.), (2., 0.)]) == 1
     assert _checkpoint(0., 4., [(0., 1.)]) is None
     assert _checkpoint(3., 3., [(1., 3.), (3., 1.)]) is None

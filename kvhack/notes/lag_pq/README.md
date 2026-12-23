@@ -328,3 +328,9 @@ The folded cache enters the #301 codec with the original queries. The #309 copy 
 ## Selecting a rounded step
 
 [#320](https://github.com/Smallfu666/compress-loop/issues/320) uses `--recall-path` for encoding and replay. Keep the deterministic `stable_full` trajectory on the original start spans. At each of six steps, round the offsets and measure both copy losses. For `step_balanced`, discard steps failing to reduce either loss strictly. Minimize the larger of the two fractions of original loss remaining, breaking ties toward earlier steps. A zero initial loss on either split precludes strict improvement. If no step qualifies, send only the base reconstruction. The packet contains at most one correction.
+
+## Spending unused bytes on projected residuals
+
+[#322](https://github.com/Smallfu666/compress-loop/issues/322) uses `--residual-refill` for encoding and replay. The main streams are repacked after the original marginal allocation is set. In `refill_step`, extend the stable ranking of positive gains with extra 24-byte groups. Binary search the group limit using serialized bytes including the side mask, table and a full four-bit joint correction. Keep the original allocation if no expansion fits.
+
+Run the #320 checkpoint selection on the expanded reconstruction. The diagnostic checks the serialized main stream and the old groups inside the expanded mask. The added groups can change the decoded tail before fitting. The correction itself still preserves its input tail. No additional decoder fields are required.
