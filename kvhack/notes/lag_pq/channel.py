@@ -3,15 +3,30 @@ import torch
 
 PROFILES = {"copy_v": (1,), "copy_k": (0,), "copy_both": (0, 1)}
 STEP = .02
+ROTARY = {"rotary_all": 64, "rotary_fast": 32}
 
 
-def transform(decoded, offsets, kinds):
+def _rotary(values, delta, width):
+    # Qwen3 pairs the two channel halves, with higher frequencies first.
+    x, y = values.chunk(2, -1)
+    a, b = delta.chunk(2, -1)
+    real = (1 + a[..., :width]) * x[..., :width] - b[..., :width] * y[..., :width]
+    imag = (1 + a[..., :width]) * y[..., :width] + b[..., :width] * x[..., :width]
+    if width == 64:
+        return torch.cat((real, imag), -1)
+    return torch.cat((real, x[..., width:] * (1 + a[..., width:]),
+                      imag, y[..., width:] * (1 + b[..., width:])), -1)
+
+
+def transform(decoded, offsets, kinds, rotary=0):
     result = []
     for i, pair in enumerate(decoded):
         layer = list(pair)
         for j, kind in enumerate(kinds):
             x = pair[kind]
-            y = x[:, :, 1:-64].float() * (1 + offsets[i, j, :, None, :])
+            values = x[:, :, 1:-64].float()
+            delta = offsets[i, j, :, None, :]
+            y = _rotary(values, delta, rotary) if kind == 0 and rotary else values * (1 + delta)
             layer[kind] = torch.cat((x[:, :, :1], y.to(x.dtype), x[:, :, -64:]), 2)
         result.append(tuple(layer))
     return result
@@ -27,7 +42,7 @@ def offsets(code):
     return q * STEP
 
 
-def apply(decoded, code, kinds):
+def apply(decoded, code, kinds, rotary=0):
     if code is None:
         return decoded
     x = decoded[0][0]
@@ -36,7 +51,34 @@ def apply(decoded, code, kinds):
             or code.shape != (len(decoded), len(kinds), 8, 64)
             or ((code & 15) == 15).any() or (code >> 4 == 15).any()):
         raise ValueError("invalid channel calibration")
-    return transform(decoded, offsets(code.to(x.device)), kinds)
+    return transform(decoded, offsets(code.to(x.device)), kinds, rotary)
+
+
+@torch.enable_grad()
+def check_rotary():
+    x = torch.ones(1, 8, 193, 128, device="cuda")
+    x[..., 64:] = 2
+    keys = [(x, x)]
+    kinds = PROFILES["copy_both"]
+    for width in ROTARY.values():
+        delta = x.new_zeros(1, 2, 8, 128)
+        assert torch.equal(apply(keys, pack(delta), kinds, width)[0][0], x)
+        delta[0, 0, :, 64:] = .1
+        delta = offsets(pack(delta).cuda())
+        trial, value = transform(keys, delta.requires_grad_(), kinds, width)[0]
+        restored, _ = apply(keys, pack(delta), kinds, width)[0]
+        assert torch.equal(trial, restored) and torch.equal(value, x)
+        assert torch.equal(trial[:, :, :1], x[:, :, :1]) and torch.equal(trial[:, :, -64:], x[:, :, -64:])
+        u, v = trial[:, :, 1:-64].chunk(2, -1)
+        assert (u[..., :width] == .8).all() and (v[..., :width] == 2.1).all()
+        assert (u[..., width:] == 1).all() and (v[..., width:] == 2.2).all()
+        rotated = torch.cat((-x[..., 64:], x[..., :64]), -1)
+        r, s = _rotary(rotated[:, :, 1:-64], delta[0, 0, :, None], width).chunk(2, -1)
+        assert torch.equal(r[..., :width], -v[..., :width]) and torch.equal(s[..., :width], u[..., :width])
+        grad, = torch.autograd.grad(trial.sum(), delta)
+        a, b = grad[0, 0].chunk(2, -1)
+        assert (a[..., :width] == 384).all() and (b[..., :width] == -128).all()
+        assert (a[..., width:] == 128).all() and (b[..., width:] == 256).all()
 
 
 @torch.enable_grad()

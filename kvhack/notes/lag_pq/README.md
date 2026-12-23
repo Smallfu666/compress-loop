@@ -358,3 +358,9 @@ Average the scores over the current position and up to four neighbors on each si
 [#330](https://github.com/Smallfu666/compress-loop/issues/330) uses `--second-view` on both rate commands. After #320 selects a rounded correction, `refine_mid` takes the middle eight tokens of each bin and `refine_end` takes the last eight. Skip refinement if any bin has fewer than 24 tokens. Take one signed step of 0.02 on the even bins, then measure both even and odd bins after quantization. Keep the step only when both losses decrease and each original split retains at least half its improvement. Only one correction is sent, with the same packet size and decoder as #320.
 
 Require a changed correction, packet ratio above 600× and P above 95 on the 13 development pairs before checking the unchanged profile on 39 separate public pairs.
+
+## RoPE pair gains
+
+[#332](https://github.com/Smallfu666/compress-loop/issues/332) uses `--rotary-gain` with both rate commands. Independent scaling of the two coordinates in a key pair generally depends on absolute rotation. Instead, interpret the two offsets as a complex gain and map (x, y) to ((1+a)x − by, bx + (1+a)y). This commutes with every rotation in the pair. Qwen3 pairs channel i with i+64. Use all 64 pairs for `rotary_all` or the fastest 32 for `rotary_fast`. Keep independent gains for slower pairs in the latter and for all values.
+
+Use the same map during gradient fitting, rounded checkpoint selection and standalone replay. The #320 four-bit format and two copy losses stay fixed. Both endpoints must select the same profile. [CommVQ](https://arxiv.org/abs/2506.18879) and [PolarQuant](https://arxiv.org/abs/2502.00527) motivate the choice of coordinates.

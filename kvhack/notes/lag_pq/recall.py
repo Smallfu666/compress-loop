@@ -13,7 +13,7 @@ COVERAGE = ("span_pool", "span_cycle")
 ROOT = {"root_step": math.sqrt(2), "detail_step": 1 / math.sqrt(2)}
 INFORMATION = ("rare_step", "transition_step")
 SECOND = {"refine_mid": 1, "refine_end": 2}
-PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND)
+PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -86,7 +86,7 @@ def _checkpoint(a, b, path):
     return min(eligible, key=lambda i: max(path[i][0] / a, path[i][1] / b), default=None)
 
 
-def _fit(model, decoded, probes, kinds, path=None, start=None):
+def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -97,7 +97,7 @@ def _fit(model, decoded, probes, kinds, path=None, start=None):
     for i, step in enumerate(steps):
         ids, teacher = probes[i % len(probes)]
         with torch.enable_grad():
-            trial = channel.transform(decoded, offsets, kinds)
+            trial = channel.transform(decoded, offsets, kinds, rotary)
             logits, _ = distill._log_probs(model, trial, ids, track_cache=True)
             loss = _loss(teacher, _read(logits, ids))
             grad, = torch.autograd.grad(loss, offsets)
@@ -110,12 +110,12 @@ def _fit(model, decoded, probes, kinds, path=None, start=None):
     return channel.pack(offsets) if path is None else path[-1]
 
 
-def _stable_fit(model, decoded, probes, kinds, path, start=None):
+def _stable_fit(model, decoded, probes, kinds, path, start=None, rotary=0):
     enabled = torch.are_deterministic_algorithms_enabled()
     warn = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
         torch.use_deterministic_algorithms(True)
-        return _fit(model, decoded, probes, kinds, path, start)
+        return _fit(model, decoded, probes, kinds, path, start, rotary)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn)
 
@@ -124,6 +124,7 @@ def factory(parent, name, cap, model=None):
     stable = name in STABLE or name in COVERAGE or name in PATH
     policy = STABLE.get(name, "copy_both") if stable else name
     kinds = channel.PROFILES["copy_both" if policy in SHRINK else policy]
+    rotary = channel.ROTARY.get(name, 0)
 
     class Recall(parent):
         root_weight = ROOT.get(name, 1.)
@@ -154,14 +155,15 @@ def factory(parent, name, cap, model=None):
             path = [] if name in PATH else None
             if stable:
                 self.last_stats.update(views=views)
-                code = _stable_fit(model, decoded, fit if name == "span_cycle" else fit[:1], kinds, path)
+                probes = fit if name == "span_cycle" else fit[:1]
+                code = _stable_fit(model, decoded, probes, kinds, path, rotary=rotary)
                 self.last_stats.update(full_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             else:
                 code = _fit(model, decoded, fit, kinds)
             if response._size((body, code)) > cap * n:
                 self.last_stats.update(over_budget=True)
                 return body, None
-            trial = channel.apply(decoded, code, kinds)
+            trial = channel.apply(decoded, code, kinds, rotary)
             held = [(ids, read(kv, ids)) for _, ids in spans]
 
             def mean_loss(cache, probes):
@@ -175,7 +177,7 @@ def factory(parent, name, cap, model=None):
             if not all(map(math.isfinite, (a, b, c, d))):
                 raise ValueError("nonfinite recall loss")
             if path is not None:
-                scores = [losses(channel.apply(decoded, q, kinds)) for q in path[:-1]] + [(c, d)]
+                scores = [losses(channel.apply(decoded, q, kinds, rotary)) for q in path[:-1]] + [(c, d)]
                 index = _checkpoint(a, b, scores)
                 self.last_stats.update(path_losses=scores, chosen_step=None if index is None else index + 1)
                 if index is not None:
@@ -234,7 +236,7 @@ def factory(parent, name, cap, model=None):
                 cache = channel.apply(super().decompress(body), code, kinds)
                 return radial.apply(cache, factors, radial.PROFILES[name])
             body, code = packet
-            return channel.apply(super().decompress(body), code, kinds)
+            return channel.apply(super().decompress(body), code, kinds, rotary)
 
     return Recall
 
