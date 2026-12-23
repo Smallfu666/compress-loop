@@ -22,6 +22,7 @@ for profile in INDEPENDENT:
 CORRECTIONS = ("regression", "energy", "probe", "combined")
 PROBES = ("probe", "combined")
 VALUE_FITS = ("row_refit", "pq_seed", "matched", "matched_refit")
+VALUE_RANS = {"v18": 18, "v34": 34, "v50": 50, "centroid34": 34}
 
 
 def synthesis_weights(x, restored, weights, name):
@@ -45,12 +46,12 @@ def importance(blocks, queries):
     return (weights / weights.mean().clamp_min(1e-8)).sqrt().clamp(0.5, 2).half()
 
 
-def key_packet(codes, blocks, queries, name, *, saved):
+def key_packet(codes, blocks, queries, name, *, saved, reserve=None):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
     weights = importance(blocks, queries) if weighted else x.new_ones(2048, dtype=torch.float16)
-    room = cap * (m + 1) - 168000 - 40 * m - (m + 3) // 4 + saved
+    room = cap * (m + 1) - 168000 - 6 * m - (reserve if reserve is not None else 34 * m) - (m + 3) // 4 + saved
     budget = max(8192 + 16 * m, room - minimum * m * 24)
     packet, delta, restored = entropy.encode(x * weights, budget)
     if name in ("regression", "energy", "combined"):
@@ -60,21 +61,39 @@ def key_packet(codes, blocks, queries, name, *, saved):
     return k, weights, packet, delta, groups
 
 
-def encode(codes, blocks, queries, books, name, *, saved=0, refit=False, stats=None):
-    k, weights, packet, delta, groups = key_packet(codes, blocks, queries, name, saved=saved)
-    ids, scale, _ = pq._values(pq._innovations(codes, k), books[2], refit=refit, stats=stats)
+def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None):
+    reserve = max(8192, VALUE_RANS[innovation] * len(codes[0][0])) if innovation in VALUE_RANS else None
+    k, weights, packet, delta, groups = key_packet(codes, blocks, queries, name, saved=saved, reserve=reserve)
+    residual = pq._innovations(codes, k)
+    if reserve is not None:
+        v = residual.flatten(1)
+        symbols, step, restored = entropy.encode(v, reserve)
+        before = (v - restored).square().mean()
+        if innovation == "centroid34":
+            q = (v / step).round()
+            fitted = float((q * v).sum() / q.square().sum().clamp_min(1))
+            if fitted > 0 and (v - q * fitted).square().mean() < before:
+                step, restored = fitted, q * fitted
+        if stats is not None:
+            stats.update(v_reserved=reserve, v_paid=entropy.size(symbols), k_paid=entropy.size(packet),
+                         v_error_before=float(before), v_error_after=float((v - restored).square().mean()))
+        return (symbols, (step, weights.cpu(), packet, delta)), groups
+    refit = innovation in ("row_refit", "matched_refit")
+    ids, scale, _ = pq._values(residual, books[2], refit=refit, stats=stats)
     return (ids.contiguous().cpu(), (scale.cpu(), weights.cpu(), packet, delta)), groups
 
 
-def decode(ids, extra, books):
+def decode(ids, extra, books, m):
     scale, weights, packet, delta = extra
-    m = len(ids)
-    if (ids.shape != (m, 32) or ids.dtype != torch.uint8
-            or weights.shape != (2048,) or weights.dtype != torch.float16
-            or scale.shape != (m,) or scale.dtype != torch.float16
-            or not ((weights >= 0.25) & (weights <= 4)).all()
-            or not torch.isfinite(scale).all() or not (scale > 0).all()):
+    if (weights.shape != (2048,) or weights.dtype != torch.float16
+            or not ((weights >= 0.25) & (weights <= 4)).all()):
         raise ValueError("invalid entropy packet")
+    if isinstance(ids, dict):
+        v = entropy.decode(ids, scale, m, width=1024).view(m, 2, 512)
+    else:
+        if (ids.shape != (m, 32) or ids.dtype != torch.uint8 or scale.shape != (m,) or scale.dtype != torch.float16
+                or not torch.isfinite(scale).all() or not (scale > 0).all()):
+            raise ValueError("invalid V product codes")
+        v = pq._lookup(ids.cuda(), books[2].cuda().float()) * scale.cuda().float()[:, None, None]
     k = entropy.decode(packet, delta, m) / weights.cuda()
-    v = pq._lookup(ids.cuda(), books[2].cuda().float()) * scale.cuda().float()[:, None, None]
     return torch.cat((k.view(m, 2, 1024), v), 2).flatten(1)

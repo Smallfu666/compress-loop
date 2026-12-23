@@ -48,7 +48,8 @@ def center(codes, h, plan):
 
 def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None, float_side=False,
             value_model=None, layout_mode=None, innovation=None):
-    if innovation is not None and (rate != "calibrated" or innovation not in ("calibrated", *rates.VALUE_FITS)):
+    if innovation is not None and (rate != "calibrated" or
+                                   innovation not in ("calibrated", *rates.VALUE_FITS, *rates.VALUE_RANS)):
         raise ValueError("invalid V innovation profile")
     if layout_mode is not None and (rate != "calibrated" or layout_mode not in pairing.PROFILES):
         raise ValueError("pairing requires the calibrated decoder")
@@ -75,11 +76,11 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         def symbols(self, archive):
             n, _, _, (keys, order, sizes, ids, scales) = archive
             if not (2 <= n <= 32768 and keys.shape == (n - 1,) and keys.dtype == torch.int16
-                    and len(order) == len(keys) == len(ids)):
+                    and len(order) == len(keys) and (rate or len(ids) == len(keys))):
                 raise ValueError("invalid lag packet")
             _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
             if rate:
-                z = rates.decode(ids, scales, self.books)
+                z = rates.decode(ids, scales, self.books, n - 1)
             elif fp32:
                 if ids.shape != (n - 1, 3072) or ids.dtype != torch.float32 or scales is not None:
                     raise ValueError("invalid FP32 control")
@@ -152,7 +153,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             if rate:
                 saved = sink.numel() * sink.element_size() - first_bytes
                 data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
-                                            refit=innovation in ("row_refit", "matched_refit"),
+                                            innovation=innovation,
                                             stats=self.last_stats if innovation else None)
             elif fp32:
                 values = [part for k, v, cross in codes

@@ -18,6 +18,8 @@ from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
 
+CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS)
+
 
 def prefill(model, ids):
     harness.ST.update(mode="prefill", W=64, queries={})
@@ -146,12 +148,16 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         torch.save(packet[0], base)
         assert base.getvalue() == (out.parent / "calibrated" / "wire.pt").read_bytes()
         record("response", arm=name, identical_base=True, **encoder.last_stats)
-    if name in rates.VALUE_FITS:
+    if name in rates.VALUE_FITS or rates.VALUE_RANS.get(name) == 34:
         control = torch.load(out.parent / "calibrated" / "wire.pt", weights_only=True)
         old = control[0][3][4][1:]
         new = packet[0][3][4][1:]
         torch.testing.assert_close(old, new, atol=0, rtol=0)
         record("innovation", arm=name, identical_keys=True, **encoder.last_stats)
+    if name == "centroid34":
+        baseline = torch.load(out.parent / "v34" / "wire.pt", weights_only=True)
+        torch.testing.assert_close(packet[0][3][3], baseline[0][3][3], atol=0, rtol=0)
+        record("value_symbols", identical=True)
     torch.save(packet, buf)
     del packet
     size = buf.tell()
@@ -178,7 +184,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
 def packet_cap(name):
     if name in rates.CORRECTIONS:
         return 245
-    if name in (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS):
+    if name in CALIBRATED_VARIANTS:
         return rates.PROFILES["calibrated"][0]
     return 240 if name == "pq" else rates.PROFILES[name][0]
 
@@ -251,10 +257,11 @@ def main():
     variant.add_argument("--pairing", action="store_true")
     variant.add_argument("--response-maps", action="store_true")
     variant.add_argument("--innovation-fit", action="store_true")
+    variant.add_argument("--value-rans", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    frozen_predictor = args.pairing or args.response_maps or args.innovation_fit
+    frozen_predictor = args.pairing or args.response_maps or args.innovation_fit or args.value_rans
     learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
         learner = projected if args.projected else value
@@ -289,6 +296,8 @@ def main():
         profiles = ("anchor", "calibrated", *response.PROFILES)
     elif args.innovation_fit:
         profiles = ("anchor", "calibrated", *rates.VALUE_FITS)
+    elif args.value_rans:
+        profiles = ("anchor", "calibrated", *rates.VALUE_RANS)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -311,7 +320,7 @@ def main():
         return params
 
     def decoder_type(name):
-        rate = "calibrated" if name in (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS) else name
+        rate = "calibrated" if name in CALIBRATED_VARIANTS else name
         build = codec.factory(frozen, rate=rate, reference=sink, value_model=value_model)
         return response.factory(frozen, build, name, packet_cap(name)) if name in response.PROFILES else build
 
@@ -369,6 +378,8 @@ def main():
                 pq.check_refit()
                 train_books(frozen, model, third, params, sink, out / "books")
                 record("innovation_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+            elif args.value_rans:
+                record("frozen_predictor", size=value_path.stat().st_size, sha256=digest)
             else:
                 train_value(frozen, model, (first, second, third), params, sink, value_path, learner)
             asset = torch.load(value_path, weights_only=True, map_location="cpu")
@@ -386,6 +397,8 @@ def main():
     arms = {"pq": make}
     if args.rates:
         entropy.check()
+        if args.value_rans:
+            record("entropy_checks", passed=True)
         if args.marginal or measure_output:
             check_marginal(frozen.Frozen.unpack)
         if measure_output:
@@ -427,7 +440,7 @@ def main():
         encode = build
         if name in pairing.PROFILES:
             encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, layout_mode=name)
-        elif args.innovation_fit and name != "anchor":
+        elif (args.innovation_fit or args.value_rans) and name != "anchor":
             encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, innovation=name)
         path = parameters(name)
         pairs[name] = encode(torch.load(path, weights_only=True)), build(torch.load(path, weights_only=True))
