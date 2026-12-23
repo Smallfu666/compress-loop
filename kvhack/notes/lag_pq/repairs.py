@@ -113,10 +113,11 @@ def check():
             assert torch.equal(got[1][i], src[i] if i in kinds else original[i])
     ids, rows = code
     assert _select([src], [original], [q], (0, 1), None, response._size((None, None)))[1] is None
-    for bad in ((ids * 0, rows), (ids + 96, rows), (ids, rows.half()), (ids, rows[:, 1:]),
-                (ids, torch.full_like(rows, torch.nan)), (ids, rows)):
+    for kinds, bad in (((0, 1), (ids * 0, rows)), ((0, 1), (ids + 96, rows)),
+                       ((0, 1), (ids, rows.half())), ((0, 1), (ids, rows[:, 1:])),
+                       ((0, 1), (ids, torch.full_like(rows, torch.nan))), ((0,), (ids, rows))):
         try:
-            apply(decoded, bad, (0,))
+            apply(decoded, bad, kinds)
         except ValueError:
             continue
         raise AssertionError("accepted invalid repair")
