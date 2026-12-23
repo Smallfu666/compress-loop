@@ -281,3 +281,11 @@ Send FP16 gains and, for the second arm, a signed int8 shift with one FP32 scale
 * `interactions` instead appends elementwise products of the corresponding current and neighboring features after standardizing them within each prefix.
 
 The future neighbor lies inside the received prefix. Missing rows contribute zero, and no position crosses a training window boundary. Save one predictor per variant in the diagnostic directory. Only its own predictor counts toward each variant's fixed size. Check byte-identical diagnostic packets and unchanged keys, then measure paired performance on the original 13 items.
+
+## Calibrating channels with repeated spans
+
+[#309](https://github.com/Smallfu666/compress-loop/issues/309) uses `--copy-calibration` on both rate commands. Preserve the #301 packet. Exclude the first and final 64 positions from the correction. Split the remaining positions into 16 equal bins and take the first eight tokens of each bin. Concatenate even bins for fitting and odd bins for checking. The model reads each sequence after the cache ending 64 positions before the end of the prefix. Both sequences repeat material in that cache.
+
+For the last four tokens of each span, compute the log probability of the next observed token with the original and reconstructed caches. Minimize the mean squared positive part of the original minus reconstructed log probability. Starting at identity, take six signed gradient steps of 0.04, 0.03, 0.025, 0.02, 0.015 and 0.01. Each layer, head and channel has its own gain shared across positions. Compare values only (`copy_v`), keys only (`copy_k`) and both (`copy_both`).
+
+Round offsets to multiples of 0.02 with four bits per channel. Send the correction only if the serialized packet fits and both losses fall strictly after rounding. Prefixes shorter than 193 tokens skip calibration. Checking spans participate in selection, so reduced loss on them does not establish performance on future questions. Replay uses only the packet and fixed parameters.
