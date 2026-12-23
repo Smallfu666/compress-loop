@@ -12,7 +12,8 @@ STABLE = {"stable_full": "copy_both", "stable_min": "copy_min", "stable_kl": "co
 COVERAGE = ("span_pool", "span_cycle")
 ROOT = {"root_step": math.sqrt(2), "detail_step": 1 / math.sqrt(2)}
 INFORMATION = ("rare_step", "transition_step")
-PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION)
+SECOND = {"refine_mid": 1, "refine_end": 2}
+PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -85,9 +86,15 @@ def _checkpoint(a, b, path):
     return min(eligible, key=lambda i: max(path[i][0] / a, path[i][1] / b), default=None)
 
 
-def _fit(model, decoded, probes, kinds, path=None):
-    offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=probes[0][0].device, requires_grad=True)
-    for i, step in enumerate((.04, .03, .025, .02, .015, .01)):
+def _fit(model, decoded, probes, kinds, path=None, start=None):
+    device = probes[0][0].device
+    if start is None:
+        offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
+        steps = (.04, .03, .025, .02, .015, .01)
+    else:
+        offsets = channel.offsets(start.to(device)).requires_grad_()
+        steps = (channel.STEP,)
+    for i, step in enumerate(steps):
         ids, teacher = probes[i % len(probes)]
         with torch.enable_grad():
             trial = channel.transform(decoded, offsets, kinds)
@@ -103,12 +110,12 @@ def _fit(model, decoded, probes, kinds, path=None):
     return channel.pack(offsets) if path is None else path[-1]
 
 
-def _stable_fit(model, decoded, probes, kinds, path):
+def _stable_fit(model, decoded, probes, kinds, path, start=None):
     enabled = torch.are_deterministic_algorithms_enabled()
     warn = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
         torch.use_deterministic_algorithms(True)
-        return _fit(model, decoded, probes, kinds, path)
+        return _fit(model, decoded, probes, kinds, path, start)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn)
 
@@ -182,6 +189,23 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(scale=scale)
                 assert response._size((body, code)) <= cap * n
             self.last_stats.update(accepted=accept, fit=True, old_fit=a, old_check=b, new_fit=c, new_check=d)
+            if accept and name in SECOND and n - 65 >= 16 * 24:
+                extra = [(ids, read(kv, ids)) for ids in _probes(info["input_ids"], SECOND[name])]
+                proposal = _stable_fit(model, decoded, extra[:1], kinds, None, start=code)
+                prior = channel.apply(decoded, code, kinds)
+                updated = channel.apply(decoded, proposal, kinds)
+                before = [mean_loss(prior, [p]) for p in extra]
+                after = [mean_loss(updated, [p]) for p in extra]
+                primary = losses(updated)
+                if not all(map(math.isfinite, (*before, *after, *primary))):
+                    raise ValueError("nonfinite refinement loss")
+                take = (after[0] < before[0] and after[1] < before[1]
+                        and _retains((a, b), (c, d), primary))
+                self.last_stats.update(refined=take, extra_before=before, extra_after=after, primary_trial=primary,
+                                       initial_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
+                if take:
+                    assert response._size((body, proposal)) == response._size((body, code))
+                    code = proposal
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             if accept and name in radial.PROFILES:

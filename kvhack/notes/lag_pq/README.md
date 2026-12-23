@@ -352,3 +352,9 @@ Reconstruct the actual gains, clip and apply them to the interior in BF16. Only 
 [#328](https://github.com/Smallfu666/compress-loop/issues/328) uses `--local-information` on both rate commands. `rare_step` scores each stored label by the negative log of its frequency. `transition_step` instead uses the negative log of its conditional frequency after the previous label. Its first score is zero. Both use only the transmitted low 16 bits, so colliding labels share counts.
 
 Average the scores over the current position and up to four neighbors on each side. Round the mean to ten decimal places to group numerical ties. Select up to one eighth of positions, excluding ties with the first position outside that budget. Double their lag residuals before the weighted Haar transform from #251. Recompute the same weights during decoding and undo them after the inverse transform. This needs no priority bitmap. Both profiles use the #320 checkpoint policy.
+
+## Second prefix view
+
+[#330](https://github.com/Smallfu666/compress-loop/issues/330) uses `--second-view` on both rate commands. After #320 selects a rounded correction, `refine_mid` takes the middle eight tokens of each bin and `refine_end` takes the last eight. Skip refinement if any bin has fewer than 24 tokens. Take one signed step of 0.02 on the even bins, then measure both even and odd bins after quantization. Keep the step only when both losses decrease and each original split retains at least half its improvement. Only one correction is sent, with the same packet size and decoder as #320.
+
+Require a changed correction, packet ratio above 600× and P above 95 on the 13 development pairs before checking the unchanged profile on 39 separate public pairs.
