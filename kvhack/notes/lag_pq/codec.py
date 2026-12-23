@@ -68,6 +68,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         raise ValueError("expected mixed K or V quantization")
 
     class Codec(frozen.Frozen):
+        root_weight = 1.
+
         def __init__(self, params):
             super().__init__(None, None)
             self.embedding, self.regression, self.books = params
@@ -79,7 +81,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             if not (2 <= n <= 32768 and keys.shape == (n - 1,) and keys.dtype == torch.int16
                     and len(order) == len(keys) and (rate or len(ids) == len(keys))):
                 raise ValueError("invalid lag packet")
-            _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+            roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
             if rate:
                 z = rates.decode(ids, scales, self.books, n - 1)
             elif fp32:
@@ -90,6 +92,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 z = pq.decode_mixed(ids, scales, self.books, only)
             else:
                 z = pq.decode(ids, scales, self.books)
+            if self.root_weight != 1.:
+                z[roots] /= self.root_weight
             _rotate(z, reversed(plan))
             h = design(keys, self.embedding) @ self.regression.cuda().float()
             # Base adds K @ pred in the full V space. Undo its projected
@@ -153,6 +157,11 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             self.last_stats = {"first_bytes": first_bytes, "edits": 0, "extra_bytes": 0}
             if rate == "calibrated":
                 self.last_stats.update(pairing.energy(codes, roots, plan))
+            if self.root_weight != 1.:
+                for k, v, _ in codes:
+                    k[roots] *= self.root_weight
+                    v[roots] *= self.root_weight
+                self.last_stats.update(root_weight=self.root_weight, roots=len(roots))
             budget = None
             if rate:
                 saved = sink.numel() * sink.element_size() - first_bytes

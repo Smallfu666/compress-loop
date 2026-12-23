@@ -4,12 +4,14 @@ import math
 import torch
 
 from notes.lag_pq import channel, distill, response, side
+from solutions.latent_residual import _rotate, _tree
 
 
 SHRINK = ("copy_min", "copy_kl")
 STABLE = {"stable_full": "copy_both", "stable_min": "copy_min", "stable_kl": "copy_kl"}
 COVERAGE = ("span_pool", "span_cycle")
-PATH = ("step_balanced", "refill_step")
+ROOT = {"root_step": math.sqrt(2), "detail_step": 1 / math.sqrt(2)}
+PATH = ("step_balanced", "refill_step", *ROOT)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -116,6 +118,8 @@ def factory(parent, name, cap, model=None):
     kinds = channel.PROFILES["copy_both" if policy in SHRINK else policy]
 
     class Recall(parent):
+        root_weight = ROOT.get(name, 1.)
+
         def _side_wire(self, base, packed, gain, budget):
             wire = super()._side_wire(base, packed, gain, budget)
             if name == "refill_step" and base[0] >= 193:
@@ -189,6 +193,17 @@ def factory(parent, name, cap, model=None):
 
 def check():
     channel.check()
+    roots, plan = _tree([1, 2, 0, 3], [3, 1], "cuda")
+    x = torch.arange(16, dtype=torch.float32, device="cuda").reshape(4, 4)
+    for weight in ROOT.values():
+        z = x.clone()
+        _rotate(z, plan)
+        z[roots] *= weight
+        z[:, 2:] -= z[:, :2] * .5
+        z[roots] /= weight
+        _rotate(z, reversed(plan))
+        z[:, 2:] += z[:, :2] * .5
+        torch.testing.assert_close(z, x, atol=1e-5, rtol=1e-5)
     packed = torch.zeros(32, 96, dtype=torch.uint8), torch.zeros(4, 384, dtype=torch.float16)
     gain = torch.ones(32, 4)
     wire = side.marginal(packed, gain, 32)

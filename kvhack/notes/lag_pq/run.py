@@ -181,7 +181,18 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent, event = "calibrated", "response"
         base = io.BytesIO()
         previous = out.parent / parent / "wire.pt"
-        if name == "refill_step":
+        if name in recall.ROOT:
+            main, _ = torch.load(previous, weights_only=True)
+            new = packet[0][0]
+            assert new[:2] == main[:2] and torch.equal(new[2], main[2])
+            for old, current in zip(main[3][:3], new[3][:3], strict=True):
+                assert torch.equal(old, current)
+            original = io.BytesIO()
+            torch.save(main, original)
+            torch.save(new, base)
+            assert original.getvalue() != base.getvalue()
+            record(event, arm=name, identical_layout=True, changed_main=True, **encoder.last_stats)
+        elif name == "refill_step":
             main, (bits, rows, table) = torch.load(previous, weights_only=True)
             new, (mask, data, levels) = packet[0]
             original = io.BytesIO()
@@ -229,7 +240,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         assert encoder.last_stats["repeated"] == len(ids) - 1
         record("second_read", arm=name, **encoder.last_stats)
     if tail_preserved:
-        body = (torch.load(out / "wire.pt", weights_only=True)[0] if name == "refill_step" else
+        body = (torch.load(out / "wire.pt", weights_only=True)[0] if name in ("refill_step", *recall.ROOT) else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         before = decoder.decompress((body, None))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
@@ -350,11 +361,12 @@ def main():
     variant.add_argument("--span-coverage", action="store_true")
     variant.add_argument("--recall-path", action="store_true")
     variant.add_argument("--residual-refill", action="store_true")
+    variant.add_argument("--haar-precision", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
-    stable = args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
+    stable = args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill or args.haar_precision
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -425,7 +437,9 @@ def main():
     elif args.recall_path:
         profiles = ("band_repack", "stable_full", "step_balanced")
     elif args.residual_refill:
-        profiles = ("band_repack", *recall.PATH)
+        profiles = ("band_repack", "step_balanced", "refill_step")
+    elif args.haar_precision:
+        profiles = ("band_repack", "step_balanced", *recall.ROOT)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -647,6 +661,8 @@ def main():
     harness.check_hooks(model)
     if args.diagnostic_only:
         return
+    if args.haar_precision:
+        del pairs["band_repack"]
     if args.separate:
         separation.check()
         build = codec.factory(frozen, fp32=True, full_side=True, float_side=True)

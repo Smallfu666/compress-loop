@@ -334,3 +334,9 @@ The folded cache enters the #301 codec with the original queries. The #309 copy 
 [#322](https://github.com/Smallfu666/compress-loop/issues/322) uses `--residual-refill` for encoding and replay. The main streams are repacked after the original marginal allocation is set. In `refill_step`, extend the stable ranking of positive gains with extra 24-byte groups. Binary search the group limit using serialized bytes including the side mask, table and a full four-bit joint correction. Keep the original allocation if no expansion fits.
 
 Run the #320 checkpoint selection on the expanded reconstruction. The diagnostic checks the serialized main stream and the old groups inside the expanded mask. The added groups can change the decoded tail before fitting. The correction itself still preserves its input tail. No additional decoder fields are required.
+
+## Haar root and detail precision
+
+[#324](https://github.com/Smallfu666/compress-loop/issues/324) uses `--haar-precision` for encoding and replay. Compare `step_balanced` with two new fixed profiles. After the forward Haar transform, multiply both K and V root rows by √2 for `root_step` or 1/√2 for `detail_step`. The entropy coder chooses a global step for each stream as before. Changing the relative magnitude changes which coefficients are rounded away.
+
+The decoder derives roots from the existing order and group sizes. Divide received root keys and V innovations by the same factor before inverse Haar synthesis. This works because the per-row linear key predictor commutes with a common scale. Use the same profile on both sides. The original `band_repack` supplies an extra diagnostic packet to check layout and replay. Only the three calibrated profiles enter the paired screen.
