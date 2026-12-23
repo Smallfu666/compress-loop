@@ -61,6 +61,35 @@ def train(frozen, model, tok, out):
     return check
 
 
+def train_books(frozen, model, ids, params, sink, out):
+    embedding, regression, books = torch.load(params, weights_only=True)
+    base = frozen.Base(None, None)
+    cache = prefill(model, ids)
+    queries = [harness.ST["queries"][i] for i in range(len(cache))]
+    first = torch.stack([x[0, :, 0] for pair in cache for x in pair]).cpu()
+    saved = first.nbytes - anchor.pack(first, sink).nbytes
+    order, sizes = layout(ids[1:], 1)
+    _, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+    h = codec.design(codec.labels(ids[1:]), embedding) @ regression.cuda().float()
+    codes = codec.center(base.analyze(cache), h, plan)
+    k = torch.stack([x for x, _, _ in codes], 1)
+    ids_pq, scale, _, _ = pq._keys(k, *books[:2])
+    old = pq._decode_keys(ids_pq, scale, books)
+    received = rates.key_packet(codes, base.blocks, queries, "calibrated", saved=saved)[0]
+    old_v = pq._innovations(codes, old)
+    new_v = pq._innovations(codes, received)
+    record("conditioning", mean_square_shift=float((old_v - new_v).square().mean()))
+    for name, residual in (("pq_seed", old_v), ("matched", new_v)):
+        torch.manual_seed(292)
+        _, _, book = pq._values(residual, None)
+        assert book.shape == books[2].shape and book.dtype == torch.float16 and torch.isfinite(book).all()
+        path = out / name / "params.pt"
+        path.parent.mkdir(parents=True)
+        torch.save((embedding, regression, (*books[:2], book)), path)
+        assert path.stat().st_size == params.stat().st_size
+        record("book_fit", arm=name, size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
 def train_value(frozen, model, chunks, params, sink, path, learner):
     build = codec.factory(frozen, rate="anchor", reference=sink)
     enc, dec = (build(torch.load(params, weights_only=True)) for _ in range(2))
@@ -117,6 +146,12 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         torch.save(packet[0], base)
         assert base.getvalue() == (out.parent / "calibrated" / "wire.pt").read_bytes()
         record("response", arm=name, identical_base=True, **encoder.last_stats)
+    if name in rates.VALUE_FITS:
+        control = torch.load(out.parent / "calibrated" / "wire.pt", weights_only=True)
+        old = control[0][3][4][1:]
+        new = packet[0][3][4][1:]
+        torch.testing.assert_close(old, new, atol=0, rtol=0)
+        record("innovation", arm=name, identical_keys=True, **encoder.last_stats)
     torch.save(packet, buf)
     del packet
     size = buf.tell()
@@ -143,7 +178,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
 def packet_cap(name):
     if name in rates.CORRECTIONS:
         return 245
-    if name in pairing.PROFILES or name in response.PROFILES:
+    if name in (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS):
         return rates.PROFILES["calibrated"][0]
     return 240 if name == "pq" else rates.PROFILES[name][0]
 
@@ -215,10 +250,11 @@ def main():
     variant.add_argument("--predict-values", action="store_true")
     variant.add_argument("--pairing", action="store_true")
     variant.add_argument("--response-maps", action="store_true")
+    variant.add_argument("--innovation-fit", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    frozen_predictor = args.pairing or args.response_maps
+    frozen_predictor = args.pairing or args.response_maps or args.innovation_fit
     learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
         learner = projected if args.projected else value
@@ -251,6 +287,8 @@ def main():
         profiles = ("anchor", "calibrated", *pairing.PROFILES)
     elif args.response_maps:
         profiles = ("anchor", "calibrated", *response.PROFILES)
+    elif args.innovation_fit:
+        profiles = ("anchor", "calibrated", *rates.VALUE_FITS)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -266,8 +304,14 @@ def main():
         if digest != "f3ba95e68be22f8fd2b98a97105dcd27a19a6940d4bf25d91788ad88063e63e0":
             raise ValueError("expected the frozen #285 predictor")
 
+    def parameters(name):
+        if name in ("pq_seed", "matched", "matched_refit"):
+            key = "pq_seed" if name == "pq_seed" else "matched"
+            return out / "books" / key / "params.pt"
+        return params
+
     def decoder_type(name):
-        rate = "calibrated" if name in pairing.PROFILES or name in response.PROFILES else name
+        rate = "calibrated" if name in (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS) else name
         build = codec.factory(frozen, rate=rate, reference=sink, value_model=value_model)
         return response.factory(frozen, build, name, packet_cap(name)) if name in response.PROFILES else build
 
@@ -281,7 +325,7 @@ def main():
         for name in (profiles if args.replay_rates else ["pq"]):
             directory = out if args.decode else out / name
             build = make if args.decode else decoder_type(name)
-            decoder = build(torch.load(params, weights_only=True))
+            decoder = build(torch.load(parameters(name), weights_only=True))
             actual = fingerprint(decoder.decompress(torch.load(directory / "wire.pt", weights_only=True)))
             assert actual == (directory / "expected").read_text()
             record("replay", arm=name, sha256=actual, match=True)
@@ -321,6 +365,10 @@ def main():
             elif args.response_maps:
                 response.check(frozen)
                 record("response_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+            elif args.innovation_fit:
+                pq.check_refit()
+                train_books(frozen, model, third, params, sink, out / "books")
+                record("innovation_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             else:
                 train_value(frozen, model, (first, second, third), params, sink, value_path, learner)
             asset = torch.load(value_path, weights_only=True, map_location="cpu")
@@ -379,7 +427,10 @@ def main():
         encode = build
         if name in pairing.PROFILES:
             encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, layout_mode=name)
-        pairs[name] = encode(torch.load(params, weights_only=True)), build(torch.load(params, weights_only=True))
+        elif args.innovation_fit and name != "anchor":
+            encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, innovation=name)
+        path = parameters(name)
+        pairs[name] = encode(torch.load(path, weights_only=True)), build(torch.load(path, weights_only=True))
     if args.rates:
         for name, pair in pairs.items():
             (out / name).mkdir()

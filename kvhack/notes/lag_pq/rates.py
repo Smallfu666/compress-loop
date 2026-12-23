@@ -21,6 +21,7 @@ for profile in INDEPENDENT:
     PROFILES[profile] = PROFILES["query"]
 CORRECTIONS = ("regression", "energy", "probe", "combined")
 PROBES = ("probe", "combined")
+VALUE_FITS = ("row_refit", "pq_seed", "matched", "matched_refit")
 
 
 def synthesis_weights(x, restored, weights, name):
@@ -44,7 +45,7 @@ def importance(blocks, queries):
     return (weights / weights.mean().clamp_min(1e-8)).sqrt().clamp(0.5, 2).half()
 
 
-def encode(codes, blocks, queries, books, name, *, saved=0):
+def key_packet(codes, blocks, queries, name, *, saved):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
@@ -55,8 +56,13 @@ def encode(codes, blocks, queries, books, name, *, saved=0):
     if name in ("regression", "energy", "combined"):
         weights = synthesis_weights(x * weights, restored, weights, name)
     k = (restored / weights).view(m, 2, 1024)
-    ids, scale, _ = pq._values(pq._innovations(codes, k), books[2])
     groups = max(m, min(4 * m, (room - entropy.size(packet)) // 24))
+    return k, weights, packet, delta, groups
+
+
+def encode(codes, blocks, queries, books, name, *, saved=0, refit=False, stats=None):
+    k, weights, packet, delta, groups = key_packet(codes, blocks, queries, name, saved=saved)
+    ids, scale, _ = pq._values(pq._innovations(codes, k), books[2], refit=refit, stats=stats)
     return (ids.contiguous().cpu(), (scale.cpu(), weights.cpu(), packet, delta)), groups
 
 

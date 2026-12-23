@@ -47,7 +47,9 @@ def center(codes, h, plan):
 
 
 def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None, float_side=False,
-            value_model=None, layout_mode=None):
+            value_model=None, layout_mode=None, innovation=None):
+    if innovation is not None and (rate != "calibrated" or innovation not in ("calibrated", *rates.VALUE_FITS)):
+        raise ValueError("invalid V innovation profile")
     if layout_mode is not None and (rate != "calibrated" or layout_mode not in pairing.PROFILES):
         raise ValueError("pairing requires the calibrated decoder")
     learned = rate in value.WIDTH or rate in predictor.PROFILES
@@ -149,7 +151,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             budget = None
             if rate:
                 saved = sink.numel() * sink.element_size() - first_bytes
-                data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved)
+                data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
+                                            refit=innovation in ("row_refit", "matched_refit"),
+                                            stats=self.last_stats if innovation else None)
             elif fp32:
                 values = [part for k, v, cross in codes
                           for part in (k, v - k @ cross if cross is not None else v)]
