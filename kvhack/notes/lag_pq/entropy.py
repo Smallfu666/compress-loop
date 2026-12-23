@@ -90,6 +90,10 @@ def decode(packed, delta, rows, *, width=2048):
 
 
 def check():
+    sample = torch.tensor([.75, -.75, 2.25, -2.25, 0., 5., -6., 0.], device="cuda").repeat(8, 128)
+    labels = sample.round().int()
+    spec = 1., _levels(sample, labels, 1.)
+    assert torch.equal(decode(_pack(labels), spec, len(sample), width=1024), sample)
     x = torch.randn(193, 2048, device="cuda")
     x[:, :16] = 0
     budget = 193 * 128
