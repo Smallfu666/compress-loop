@@ -8,7 +8,8 @@ from notes.lag_pq import channel, distill, response
 
 SHRINK = ("copy_min", "copy_kl")
 STABLE = {"stable_full": "copy_both", "stable_min": "copy_min", "stable_kl": "copy_kl"}
-PROFILES = (*channel.PROFILES, *SHRINK, *STABLE)
+COVERAGE = ("span_pool", "span_cycle")
+PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE)
 
 
 def _retains(old, full, candidate):
@@ -38,9 +39,12 @@ def _select(name, code, decoded, losses, old, full, model, kv, ids):
     return proposal, scale, result
 
 
-def _probes(ids):
+def _probes(ids, view=0):
     bins = torch.arange(16, device=ids.device)
     starts = 1 + bins * (ids.size(1) - 65) // 16
+    if view:
+        ends = 1 + (bins + 1) * (ids.size(1) - 65) // 16
+        starts += (ends - starts - 8) * view // 2
     spans = ids[0, starts[:, None] + bins[:8]]
     return spans[::2].reshape(1, 64), spans[1::2].reshape(1, 64)
 
@@ -55,9 +59,10 @@ def _loss(teacher, student):
     return (teacher - student).clamp_min(0).square().mean()
 
 
-def _fit(model, decoded, ids, teacher, kinds):
-    offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=ids.device, requires_grad=True)
-    for step in (.04, .03, .025, .02, .015, .01):
+def _fit(model, decoded, probes, kinds):
+    offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=probes[0][0].device, requires_grad=True)
+    for i, step in enumerate((.04, .03, .025, .02, .015, .01)):
+        ids, teacher = probes[i % len(probes)]
         with torch.enable_grad():
             trial = channel.transform(decoded, offsets, kinds)
             logits, _ = distill._log_probs(model, trial, ids, track_cache=True)
@@ -70,18 +75,19 @@ def _fit(model, decoded, ids, teacher, kinds):
     return channel.pack(offsets)
 
 
-def _stable_fit(model, decoded, ids, teacher, kinds):
+def _stable_fit(model, decoded, probes, kinds):
     enabled = torch.are_deterministic_algorithms_enabled()
     warn = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
         torch.use_deterministic_algorithms(True)
-        return _fit(model, decoded, ids, teacher, kinds)
+        return _fit(model, decoded, probes, kinds)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn)
 
 
 def factory(parent, name, cap, model=None):
-    policy = STABLE.get(name, name)
+    stable = name in STABLE or name in COVERAGE
+    policy = "copy_both" if name in COVERAGE else STABLE.get(name, name)
     kinds = channel.PROFILES["copy_both" if policy in SHRINK else policy]
 
     class Recall(parent):
@@ -93,25 +99,30 @@ def factory(parent, name, cap, model=None):
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
-            fit, check = _probes(info["input_ids"])
+            views = 3 if name in COVERAGE and n - 65 >= 16 * 24 else 1
+            spans = [_probes(info["input_ids"], i) for i in range(views)]
 
             def read(cache, ids):
                 return _read(distill._log_probs(model, cache, ids)[0], ids)
 
-            target = read(kv, fit)
-            if name in STABLE:
-                code = _stable_fit(model, decoded, fit, target, kinds)
+            fit = [(ids, read(kv, ids)) for ids, _ in spans]
+            if stable:
+                self.last_stats.update(views=views)
+                code = _stable_fit(model, decoded, fit if name == "span_cycle" else fit[:1], kinds)
                 self.last_stats.update(full_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             else:
-                code = _fit(model, decoded, fit, target, kinds)
+                code = _fit(model, decoded, fit, kinds)
             if response._size((body, code)) > cap * n:
                 self.last_stats.update(over_budget=True)
                 return body, None
             trial = channel.apply(decoded, code, kinds)
-            held = read(kv, check)
+            held = [(ids, read(kv, ids)) for _, ids in spans]
+
+            def mean_loss(cache, probes):
+                return sum(float(_loss(y, read(cache, ids))) for ids, y in probes) / len(probes)
 
             def losses(cache):
-                return float(_loss(target, read(cache, fit))), float(_loss(held, read(cache, check)))
+                return mean_loss(cache, fit), mean_loss(cache, held)
 
             a, b = losses(decoded)
             c, d = losses(trial)
@@ -125,7 +136,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(scale=scale)
                 assert response._size((body, code)) <= cap * n
             self.last_stats.update(accepted=accept, fit=True, old_fit=a, old_check=b, new_fit=c, new_check=d)
-            if accept and name in STABLE:
+            if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             return body, code if accept else None
 
@@ -149,6 +160,13 @@ def check():
         ids = torch.stack((a.view(8, 8), b.view(8, 8)), 1).reshape(16, 8)
         assert ids[0, 0] == 1 and ids[-1, -1] < n - 64
         assert (ids.diff(dim=1) == 1).all() and (ids[1:, 0] > ids[:-1, -1]).all()
+    for n in (449, 502):
+        positions = torch.arange(n, device="cuda")[None]
+        spans = torch.stack([torch.stack(_probes(positions, j)) for j in range(3)])
+        spans = spans.reshape(3, 2, 8, 8).permute(2, 1, 0, 3).reshape(16, 24)
+        assert spans[0, 0] == 1 and spans[-1, -1] == n - 65
+        assert (spans.flatten().diff() > 0).all()
+        assert (spans.reshape(-1, 8).diff(dim=1) == 1).all()
     ids = torch.arange(64, device="cuda")[None]
     logits = torch.eye(64, device="cuda").roll(1, 1)[None]
     pred = _read(logits, ids)

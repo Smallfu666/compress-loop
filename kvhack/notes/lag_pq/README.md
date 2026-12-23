@@ -318,3 +318,9 @@ The folded cache enters the #301 codec with the original queries. The #309 copy 
 [#316](https://github.com/Smallfu666/compress-loop/issues/316) tests whether independent fits agree before measuring a change in scale. The [previous control](https://github.com/Smallfu666/compress-loop/issues/314#issuecomment-8000182516) changed one score at identical packet size. Set `CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting Python. Use `--stable-recall` with both rate commands. Each fit requests deterministic PyTorch algorithms for its six gradient steps, then restores the prior settings before selection and generation.
 
 `stable_full`, `stable_min` and `stable_kl` use the full, smallest qualifying and minimum tail KL policies respectively. Compare the SHA-256 of the full packed correction across all three fits on each prefix. The sent correction hash covers the final rounded offsets only when accepted. Neither hash is needed by the decoder. Use `--arm` for confirmation and replay. Agreement on this hardware does not imply reproducibility across platforms.
+
+## Wider prefix sampling
+
+[#318](https://github.com/Smallfu666/compress-loop/issues/318) uses `--span-coverage` for encoding and replay with the same deterministic fitting setup. Take three distinct eight-token spans in each of the 16 bins, aligned to the start, middle and end. If a bin would have fewer than 24 tokens, keep only the original start view throughout. Each view runs separately against the same cache.
+
+`span_pool` fits the original six steps on start spans. `span_cycle` cycles through start, middle and end twice. Both send the full rounded correction only if the mean loss across views decreases separately for the even and odd bins. This increases encoder work without adding decoder state. Compare with `stable_full` and `band_repack`.
