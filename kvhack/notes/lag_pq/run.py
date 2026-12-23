@@ -12,13 +12,13 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import (anchor, attention, codec, entropy, feedback, moments, pairing, pq, predictor, probe, projected,
-                          rates, response, separation, side, value)
+from notes.lag_pq import (anchor, attention, codec, distill, entropy, feedback, moments, pairing, pq, predictor, probe,
+                          projected, rates, response, separation, side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
 
-CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS)
+CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS, *distill.PROFILES)
 
 
 def prefill(model, ids):
@@ -123,7 +123,8 @@ def train_value(frozen, model, chunks, params, sink, path, learner):
            size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False, measure_values=None):
+def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False, measure_values=None,
+               compare_v_symbols=False):
     kv = prefill(model, ids)
     order, sizes = layout(ids[1:], 1)
     roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
@@ -143,18 +144,19 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     buf = io.BytesIO()
     queries = [harness.ST["queries"][i] for i in range(len(kv))]
     packet = encoder.compress(kv, queries, {"input_ids": ids[None]})
-    if name in response.PROFILES:
+    if name in response.PROFILES or name in distill.PROFILES:
+        control = "centroid34" if name in distill.PROFILES else "calibrated"
         base = io.BytesIO()
         torch.save(packet[0], base)
-        assert base.getvalue() == (out.parent / "calibrated" / "wire.pt").read_bytes()
-        record("response", arm=name, identical_base=True, **encoder.last_stats)
+        assert base.getvalue() == (out.parent / control / "wire.pt").read_bytes()
+        record("distill" if name in distill.PROFILES else "response", arm=name, identical_base=True, **encoder.last_stats)
     if name in rates.VALUE_FITS or rates.VALUE_RANS.get(name) == 34:
         control = torch.load(out.parent / "calibrated" / "wire.pt", weights_only=True)
         old = control[0][3][4][1:]
         new = packet[0][3][4][1:]
         torch.testing.assert_close(old, new, atol=0, rtol=0)
         record("innovation", arm=name, identical_keys=True, **encoder.last_stats)
-    if name == "centroid34":
+    if name == "centroid34" and compare_v_symbols:
         baseline = torch.load(out.parent / "v34" / "wire.pt", weights_only=True)
         torch.testing.assert_close(packet[0][3][3], baseline[0][3][3], atol=0, rtol=0)
         record("value_symbols", identical=True)
@@ -163,6 +165,11 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     size = buf.tell()
     (out / "wire.pt").write_bytes(buf.getvalue())
     restored = decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
+    if name in distill.PROFILES:
+        control = torch.load(out.parent / "centroid34" / "wire.pt", weights_only=True)
+        before = decoder.decompress((control, None))
+        for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
+            assert torch.equal(k, new_k) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
     for src, dst in zip(kv, restored, strict=True):
         for x, y in zip(src, dst, strict=True):
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
@@ -258,10 +265,11 @@ def main():
     variant.add_argument("--response-maps", action="store_true")
     variant.add_argument("--innovation-fit", action="store_true")
     variant.add_argument("--value-rans", action="store_true")
+    variant.add_argument("--prefix-distill", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    frozen_predictor = args.pairing or args.response_maps or args.innovation_fit or args.value_rans
+    frozen_predictor = args.pairing or args.response_maps or args.innovation_fit or args.value_rans or args.prefix_distill
     learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
         learner = projected if args.projected else value
@@ -298,6 +306,8 @@ def main():
         profiles = ("anchor", "calibrated", *rates.VALUE_FITS)
     elif args.value_rans:
         profiles = ("anchor", "calibrated", *rates.VALUE_RANS)
+    elif args.prefix_distill:
+        profiles = ("anchor", "calibrated", "centroid34", *distill.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -322,6 +332,8 @@ def main():
     def decoder_type(name):
         rate = "calibrated" if name in CALIBRATED_VARIANTS else name
         build = codec.factory(frozen, rate=rate, reference=sink, value_model=value_model)
+        if name in distill.PROFILES:
+            return distill.factory(build, name, packet_cap(name))
         return response.factory(frozen, build, name, packet_cap(name)) if name in response.PROFILES else build
 
     value_model = None
@@ -378,6 +390,9 @@ def main():
                 pq.check_refit()
                 train_books(frozen, model, third, params, sink, out / "books")
                 record("innovation_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+            elif args.prefix_distill:
+                distill.check()
+                record("distill_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.value_rans:
                 record("frozen_predictor", size=value_path.stat().st_size, sha256=digest)
             else:
@@ -440,7 +455,11 @@ def main():
         encode = build
         if name in pairing.PROFILES:
             encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, layout_mode=name)
-        elif (args.innovation_fit or args.value_rans) and name != "anchor":
+        elif name in distill.PROFILES:
+            parent = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model,
+                                   innovation="centroid34")
+            encode = distill.factory(parent, name, packet_cap(name), model)
+        elif (args.innovation_fit or args.value_rans or args.prefix_distill) and name != "anchor":
             encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, innovation=name)
         path = parameters(name)
         pairs[name] = encode(torch.load(path, weights_only=True)), build(torch.load(path, weights_only=True))
@@ -448,7 +467,7 @@ def main():
         for name, pair in pairs.items():
             (out / name).mkdir()
             diagnostic(model, check, *pair, out / name, name, measure_output=measure_output,
-                       measure_values=frozen if learner is predictor else None)
+                       measure_values=frozen if learner is predictor else None, compare_v_symbols=args.value_rans)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:
