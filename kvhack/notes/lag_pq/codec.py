@@ -49,7 +49,8 @@ def center(codes, h, plan):
 def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, reference=None, float_side=False,
             value_model=None, layout_mode=None, innovation=None):
     if innovation is not None and (rate != "calibrated" or
-                                   innovation not in ("calibrated", *rates.VALUE_FITS, *rates.VALUE_RANS, *rates.LEVELS)):
+                                   innovation not in ("calibrated", *rates.VALUE_FITS, *rates.VALUE_RANS,
+                                                      *rates.LEVELS, *rates.BANDS)):
         raise ValueError("invalid V innovation profile")
     if layout_mode is not None and (rate != "calibrated" or layout_mode not in pairing.PROFILES):
         raise ValueError("pairing requires the calibrated decoder")

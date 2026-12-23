@@ -19,7 +19,7 @@ from solutions import identity
 from solutions.latent_residual import _rotate, _tree
 
 CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS,
-                       *distill.PROFILES, *rates.LEVELS)
+                       *distill.PROFILES, *rates.LEVELS, *rates.BANDS)
 
 
 def prefill(model, ids):
@@ -185,6 +185,10 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
+    if name == "band_repack":
+        assert digest == (out.parent / "v50" / "expected").read_text()
+        assert size <= (out.parent / "v50" / "wire.pt").stat().st_size
+        record("lossless_repack", arm=name, match=True, **encoder.last_stats)
     (out / "expected").write_text(digest)
     record("diagnostic", arm=name, n=len(ids), detail_count=int(detail.sum()), lag_energy_ratio=float(energy),
            payload=size, ratio=147456 * len(ids) / size, expected=digest)
@@ -277,6 +281,7 @@ def main():
     variant.add_argument("--value-rans", action="store_true")
     variant.add_argument("--prefix-distill", action="store_true")
     variant.add_argument("--conditional-levels", action="store_true")
+    variant.add_argument("--residual-bands", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
@@ -284,7 +289,7 @@ def main():
     if args.replicate and not args.value_rans:
         parser.error("--replicate requires --value-rans")
     frozen_predictor = (args.pairing or args.response_maps or args.innovation_fit or args.value_rans
-                        or args.prefix_distill or args.conditional_levels)
+                        or args.prefix_distill or args.conditional_levels or args.residual_bands)
     learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
         learner = projected if args.projected else value
@@ -325,6 +330,8 @@ def main():
         profiles = ("anchor", "calibrated", "centroid34", *distill.PROFILES)
     elif args.conditional_levels:
         profiles = ("anchor", "calibrated", "v50", *rates.LEVELS)
+    elif args.residual_bands:
+        profiles = ("anchor", "calibrated", "v50", *rates.BANDS)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -415,7 +422,7 @@ def main():
             elif args.prefix_distill:
                 distill.check()
                 record("distill_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
-            elif args.value_rans or args.conditional_levels:
+            elif args.value_rans or args.conditional_levels or args.residual_bands:
                 record("frozen_predictor", size=value_path.stat().st_size, sha256=digest)
             else:
                 train_value(frozen, model, (first, second, third), params, sink, value_path, learner)
@@ -434,7 +441,10 @@ def main():
     arms = {"pq": make}
     if args.rates:
         entropy.check()
-        if args.value_rans or args.conditional_levels:
+        if args.residual_bands:
+            entropy.check_bands()
+            record("band_checks", passed=True)
+        if args.value_rans or args.conditional_levels or args.residual_bands:
             record("entropy_checks", passed=True)
         if args.marginal or measure_output:
             check_marginal(frozen.Frozen.unpack)
@@ -482,7 +492,7 @@ def main():
                                    innovation="centroid34")
             encode = distill.factory(parent, name, packet_cap(name), model)
         elif (args.innovation_fit or args.value_rans or args.prefix_distill
-              or args.conditional_levels) and name != "anchor":
+              or args.conditional_levels or args.residual_bands) and name != "anchor":
             encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, innovation=name)
         path = parameters(name)
         pairs[name] = encode(torch.load(path, weights_only=True)), build(torch.load(path, weights_only=True))
