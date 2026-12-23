@@ -263,3 +263,11 @@ Compare all three with anchor, calibrated and v50. The measured packet includes 
 For values, the change is pᵢ Δvᵢ, so the score is ‖Δvᵢ‖² ∑ⱼ pⱼᵢ². For keys, use the single-row formula from #273 with Δv = 0 and the current decoded output as target. Negating the gain gives the squared change. This criterion can overestimate the benefit of several simultaneous corrections, especially when their errors cancel.
 
 Compare `exact_k`, `exact_v` and the pooled ranking `exact_mix` with `band_repack`. Fit the largest prefix of each ranking that fits after serialization. Each diagnostic checks the embedded packet against the control byte for byte. Replay requires only the fixed files and the packet.
+
+## Joint calibration from prefix continuations
+
+[#305](https://github.com/Smallfu666/compress-loop/issues/305) uses `--prefix-affine` on both rate commands. Keep the complete #301 packet and the frozen #285 predictor. The encoder takes the final 64 tokens out of both the original and reconstructed caches, then feeds those tokens through the frozen model. Minimize the mean forward KL divergence from the original next-token distributions to the reconstructed distributions.
+
+`kv_gain` fits one K and one V multiplier per layer and KV head, shared across all non-first positions before the final 64. `kv_affine` adds one V shift vector per head in units of the decoded head RMS. Initialize at identity and take eight negative gradient-sign steps with sizes 0.016, 0.012, 0.008 and 0.004, each twice. Only the correction parameters are optimized.
+
+Send FP16 gains and, for the second arm, a signed int8 shift with one FP32 scale per head. Test the rounded correction both on the fitting continuation and on the concatenation of eight earlier eight-token excerpts. Accept only when both divergences decrease and the measured packet fits. This second probe uses the same prefix and participates in selection. It cannot establish generalization. The decoder uses the stored parameters without a model.

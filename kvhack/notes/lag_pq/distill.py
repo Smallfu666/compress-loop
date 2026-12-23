@@ -15,12 +15,13 @@ def _probes(ids, name):
     return ids[:, (starts[:, None] + offsets).flatten()]
 
 
-def _log_probs(model, kv, ids, *, grad=False):
+def _log_probs(model, kv, ids, *, grad=False, track_cache=False):
     cache = DynamicCache()
     values = []
     for i, (k, v) in enumerate(kv):
-        values.append(v[:, :, :-64].detach().contiguous().requires_grad_(grad))
-        cache.update(k[:, :, :-64].detach().contiguous(), values[-1], i)
+        key, val = k[:, :, :-64].contiguous(), v[:, :, :-64].contiguous()
+        values.append(val if track_cache else val.detach().requires_grad_(grad))
+        cache.update(key if track_cache else key.detach(), values[-1], i)
     logits = model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=64).logits
     return logits.float().log_softmax(-1), values
 
