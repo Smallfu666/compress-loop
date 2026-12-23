@@ -9,7 +9,7 @@ from notes.lag_pq import channel, distill, response
 SHRINK = ("copy_min", "copy_kl")
 STABLE = {"stable_full": "copy_both", "stable_min": "copy_min", "stable_kl": "copy_kl"}
 COVERAGE = ("span_pool", "span_cycle")
-PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE)
+PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, "step_balanced")
 
 
 def _retains(old, full, candidate):
@@ -59,7 +59,14 @@ def _loss(teacher, student):
     return (teacher - student).clamp_min(0).square().mean()
 
 
-def _fit(model, decoded, probes, kinds):
+def _checkpoint(a, b, path):
+    if not all(math.isfinite(v) for pair in path for v in pair):
+        raise ValueError("nonfinite checkpoint loss")
+    eligible = (i for i, (c, d) in enumerate(path) if c < a and d < b)
+    return min(eligible, key=lambda i: max(path[i][0] / a, path[i][1] / b), default=None)
+
+
+def _fit(model, decoded, probes, kinds, path=None):
     offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=probes[0][0].device, requires_grad=True)
     for i, step in enumerate((.04, .03, .025, .02, .015, .01)):
         ids, teacher = probes[i % len(probes)]
@@ -72,22 +79,24 @@ def _fit(model, decoded, probes, kinds):
         if not torch.isfinite(grad).all():
             raise ValueError("nonfinite channel gradient")
         offsets.sub_(step * grad.sign())
-    return channel.pack(offsets)
+        if path is not None:
+            path.append(channel.pack(offsets))
+    return channel.pack(offsets) if path is None else path[-1]
 
 
-def _stable_fit(model, decoded, probes, kinds):
+def _stable_fit(model, decoded, probes, kinds, path):
     enabled = torch.are_deterministic_algorithms_enabled()
     warn = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
         torch.use_deterministic_algorithms(True)
-        return _fit(model, decoded, probes, kinds)
+        return _fit(model, decoded, probes, kinds, path)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn)
 
 
 def factory(parent, name, cap, model=None):
-    stable = name in STABLE or name in COVERAGE
-    policy = "copy_both" if name in COVERAGE else STABLE.get(name, name)
+    stable = name in STABLE or name in COVERAGE or name == "step_balanced"
+    policy = STABLE.get(name, "copy_both") if stable else name
     kinds = channel.PROFILES["copy_both" if policy in SHRINK else policy]
 
     class Recall(parent):
@@ -106,9 +115,10 @@ def factory(parent, name, cap, model=None):
                 return _read(distill._log_probs(model, cache, ids)[0], ids)
 
             fit = [(ids, read(kv, ids)) for ids, _ in spans]
+            path = [] if name == "step_balanced" else None
             if stable:
                 self.last_stats.update(views=views)
-                code = _stable_fit(model, decoded, fit if name == "span_cycle" else fit[:1], kinds)
+                code = _stable_fit(model, decoded, fit if name == "span_cycle" else fit[:1], kinds, path)
                 self.last_stats.update(full_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             else:
                 code = _fit(model, decoded, fit, kinds)
@@ -128,6 +138,13 @@ def factory(parent, name, cap, model=None):
             c, d = losses(trial)
             if not all(map(math.isfinite, (a, b, c, d))):
                 raise ValueError("nonfinite recall loss")
+            if path is not None:
+                scores = [losses(channel.apply(decoded, q, kinds)) for q in path[:-1]] + [(c, d)]
+                index = _checkpoint(a, b, scores)
+                self.last_stats.update(path_losses=scores, chosen_step=None if index is None else index + 1)
+                if index is not None:
+                    code, (c, d) = path[index], scores[index]
+                    assert response._size((body, code)) <= cap * n
             accept = c < a and d < b
             if accept and policy in SHRINK:
                 self.last_stats.update(full_fit=c, full_check=d)
@@ -149,6 +166,9 @@ def factory(parent, name, cap, model=None):
 
 def check():
     channel.check()
+    assert _checkpoint(2., 4., [(1., 3.), (1., 2.), (1., 2.), (2., 0.)]) == 1
+    assert _checkpoint(0., 4., [(0., 1.)]) is None
+    assert _checkpoint(3., 3., [(1., 3.), (3., 1.)]) is None
     assert _retains((4., 8.), (2., 4.), (3., 6.))
     assert not _retains((4., 8.), (2., 4.), (2., 6.1))
     q = torch.tensor([-.08, -.04, .04, .08])
