@@ -3,7 +3,7 @@ import math
 
 import torch
 
-from notes.lag_pq import channel, codec, distill, radial, response, side
+from notes.lag_pq import channel, codec, distill, radial, response, side, subspace
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
 
@@ -14,7 +14,8 @@ ROOT = {"root_step": math.sqrt(2), "detail_step": 1 / math.sqrt(2)}
 INFORMATION = ("rare_step", "transition_step")
 SECOND = {"refine_mid": 1, "refine_end": 2}
 MARGIN = ("span_margin", "margin_copy")
-PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY, *MARGIN)
+PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+        *MARGIN, *subspace.PROFILES)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -160,6 +161,22 @@ def factory(parent, name, cap, model=None):
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
+            factors = None
+            if name in subspace.PROFILES:
+                kind = subspace.PROFILES[name]
+                self.last_stats.update(svd_rank=0)
+                proposal = subspace.fit(kv, decoded, kind, body, cap * n)
+                if proposal is not None:
+                    updated = subspace.apply(decoded, proposal, kind)
+                    before = radial.error(kv, decoded, kind)
+                    after = radial.error(kv, updated, kind)
+                    if not all(map(math.isfinite, (before, after))):
+                        raise ValueError("nonfinite subspace error")
+                    self.last_stats.update(error_before=before, error_after=after)
+                    if after < before:
+                        decoded, factors = updated, proposal
+                        self.last_stats.update(svd_rank=factors[2].numel())
+                    del updated
             views = 3 if name in COVERAGE and n - 65 >= 16 * 24 else 1
             spans = [_probes(info["input_ids"], i) for i in range(views)]
 
@@ -228,6 +245,10 @@ def factory(parent, name, cap, model=None):
                     code = proposal
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
+            if factors is not None:
+                packet = body, code if accept else None, factors
+                assert response._size(packet) <= cap * n
+                return packet
             if accept and name in radial.PROFILES:
                 kind = radial.PROFILES[name]
                 current = channel.apply(decoded, code, kinds)
@@ -247,6 +268,10 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
+            if name in subspace.PROFILES and len(packet) == 3:
+                body, code, factors = packet
+                cache = subspace.apply(super().decompress(body), factors, subspace.PROFILES[name])
+                return channel.apply(cache, code, kinds)
             if name in radial.PROFILES and len(packet) == 3:
                 body, code, factors = packet
                 if code is None:
