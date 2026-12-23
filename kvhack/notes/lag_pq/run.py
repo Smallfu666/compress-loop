@@ -12,14 +12,14 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import (anchor, attention, codec, distill, entropy, feedback, moments, pairing, pq, predictor, probe,
-                          projected, rates, repairs, response, separation, side, value)
+from notes.lag_pq import (affine, anchor, attention, codec, distill, entropy, feedback, moments, pairing, pq, predictor,
+                          probe, projected, rates, repairs, response, separation, side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
 
 CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS,
-                       *distill.PROFILES, *rates.LEVELS, *rates.BANDS, *repairs.PROFILES)
+                       *distill.PROFILES, *rates.LEVELS, *rates.BANDS, *repairs.PROFILES, *affine.PROFILES)
 
 
 def prefill(model, ids):
@@ -145,8 +145,10 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     buf = io.BytesIO()
     queries = [harness.ST["queries"][i] for i in range(len(kv))]
     packet = encoder.compress(kv, queries, {"input_ids": ids[None]})
-    if name in response.PROFILES or name in distill.PROFILES or name in repairs.PROFILES:
-        if name in repairs.PROFILES:
+    if name in response.PROFILES or name in distill.PROFILES or name in repairs.PROFILES or name in affine.PROFILES:
+        if name in affine.PROFILES:
+            parent, event = "band_repack", "affine"
+        elif name in repairs.PROFILES:
             parent, event = "band_repack", "repair"
         elif name in distill.PROFILES:
             parent, event = "centroid34", "distill"
@@ -180,7 +182,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     size = buf.tell()
     (out / "wire.pt").write_bytes(buf.getvalue())
     restored = decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
-    if name in distill.PROFILES or name in repairs.PROFILES:
+    if name in distill.PROFILES or name in repairs.PROFILES or name in affine.PROFILES:
         before = decoder.decompress((torch.load(out.parent / parent / "wire.pt", weights_only=True), None))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
             assert torch.equal(k[:, :, -64:], new_k[:, :, -64:]) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
@@ -291,14 +293,16 @@ def main():
     variant.add_argument("--conditional-levels", action="store_true")
     variant.add_argument("--residual-bands", action="store_true")
     variant.add_argument("--exact-repairs", action="store_true")
+    variant.add_argument("--prefix-affine", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
     if args.replicate and not args.value_rans:
         parser.error("--replicate requires --value-rans")
+    repack = args.exact_repairs or args.prefix_affine
     frozen_predictor = (args.pairing or args.response_maps or args.innovation_fit or args.value_rans
-                        or args.prefix_distill or args.conditional_levels or args.residual_bands or args.exact_repairs)
+                        or args.prefix_distill or args.conditional_levels or args.residual_bands or repack)
     learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
         learner = projected if args.projected else value
@@ -343,6 +347,8 @@ def main():
         profiles = ("anchor", "calibrated", "v50", *rates.BANDS)
     elif args.exact_repairs:
         profiles = ("band_repack", *repairs.PROFILES)
+    elif args.prefix_affine:
+        profiles = ("band_repack", *affine.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -367,7 +373,9 @@ def main():
     def decoder_type(name):
         rate = "calibrated" if name in CALIBRATED_VARIANTS else name
         build = codec.factory(frozen, rate=rate, reference=sink, value_model=value_model,
-                              innovation="band_repack" if args.exact_repairs else None)
+                              innovation="band_repack" if repack else None)
+        if name in affine.PROFILES:
+            return affine.factory(build, name, packet_cap(name))
         if name in repairs.PROFILES:
             return repairs.factory(build, name, packet_cap(name))
         if name in distill.PROFILES:
@@ -439,6 +447,9 @@ def main():
             elif args.exact_repairs:
                 repairs.check()
                 record("repair_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+            elif args.prefix_affine:
+                affine.check()
+                record("affine_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.value_rans or args.conditional_levels or args.residual_bands:
                 record("frozen_predictor", size=value_path.stat().st_size, sha256=digest)
             else:
@@ -458,10 +469,10 @@ def main():
     arms = {"pq": make}
     if args.rates:
         entropy.check()
-        if args.residual_bands or args.exact_repairs:
+        if args.residual_bands or repack:
             entropy.check_bands()
             record("band_checks", passed=True)
-        if args.value_rans or args.conditional_levels or args.residual_bands or args.exact_repairs:
+        if args.value_rans or args.conditional_levels or args.residual_bands or repack:
             record("entropy_checks", passed=True)
         if args.marginal or measure_output:
             check_marginal(frozen.Frozen.unpack)
@@ -504,6 +515,8 @@ def main():
         encode = build
         if name in pairing.PROFILES:
             encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, layout_mode=name)
+        elif name in affine.PROFILES:
+            encode = affine.factory(arms["band_repack"], name, packet_cap(name), model)
         elif name in distill.PROFILES:
             parent = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model,
                                    innovation="centroid34")
