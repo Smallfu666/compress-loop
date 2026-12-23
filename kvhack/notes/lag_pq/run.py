@@ -13,13 +13,13 @@ import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
 from notes.lag_pq import (anchor, attention, codec, distill, entropy, feedback, moments, pairing, pq, predictor, probe,
-                          projected, rates, response, separation, side, value)
+                          projected, rates, repairs, response, separation, side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
 
 CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS,
-                       *distill.PROFILES, *rates.LEVELS, *rates.BANDS)
+                       *distill.PROFILES, *rates.LEVELS, *rates.BANDS, *repairs.PROFILES)
 
 
 def prefill(model, ids):
@@ -125,7 +125,7 @@ def train_value(frozen, model, chunks, params, sink, path, learner):
 
 
 def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False, measure_values=None,
-               compare_v_symbols=False):
+               compare_v_symbols=False, compare_repack=True):
     kv = prefill(model, ids)
     order, sizes = layout(ids[1:], 1)
     roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
@@ -145,12 +145,17 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     buf = io.BytesIO()
     queries = [harness.ST["queries"][i] for i in range(len(kv))]
     packet = encoder.compress(kv, queries, {"input_ids": ids[None]})
-    if name in response.PROFILES or name in distill.PROFILES:
-        control = "centroid34" if name in distill.PROFILES else "calibrated"
+    if name in response.PROFILES or name in distill.PROFILES or name in repairs.PROFILES:
+        if name in repairs.PROFILES:
+            parent, event = "band_repack", "repair"
+        elif name in distill.PROFILES:
+            parent, event = "centroid34", "distill"
+        else:
+            parent, event = "calibrated", "response"
         base = io.BytesIO()
         torch.save(packet[0], base)
-        assert base.getvalue() == (out.parent / control / "wire.pt").read_bytes()
-        record("distill" if name in distill.PROFILES else "response", arm=name, identical_base=True, **encoder.last_stats)
+        assert base.getvalue() == (out.parent / parent / "wire.pt").read_bytes()
+        record(event, arm=name, identical_base=True, **encoder.last_stats)
     if name in rates.VALUE_FITS or rates.VALUE_RANS.get(name) == 34:
         control = torch.load(out.parent / "calibrated" / "wire.pt", weights_only=True)
         old = control[0][3][4][1:]
@@ -175,17 +180,20 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     size = buf.tell()
     (out / "wire.pt").write_bytes(buf.getvalue())
     restored = decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
-    if name in distill.PROFILES:
-        control = torch.load(out.parent / "centroid34" / "wire.pt", weights_only=True)
-        before = decoder.decompress((control, None))
+    if name in distill.PROFILES or name in repairs.PROFILES:
+        before = decoder.decompress((torch.load(out.parent / parent / "wire.pt", weights_only=True), None))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
-            assert torch.equal(k, new_k) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
+            assert torch.equal(k[:, :, -64:], new_k[:, :, -64:]) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
+            if name in distill.PROFILES or name == "exact_v":
+                assert torch.equal(k, new_k)
+            elif name == "exact_k":
+                assert torch.equal(v, new_v)
     for src, dst in zip(kv, restored, strict=True):
         for x, y in zip(src, dst, strict=True):
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
-    if name == "band_repack":
+    if name == "band_repack" and compare_repack:
         assert digest == (out.parent / "v50" / "expected").read_text()
         assert size <= (out.parent / "v50" / "wire.pt").stat().st_size
         record("lossless_repack", arm=name, match=True, **encoder.last_stats)
@@ -282,6 +290,7 @@ def main():
     variant.add_argument("--prefix-distill", action="store_true")
     variant.add_argument("--conditional-levels", action="store_true")
     variant.add_argument("--residual-bands", action="store_true")
+    variant.add_argument("--exact-repairs", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
@@ -289,7 +298,7 @@ def main():
     if args.replicate and not args.value_rans:
         parser.error("--replicate requires --value-rans")
     frozen_predictor = (args.pairing or args.response_maps or args.innovation_fit or args.value_rans
-                        or args.prefix_distill or args.conditional_levels or args.residual_bands)
+                        or args.prefix_distill or args.conditional_levels or args.residual_bands or args.exact_repairs)
     learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
         learner = projected if args.projected else value
@@ -332,6 +341,8 @@ def main():
         profiles = ("anchor", "calibrated", "v50", *rates.LEVELS)
     elif args.residual_bands:
         profiles = ("anchor", "calibrated", "v50", *rates.BANDS)
+    elif args.exact_repairs:
+        profiles = ("band_repack", *repairs.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -355,7 +366,10 @@ def main():
 
     def decoder_type(name):
         rate = "calibrated" if name in CALIBRATED_VARIANTS else name
-        build = codec.factory(frozen, rate=rate, reference=sink, value_model=value_model)
+        build = codec.factory(frozen, rate=rate, reference=sink, value_model=value_model,
+                              innovation="band_repack" if args.exact_repairs else None)
+        if name in repairs.PROFILES:
+            return repairs.factory(build, name, packet_cap(name))
         if name in distill.PROFILES:
             return distill.factory(build, name, packet_cap(name))
         return response.factory(frozen, build, name, packet_cap(name)) if name in response.PROFILES else build
@@ -422,6 +436,9 @@ def main():
             elif args.prefix_distill:
                 distill.check()
                 record("distill_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+            elif args.exact_repairs:
+                repairs.check()
+                record("repair_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.value_rans or args.conditional_levels or args.residual_bands:
                 record("frozen_predictor", size=value_path.stat().st_size, sha256=digest)
             else:
@@ -441,10 +458,10 @@ def main():
     arms = {"pq": make}
     if args.rates:
         entropy.check()
-        if args.residual_bands:
+        if args.residual_bands or args.exact_repairs:
             entropy.check_bands()
             record("band_checks", passed=True)
-        if args.value_rans or args.conditional_levels or args.residual_bands:
+        if args.value_rans or args.conditional_levels or args.residual_bands or args.exact_repairs:
             record("entropy_checks", passed=True)
         if args.marginal or measure_output:
             check_marginal(frozen.Frozen.unpack)
@@ -500,7 +517,8 @@ def main():
         for name, pair in pairs.items():
             (out / name).mkdir()
             diagnostic(model, check, *pair, out / name, name, measure_output=measure_output,
-                       measure_values=frozen if learner is predictor else None, compare_v_symbols=args.value_rans)
+                       measure_values=frozen if learner is predictor else None, compare_v_symbols=args.value_rans,
+                       compare_repack=args.residual_bands)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:

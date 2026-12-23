@@ -255,3 +255,11 @@ Compare levels on K only, V only or both with `v50`, calibrated and anchor. The 
 * `band_joint` performs both step searches in the banded layout. Form V innovations using the keys received by the decoder. The remaining K budget determines the number of side groups.
 
 Compare all three with anchor, calibrated and v50. The measured packet includes all tables, IDs and tensor headers. A rate gain from repacking preserves any quality loss already present in v50.
+
+## Exact repairs for frequently read rows
+
+[#303](https://github.com/Smallfu666/compress-loop/issues/303) uses `--exact-repairs` on both rate commands. Start with the complete #301 `band_repack` reconstruction, including the learned V prediction. An exact repair replaces a single key or value for one layer, head and position. Send the original 128 BF16 elements and an int32 index. Rank by the squared change in attention output from that replacement alone, summed over the four grouped query heads and first 48 of the last 64 prefix queries. They attend to earlier rows including the exact first position. Leave position zero and the final 64 rows untouched.
+
+For values, the change is pᵢ Δvᵢ, so the score is ‖Δvᵢ‖² ∑ⱼ pⱼᵢ². For keys, use the single-row formula from #273 with Δv = 0 and the current decoded output as target. Negating the gain gives the squared change. This criterion can overestimate the benefit of several simultaneous corrections, especially when their errors cancel.
+
+Compare `exact_k`, `exact_v` and the pooled ranking `exact_mix` with `band_repack`. Fit the largest prefix of each ranking that fits after serialization. Each diagnostic checks the embedded packet against the control byte for byte. Replay requires only the fixed files and the packet.
