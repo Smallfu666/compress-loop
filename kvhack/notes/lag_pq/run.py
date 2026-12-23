@@ -332,17 +332,19 @@ def main():
     variant.add_argument("--prefix-reread", action="store_true")
     variant.add_argument("--recall-shrinkage", action="store_true")
     variant.add_argument("--stable-recall", action="store_true")
+    variant.add_argument("--span-coverage", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
-    if args.stable_recall:
+    stable = args.stable_recall or args.span_coverage
+    if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     if args.replicate and not args.value_rans:
         parser.error("--replicate requires --value-rans")
     repack = (args.exact_repairs or args.prefix_affine or args.contextual_values or args.copy_calibration
-              or args.prefix_reread or args.recall_shrinkage or args.stable_recall)
+              or args.prefix_reread or args.recall_shrinkage or stable)
     frozen_predictor = (args.pairing or args.response_maps or args.innovation_fit or args.value_rans
                         or args.prefix_distill or args.conditional_levels or args.residual_bands or repack)
     learner = predictor if args.predict_values or frozen_predictor else None
@@ -401,6 +403,8 @@ def main():
         profiles = ("band_repack", "copy_both", *recall.SHRINK)
     elif args.stable_recall:
         profiles = ("band_repack", *recall.STABLE)
+    elif args.span_coverage:
+        profiles = ("band_repack", "stable_full", *recall.COVERAGE)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -515,7 +519,7 @@ def main():
             elif args.contextual_values:
                 neighbors.check()
                 record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
-            elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or args.stable_recall:
+            elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or stable:
                 recall.check()
                 record("recall_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
                 if args.prefix_reread:
@@ -641,7 +645,7 @@ def main():
         for name, pair in pairs.items():
             row = harness.run_item(model, tok, *pair, item)
             harness.check_hooks(model)
-            if args.stable_recall:
+            if stable:
                 assert torch.are_deterministic_algorithms_enabled() == deterministic
                 assert torch.is_deterministic_algorithms_warn_only_enabled() == warn_only
             assert row["kept_frac"] == 1 and not harness.ST["masks"] and harness.ST["observe"] is None
