@@ -271,3 +271,13 @@ Compare `exact_k`, `exact_v` and the pooled ranking `exact_mix` with `band_repac
 `kv_gain` fits one K and one V multiplier per layer and KV head, shared across all non-first positions before the final 64. `kv_affine` adds one V shift vector per head in units of the decoded head RMS. Initialize at identity and take eight negative gradient-sign steps with sizes 0.016, 0.012, 0.008 and 0.004, each twice. Only the correction parameters are optimized.
 
 Send FP16 gains and, for the second arm, a signed int8 shift with one FP32 scale per head. Test the rounded correction both on the fitting continuation and on the concatenation of eight earlier eight-token excerpts. Accept only when both divergences decrease and the measured packet fits. This second probe uses the same prefix and participates in selection. It cannot establish generalization. The decoder uses the stored parameters without a model.
+
+## Predicting V residuals from nearby decoded rows
+
+[#307](https://github.com/Smallfu666/compress-loop/issues/307) uses `--contextual-values` with both rate commands. Each arm keeps the #301 packet. Regenerate three WikiText training caches and decode each through the side correction before applying any learned V correction. The target is the remaining standardized V error. Fit the #285 rank-192 ridge estimator on the first two windows, then estimate gains on the third. Reset the SVD seed to 307 for each estimator.
+
+* `matched_now` uses the 3072 current features. The training quantizer now matches the deployed K and V packets.
+* `neighbors` appends the previous and next decoded rows, keeping the first 512 K and 256 V coordinates from each of the two blocks in each neighbor.
+* `interactions` instead appends elementwise products of the corresponding current and neighboring features after standardizing them within each prefix.
+
+The future neighbor lies inside the received prefix. Missing rows contribute zero, and no position crosses a training window boundary. Save one predictor per variant in the diagnostic directory. Only its own predictor counts toward each variant's fixed size. Check byte-identical diagnostic packets and unchanged keys, then measure paired performance on the original 13 items.

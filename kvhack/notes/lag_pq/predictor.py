@@ -35,12 +35,12 @@ def _predict(model, x):
     return (z @ b).view(len(x), 288, 128)
 
 
-def load(asset):
+def load(asset, *, width=3072):
     mean, scale, a, basis, gains = asset
     if basis[0].dtype != torch.int8 or basis[0].shape != (value.RANK, 288, 128) or basis[1].shape != (value.RANK, 288, 1):
         raise ValueError("invalid value synthesis basis")
-    for t, shape, dtype in ((mean, (3072,), torch.float32), (scale, (3072,), torch.float32),
-                            (a, (3073, value.RANK), torch.float16), (gains, (1, 288, 1), torch.float16),
+    for t, shape, dtype in ((mean, (width,), torch.float32), (scale, (width,), torch.float32),
+                            (a, (width + 1, value.RANK), torch.float16), (gains, (1, 288, 1), torch.float16),
                             (basis[1], (value.RANK, 288, 1), torch.float32)):
         if t.dtype != dtype or t.shape != shape or not torch.isfinite(t).all():
             raise ValueError("invalid value regression parameters")
@@ -53,7 +53,8 @@ def fit(inputs, errors):
     mean, scale, a, b = solve(torch.cat(inputs[:2]), torch.cat(errors[:2]), value.RANK)
     basis = value._quantize(b.contiguous().view(value.RANK, 288, 128))
     asset = mean.cpu(), scale.cpu(), a.half().cpu(), basis
-    x = _predict(load((*asset, torch.ones(1, 288, 1, dtype=torch.float16))), inputs[2])
+    provisional = (*asset, torch.ones(1, 288, 1, dtype=torch.float16))
+    x = _predict(load(provisional, width=mean.numel()), inputs[2])
     y = errors[2].view_as(x)
     gain = _gain(x, y, (0, 2))
     total = y.square().sum()
