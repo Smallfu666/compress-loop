@@ -366,12 +366,13 @@ def main():
     variant.add_argument("--haar-precision", action="store_true")
     variant.add_argument("--radial-residual", action="store_true")
     variant.add_argument("--local-information", action="store_true")
+    variant.add_argument("--second-view", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
     stable = (args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
-              or args.haar_precision or args.radial_residual or args.local_information)
+              or args.haar_precision or args.radial_residual or args.local_information or args.second_view)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -449,6 +450,8 @@ def main():
         profiles = ("band_repack", "step_balanced", *radial.PROFILES)
     elif args.local_information:
         profiles = ("band_repack", "step_balanced", *recall.INFORMATION)
+    elif args.second_view:
+        profiles = ("band_repack", "step_balanced", *recall.SECOND)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -673,7 +676,7 @@ def main():
     harness.check_hooks(model)
     if args.diagnostic_only:
         return
-    if args.haar_precision or args.radial_residual or args.local_information:
+    if args.haar_precision or args.radial_residual or args.local_information or args.second_view:
         del pairs["band_repack"]
     if args.separate:
         separation.check()
