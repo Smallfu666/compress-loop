@@ -157,7 +157,16 @@ def check(frozen):
             raise AssertionError("invalid map accepted")
     score, _, _ = _proposals(frozen, (k, v), (k, v), q, (0, 1))
     assert not (score > 0).any()
-    p = torch.randn(8, 128, 9, device="cuda").softmax(-1)[:, :, 1:]
-    error = torch.randn(8, 8, 128, device="cuda")
-    bound = (p.sum(1).unsqueeze(-1) * error.square()).sum((1, 2))
-    assert ((p @ error).square().sum((1, 2)) <= bound + 1e-5).all()
+
+    # Equal and opposite residuals cancel unless the fit uses each head's attention mass.
+    k[:, :, 2, 0], k[:, :, 3, 0] = -1, 0
+    target = v.clone()
+    target[:, :, 1, 1], target[:, :, 2, 1] = 1.25, .75
+    q[..., 0] = 32
+    q.view(8, 4, 64, 128)[1::2, :, :, 0] = -32
+    score, _, fitted = _proposals(frozen, (k, target), (k, v), q, (1,), weighted=True)
+    change = _update(v[0, :, 1:4], v[0, :, 1:4], fitted)[:, 0, 1] - 1
+    assert (score > 0).all() and (change[::2] > 0).all() and (change[1::2] < 0).all()
+    q[:, :, 32:48].neg_()
+    score, _, again = _proposals(frozen, (k, target), (k, v), q, (1,), weighted=True)
+    assert (score < 0).all() and torch.equal(again, fitted)
