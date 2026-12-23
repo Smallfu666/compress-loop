@@ -268,7 +268,10 @@ def main():
     variant.add_argument("--prefix-distill", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
+    parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
+    if args.replicate and not args.value_rans:
+        parser.error("--replicate requires --value-rans")
     frozen_predictor = args.pairing or args.response_maps or args.innovation_fit or args.value_rans or args.prefix_distill
     learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
@@ -356,14 +359,19 @@ def main():
     assert os.environ["KVH_DATA"] == harness.DATA
     assert torch.cuda.device_count() == 1 and torch.ones(1, device="cuda").item() == 1
     out.mkdir(exist_ok=False)
+    skip = 2 if args.replicate else 8
     if not args.diagnostic_only:
-        items, hashes = panel([4096], 1, 8)
+        items, hashes = panel([4096], 1, skip)
+        if args.replicate:
+            _, original = panel([4096], 1, 8)
+            assert set(hashes).isdisjoint(original)
+            record("replication", primary="v50", disjoint=True, count=len(hashes))
     torch.manual_seed(262)
     path = os.environ["AR_MODEL"]
     tok = AutoTokenizer.from_pretrained(path, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, device_map="cuda",
                                                 local_files_only=True, attn_implementation="kvh").eval()
-    record("setup", protocol=harness.PROTOCOL, seed=262, panel_seed="kvh", skip=8,
+    record("setup", protocol=harness.PROTOCOL, seed=262, panel_seed="kvh", skip=skip,
            gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
            transformers=transformers.__version__)
     if not existing:
