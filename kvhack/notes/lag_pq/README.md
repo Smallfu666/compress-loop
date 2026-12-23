@@ -324,3 +324,7 @@ The folded cache enters the #301 codec with the original queries. The #309 copy 
 [#318](https://github.com/Smallfu666/compress-loop/issues/318) uses `--span-coverage` for encoding and replay with the same deterministic fitting setup. Take three distinct eight-token spans in each of the 16 bins, aligned to the start, middle and end. If a bin would have fewer than 24 tokens, keep only the original start view throughout. Each view runs separately against the same cache.
 
 `span_pool` fits the original six steps on start spans. `span_cycle` cycles through start, middle and end twice. Both send the full rounded correction only if the mean loss across views decreases separately for the even and odd bins. This increases encoder work without adding decoder state. Compare with `stable_full` and `band_repack`.
+
+## Selecting a rounded step
+
+[#320](https://github.com/Smallfu666/compress-loop/issues/320) uses `--recall-path` for encoding and replay. Keep the deterministic `stable_full` trajectory on the original start spans. At each of six steps, round the offsets and measure both copy losses. For `step_balanced`, discard steps failing to reduce either loss strictly. Minimize the larger of the two fractions of original loss remaining, breaking ties toward earlier steps. A zero initial loss on either split precludes strict improvement. If no step qualifies, send only the base reconstruction. The packet contains at most one correction.

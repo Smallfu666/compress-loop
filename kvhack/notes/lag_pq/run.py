@@ -333,11 +333,12 @@ def main():
     variant.add_argument("--recall-shrinkage", action="store_true")
     variant.add_argument("--stable-recall", action="store_true")
     variant.add_argument("--span-coverage", action="store_true")
+    variant.add_argument("--recall-path", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
-    stable = args.stable_recall or args.span_coverage
+    stable = args.stable_recall or args.span_coverage or args.recall_path
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -405,6 +406,8 @@ def main():
         profiles = ("band_repack", *recall.STABLE)
     elif args.span_coverage:
         profiles = ("band_repack", "stable_full", *recall.COVERAGE)
+    elif args.recall_path:
+        profiles = ("band_repack", "stable_full", "step_balanced")
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
