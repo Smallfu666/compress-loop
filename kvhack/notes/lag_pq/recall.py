@@ -5,6 +5,37 @@ import torch
 from notes.lag_pq import channel, distill, response
 
 
+SHRINK = ("copy_min", "copy_kl")
+PROFILES = (*channel.PROFILES, *SHRINK)
+
+
+def _retains(old, full, candidate):
+    return all(before - now >= .5 * (before - after)
+               for before, after, now in zip(old, full, candidate, strict=True))
+
+
+def _select(name, code, decoded, losses, old, full, model, kv, ids):
+    tail = ids[:, -64:]
+    teacher = distill._log_probs(model, kv, tail)[0] if name == "copy_kl" else None
+    choices = []
+    for scale in (.25, .5, 1.):
+        proposal = channel.pack(channel.offsets(code) * scale) if scale < 1 else code
+        cache = channel.apply(decoded, proposal, channel.PROFILES["copy_both"])
+        result = losses(cache) if scale < 1 else full
+        if not all(map(math.isfinite, result)):
+            raise ValueError("nonfinite scaled recall loss")
+        if not _retains(old, full, result):
+            continue
+        if teacher is None:
+            return proposal, scale, result
+        kl = float(distill._kl(teacher, distill._log_probs(model, cache, tail)[0]))
+        if not math.isfinite(kl):
+            raise ValueError("nonfinite tail divergence")
+        choices.append((kl, scale, proposal, result))
+    _, scale, proposal, result = min(choices, key=lambda x: x[:2])
+    return proposal, scale, result
+
+
 def _probes(ids):
     bins = torch.arange(16, device=ids.device)
     starts = 1 + bins * (ids.size(1) - 65) // 16
@@ -38,7 +69,7 @@ def _fit(model, decoded, ids, teacher, kinds):
 
 
 def factory(parent, name, cap, model=None):
-    kinds = channel.PROFILES[name]
+    kinds = channel.PROFILES["copy_both" if name in SHRINK else name]
 
     class Recall(parent):
         @torch.no_grad()
@@ -70,6 +101,12 @@ def factory(parent, name, cap, model=None):
             if not all(map(math.isfinite, (a, b, c, d))):
                 raise ValueError("nonfinite recall loss")
             accept = c < a and d < b
+            if accept and name in SHRINK:
+                self.last_stats.update(full_fit=c, full_check=d)
+                code, scale, (c, d) = _select(name, code, decoded, losses, (a, b), (c, d),
+                                              model, kv, info["input_ids"])
+                self.last_stats.update(scale=scale)
+                assert response._size((body, code)) <= cap * n
             self.last_stats.update(accepted=accept, fit=True, old_fit=a, old_check=b, new_fit=c, new_check=d)
             return body, code if accept else None
 
@@ -82,6 +119,12 @@ def factory(parent, name, cap, model=None):
 
 def check():
     channel.check()
+    assert _retains((4., 8.), (2., 4.), (3., 6.))
+    assert not _retains((4., 8.), (2., 4.), (2., 6.1))
+    q = torch.tensor([-.08, -.04, .04, .08])
+    for scale in (.25, .5, 1.):
+        shrunk = channel.pack(channel.offsets(channel.pack(q)) * scale)
+        assert torch.equal(shrunk, channel.pack(q * scale))
     for n in (193, 355):
         a, b = _probes(torch.arange(n, device="cuda")[None])
         ids = torch.stack((a.view(8, 8), b.view(8, 8)), 1).reshape(16, 8)
