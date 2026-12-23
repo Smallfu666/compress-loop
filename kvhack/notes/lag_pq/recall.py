@@ -3,15 +3,16 @@ import math
 
 import torch
 
-from notes.lag_pq import channel, distill, radial, response, side
-from solutions.latent_residual import _rotate, _tree
+from notes.lag_pq import channel, codec, distill, radial, response, side
+from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
 
 SHRINK = ("copy_min", "copy_kl")
 STABLE = {"stable_full": "copy_both", "stable_min": "copy_min", "stable_kl": "copy_kl"}
 COVERAGE = ("span_pool", "span_cycle")
 ROOT = {"root_step": math.sqrt(2), "detail_step": 1 / math.sqrt(2)}
-PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES)
+INFORMATION = ("rare_step", "transition_step")
+PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -119,6 +120,7 @@ def factory(parent, name, cap, model=None):
 
     class Recall(parent):
         root_weight = ROOT.get(name, 1.)
+        information = name if name in INFORMATION else None
 
         def _side_wire(self, base, packed, gain, budget):
             wire = super()._side_wire(base, packed, gain, budget)
@@ -215,6 +217,19 @@ def factory(parent, name, cap, model=None):
 
 def check():
     channel.check()
+    keys = torch.zeros(80, dtype=torch.int16)
+    for mode in INFORMATION:
+        assert not codec._priority(keys, mode).any()
+        varied = keys.clone()
+        varied[40] = -1
+        flags = codec._priority(varied, mode)
+        assert 0 < flags.sum() <= 10 and flags[40]
+        (_, levels), weights = _plan(list(range(80)), [80], "cuda", flags, 2 * BASE_STEP)
+        original = torch.arange(240, device="cuda").float().view(80, 3)
+        z = original * weights
+        _rotate(z, levels)
+        _rotate(z, reversed(levels))
+        torch.testing.assert_close(z / weights, original, atol=1e-4, rtol=1e-5)
     roots, plan = _tree([1, 2, 0, 3], [3, 1], "cuda")
     x = torch.arange(16, dtype=torch.float32, device="cuda").reshape(4, 4)
     for weight in ROOT.values():

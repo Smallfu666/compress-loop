@@ -1,9 +1,12 @@
 """K-first product codes on the prediction errors of two 18-layer blocks."""
+from collections import Counter
+import math
+
 import torch
 
 from notes.lag_pq import anchor, attention, feedback, moments, pairing, pq, predictor, probe, rates, side, value
 from notes.latent_residual.conditional import layout
-from solutions.latent_residual import _rotate, _tree
+from solutions.latent_residual import BASE_STEP, _plan, _rotate
 
 
 def labels(ids):
@@ -35,11 +38,35 @@ def fit(ids, x, embedding):
     return torch.linalg.solve(gram, a.T @ x).half().cpu()
 
 
-def center(codes, h, plan):
+def _priority(keys, mode):
+    if mode is None:
+        return None
+    ids = keys.tolist()
+    if mode == "rare_step":
+        counts = Counter(ids)
+        info = [math.log(len(ids) / counts[k]) for k in ids]
+    elif mode == "transition_step":
+        counts = Counter(ids[:-1])
+        pairs = Counter(zip(ids, ids[1:]))
+        info = [0.] + [math.log(counts[a] / pairs[a, b]) for a, b in zip(ids, ids[1:])]
+    else:
+        raise ValueError("unknown information weight")
+    score = []
+    for i in range(len(ids)):
+        window = info[max(i - 4, 0):i + 5]
+        score.append(round(math.fsum(window) / len(window), 10))
+    cutoff = sorted(score, reverse=True)[len(ids) // 8]
+    return torch.tensor([s > cutoff for s in score], dtype=torch.bool)
+
+
+def center(codes, h, plan, scales=None):
     result = []
     for (k, v, cross), pred in zip(codes, h.split(1536, 1), strict=True):
         k = k - pred[:, :1024]
         v = v - pred[:, 1024:]
+        if scales is not None:
+            k.mul_(scales)
+            v.mul_(scales)
         _rotate(k, plan)
         _rotate(v, plan)
         result.append((k, v, cross))
@@ -69,6 +96,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
 
     class Codec(frozen.Frozen):
         root_weight = 1.
+        information = None
 
         def __init__(self, params):
             super().__init__(None, None)
@@ -81,7 +109,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             if not (2 <= n <= 32768 and keys.shape == (n - 1,) and keys.dtype == torch.int16
                     and len(order) == len(keys) and (rate or len(ids) == len(keys))):
                 raise ValueError("invalid lag packet")
-            roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+            flags = _priority(keys, self.information)
+            (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
             if rate:
                 z = rates.decode(ids, scales, self.books, n - 1)
             elif fp32:
@@ -95,6 +124,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             if self.root_weight != 1.:
                 z[roots] /= self.root_weight
             _rotate(z, reversed(plan))
+            if weights is not None:
+                z.div_(weights)
             h = design(keys, self.embedding) @ self.regression.cuda().float()
             # Base adds K @ pred in the full V space. Undo its projected
             # contribution from the K centroid, already included in h_V.
@@ -148,8 +179,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             original = self.analyze(kv)
             if layout_mode:
                 order, sizes = pairing.arrange(layout_mode, original, h, order, sizes)
-            roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
-            codes = center(original, h, plan)
+            flags = _priority(keys, self.information)
+            (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
+            codes = center(original, h, plan, weights)
             del original
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
             first = anchor.pack(sink, reference) if anchored else sink
@@ -157,6 +189,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             self.last_stats = {"first_bytes": first_bytes, "edits": 0, "extra_bytes": 0}
             if rate == "calibrated":
                 self.last_stats.update(pairing.energy(codes, roots, plan))
+            if flags is not None:
+                self.last_stats.update(protected=int(flags.sum()))
             if self.root_weight != 1.:
                 for k, v, _ in codes:
                     k[roots] *= self.root_weight
