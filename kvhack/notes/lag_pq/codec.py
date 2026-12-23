@@ -59,6 +59,16 @@ def _priority(keys, mode):
     return torch.tensor([s > cutoff for s in score], dtype=torch.bool)
 
 
+def _unflag(order):
+    if (not isinstance(order, torch.Tensor) or order.device.type != "cpu"
+            or order.dtype != torch.int16 or order.ndim != 1):
+        raise ValueError("invalid signed permutation")
+    flags = order < 0
+    if flags.sum() > len(order) // 16:
+        raise ValueError("too many priority positions")
+    return torch.where(flags, ~order, order), flags
+
+
 def center(codes, h, plan, scales=None):
     result = []
     for (k, v, cross), pred in zip(codes, h.split(1536, 1), strict=True):
@@ -97,6 +107,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
     class Codec(frozen.Frozen):
         root_weight = 1.
         information = None
+        signed_order = False
 
         def __init__(self, params):
             super().__init__(None, None)
@@ -109,7 +120,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             if not (2 <= n <= 32768 and keys.shape == (n - 1,) and keys.dtype == torch.int16
                     and len(order) == len(keys) and (rate or len(ids) == len(keys))):
                 raise ValueError("invalid lag packet")
-            flags = _priority(keys, self.information)
+            if self.signed_order:
+                order, flags = _unflag(order)
+            else:
+                flags = _priority(keys, self.information)
             (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
             if rate:
                 z = rates.decode(ids, scales, self.books, n - 1)
@@ -179,8 +193,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             original = self.analyze(kv)
             if layout_mode:
                 order, sizes = pairing.arrange(layout_mode, original, h, order, sizes)
-            flags = _priority(keys, self.information)
+            flags = info["precision_mask"] if self.signed_order else _priority(keys, self.information)
             (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
+            if self.signed_order:
+                order = torch.where(flags, ~order, order)
             codes = center(original, h, plan, weights)
             del original
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()

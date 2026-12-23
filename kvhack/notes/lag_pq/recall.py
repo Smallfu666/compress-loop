@@ -14,9 +14,26 @@ ROOT = {"root_step": math.sqrt(2), "detail_step": 1 / math.sqrt(2)}
 INFORMATION = ("rare_step", "transition_step")
 SECOND = {"refine_mid": 1, "refine_end": 2}
 MARGIN = ("span_margin", "margin_copy")
+SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
-        *MARGIN, *subspace.PROFILES)
+        *MARGIN, *subspace.PROFILES, *SURPRISE)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
+
+
+def _surprise(logits, ids, radius):
+    target = ids[0, 1:]
+    if logits.shape[:2] != (1, len(target)):
+        raise ValueError("unaligned prefix predictions")
+    losses = [-x.float().log_softmax(-1).gather(1, y[:, None]).flatten()
+              for x, y in zip(logits[0].split(256), target.split(256), strict=True)]
+    scores = torch.cat(losses).tolist()
+    if not all(map(math.isfinite, scores)):
+        raise ValueError("nonfinite prefix surprisal")
+    if radius:
+        windows = (scores[max(0, i-radius):i+radius+1] for i in range(len(scores)))
+        scores = [math.fsum(w) / len(w) for w in windows]
+    cutoff = sorted(scores, reverse=True)[len(scores) // 16]
+    return torch.tensor([s > cutoff for s in scores], dtype=torch.bool)
 
 
 def _refill(base, packed, gain, wire, limit):
@@ -145,6 +162,7 @@ def factory(parent, name, cap, model=None):
     class Recall(parent):
         root_weight = ROOT.get(name, 1.)
         information = name if name in INFORMATION else None
+        signed_order = name in SURPRISE
 
         def _side_wire(self, base, packed, gain, budget):
             wire = super()._side_wire(base, packed, gain, budget)
@@ -155,6 +173,11 @@ def factory(parent, name, cap, model=None):
 
         @torch.no_grad()
         def compress(self, kv, queries, info):
+            if self.signed_order:
+                ids = info["input_ids"]
+                logits = model(input_ids=ids[:, :-1], use_cache=False, logits_to_keep=ids.size(1)-1).logits
+                info = dict(info, precision_mask=_surprise(logits, ids, SURPRISE[name]))
+                del logits
             body = super().compress(kv, queries, info)
             n = body[0][0]
             self.last_stats.update(accepted=False, fit=False, over_budget=False)
@@ -303,6 +326,32 @@ def check_margin():
     loss = _loss(teacher * 0, empty, "span_margin")
     grad, = torch.autograd.grad(loss, trial)
     assert loss == 0 and not grad.any()
+
+
+def check_surprise():
+    ids = torch.zeros(1, 81, device="cuda", dtype=torch.long)
+    ids[0, 41] = 1
+    logits = torch.zeros(1, 80, 2, device="cuda")
+    assert not _surprise(logits, ids, 0).any()
+    logits[0, 40, 0] = 5
+    point = _surprise(logits, ids, 0)
+    span = _surprise(logits, ids, 2)
+    assert point.sum() == 1 and point[40]
+    assert span.sum() == 5 and span[38:43].all()
+    logits.zero_()
+    logits[0, 0, 1] = 5
+    edge = _surprise(logits, ids, 2)
+    assert edge.sum() == 3 and edge[:3].all()
+    order = torch.arange(32767, dtype=torch.int16).flip(0)
+    flags = (order == 32766) | (order == 0)
+    restored, mask = codec._unflag(torch.where(flags, ~order, order))
+    assert torch.equal(restored, order) and torch.equal(mask, flags)
+    for bad in (order.int(), ~order):
+        try:
+            codec._unflag(bad)
+        except ValueError:
+            continue
+        raise AssertionError("accepted invalid signed order")
 
 
 def check():
