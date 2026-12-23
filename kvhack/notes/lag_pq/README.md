@@ -346,3 +346,9 @@ The decoder derives roots from the existing order and group sizes. Divide receiv
 [#326](https://github.com/Smallfu666/compress-loop/issues/326) uses `--radial-residual` on both rate commands. After an accepted #320 correction, project each residual x−y onto the reconstructed head vector y. Clip the coefficient to ±0.25 and approximate the position-by-head matrix with its top four singular directions. Send int8 position factors and FP16 scaled directions for keys in `radial_k` or values in `radial_v`.
 
 Reconstruct the actual gains, clip and apply them to the interior in BF16. Only send the factors if the full packet fits, squared reconstruction error falls for the affected stream, and both copy losses remain below the uncorrected base. Otherwise send the original #320 packet. Use the same profile for replay. The decoder uses no model or prefix probes.
+
+## Local information weighting
+
+[#328](https://github.com/Smallfu666/compress-loop/issues/328) uses `--local-information` on both rate commands. `rare_step` scores each stored label by the negative log of its frequency. `transition_step` instead uses the negative log of its conditional frequency after the previous label. Its first score is zero. Both use only the transmitted low 16 bits, so colliding labels share counts.
+
+Average the scores over the current position and up to four neighbors on each side. Round the mean to ten decimal places to group numerical ties. Select up to one eighth of positions, excluding ties with the first position outside that budget. Double their lag residuals before the weighted Haar transform from #251. Recompute the same weights during decoding and undo them after the inverse transform. This needs no priority bitmap. Both profiles use the #320 checkpoint policy.
