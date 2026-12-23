@@ -227,3 +227,13 @@ For a row of V residuals r and the concatenated selected centroids c, the least-
 The V stream in `v18`, `v34` and `v50` reserves 18, 34 and 50 bytes per row, respectively, with an 8192-byte minimum. Increase or decrease the K budget by the difference from 34 bytes. Leave unused V bytes unspent. The full serialized packet determines the ratio. Only the 34-byte arms hold the main K stream fixed against calibrated on the diagnostic. The selected side corrections can change.
 
 `centroid34` fixes the same integers q as `v34` and tries the single reconstruction step ⟨q,V⟩ / ⟨q,q⟩ across the packet. Keep the old step if the new one is nonpositive or fails to reduce error. The decoder receives just the accepted step. Verify identical V symbols on the diagnostic and replay all six profiles without the model.
+
+## Sparse value corrections from prefix logit gradients
+
+[#296](https://github.com/Smallfu666/compress-loop/issues/296) uses `--prefix-distill` on both rate commands with the frozen #285 files. All three new arms retain the complete centroid34 packet. A correction targets one position and one KV head. Pay four bytes for its index, two for the mean absolute residual and sixteen for 128 signs. Exclude the first and final 64 positions. Rank proposals after rounding the scale to FP16 and the changed value to BF16. Use the actual serialized size to fit the remaining budget.
+
+* `error_v` ranks by the reduction in squared value error.
+* `tail_kl` uses the last 64 tokens of the prefix as a continuation of its earlier cache.
+* `spread_kl` instead appends eight evenly spaced eight-token excerpts from that earlier prefix.
+
+For the last two variants the encoder runs the frozen model with the original and decoded caches. Minimize the mean KL divergence from the original next-token distributions to the decoded ones at those 64 queries. Rank each candidate change Δv by −⟨∇ᵥ KL, Δv⟩. Recompute KL for the actual selected corrections and discard them together if KL does not decrease. These probes are reused for acceptance, so their loss measures fit only. No question is available. The decoder consumes indices, scales and signs without a model or gradients.
