@@ -1,3 +1,4 @@
+import hashlib
 import math
 
 import torch
@@ -6,7 +7,8 @@ from notes.lag_pq import channel, distill, response
 
 
 SHRINK = ("copy_min", "copy_kl")
-PROFILES = (*channel.PROFILES, *SHRINK)
+STABLE = {"stable_full": "copy_both", "stable_min": "copy_min", "stable_kl": "copy_kl"}
+PROFILES = (*channel.PROFILES, *SHRINK, *STABLE)
 
 
 def _retains(old, full, candidate):
@@ -68,8 +70,19 @@ def _fit(model, decoded, ids, teacher, kinds):
     return channel.pack(offsets)
 
 
+def _stable_fit(model, decoded, ids, teacher, kinds):
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        return _fit(model, decoded, ids, teacher, kinds)
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn)
+
+
 def factory(parent, name, cap, model=None):
-    kinds = channel.PROFILES["copy_both" if name in SHRINK else name]
+    policy = STABLE.get(name, name)
+    kinds = channel.PROFILES["copy_both" if policy in SHRINK else policy]
 
     class Recall(parent):
         @torch.no_grad()
@@ -86,7 +99,11 @@ def factory(parent, name, cap, model=None):
                 return _read(distill._log_probs(model, cache, ids)[0], ids)
 
             target = read(kv, fit)
-            code = _fit(model, decoded, fit, target, kinds)
+            if name in STABLE:
+                code = _stable_fit(model, decoded, fit, target, kinds)
+                self.last_stats.update(full_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
+            else:
+                code = _fit(model, decoded, fit, target, kinds)
             if response._size((body, code)) > cap * n:
                 self.last_stats.update(over_budget=True)
                 return body, None
@@ -101,13 +118,15 @@ def factory(parent, name, cap, model=None):
             if not all(map(math.isfinite, (a, b, c, d))):
                 raise ValueError("nonfinite recall loss")
             accept = c < a and d < b
-            if accept and name in SHRINK:
+            if accept and policy in SHRINK:
                 self.last_stats.update(full_fit=c, full_check=d)
-                code, scale, (c, d) = _select(name, code, decoded, losses, (a, b), (c, d),
+                code, scale, (c, d) = _select(policy, code, decoded, losses, (a, b), (c, d),
                                               model, kv, info["input_ids"])
                 self.last_stats.update(scale=scale)
                 assert response._size((body, code)) <= cap * n
             self.last_stats.update(accepted=accept, fit=True, old_fit=a, old_check=b, new_fit=c, new_check=d)
+            if accept and name in STABLE:
+                self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             return body, code if accept else None
 
         def decompress(self, packet):

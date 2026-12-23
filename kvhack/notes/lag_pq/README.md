@@ -312,3 +312,9 @@ The folded cache enters the #301 codec with the original queries. The #309 copy 
 [#314](https://github.com/Smallfu666/compress-loop/issues/314) uses `--recall-shrinkage` on both rate commands. Keep the original #309 acceptance decision. If accepted, try 25%, 50% and 100% of the quantized offsets and round again to the same grid. Require at least half the original reduction on each of the two copy losses.
 
 `copy_min` uses the smallest qualifying scale. `copy_kl` minimizes forward KL from the original model on the last 64 prefix tokens among qualifying scales, breaking ties toward smaller corrections. These tokens participate in selection. The wire format and decoder are unchanged. To confirm a selected variant, pass the same `--arm` to both the confirmation and replay commands.
+
+## Repeating correction fits
+
+[#316](https://github.com/Smallfu666/compress-loop/issues/316) tests whether independent fits agree before measuring a change in scale. The [previous control](https://github.com/Smallfu666/compress-loop/issues/314#issuecomment-8000182516) changed one score at identical packet size. Set `CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting Python. Use `--stable-recall` with both rate commands. Each fit requests deterministic PyTorch algorithms for its six gradient steps, then restores the prior settings before selection and generation.
+
+`stable_full`, `stable_min` and `stable_kl` use the full, smallest qualifying and minimum tail KL policies respectively. Compare the SHA-256 of the full packed correction across all three fits on each prefix. The sent correction hash covers the final rounded offsets only when accepted. Neither hash is needed by the decoder. Use `--arm` for confirmation and replay. Agreement on this hardware does not imply reproducibility across platforms.
