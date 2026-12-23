@@ -228,6 +228,8 @@ The V stream in `v18`, `v34` and `v50` reserves 18, 34 and 50 bytes per row, res
 
 `centroid34` fixes the same integers q as `v34` and tries the single reconstruction step ⟨q,V⟩ / ⟨q,q⟩ across the packet. Keep the old step if the new one is nonpositive or fails to reduce error. The decoder receives just the accepted step. Verify identical V symbols on the diagnostic and replay all six profiles without the model.
 
+For the [pre-registered 4K replication](https://github.com/Smallfu666/compress-loop/issues/294#issuecomment-7986293281), add `--replicate` to the `--rates --value-rans` command and use a fresh output directory. The driver checks the 13 item hashes at skip 2 against the original skip 8 panel. Report v50 as the primary candidate regardless of how the other arms rank. The item hashes cover the full examples, so background text can still overlap. Both panels are public.
+
 ## Sparse value corrections from prefix logit gradients
 
 [#296](https://github.com/Smallfu666/compress-loop/issues/296) uses `--prefix-distill` on both rate commands with the frozen #285 files. All three new arms retain the complete centroid34 packet. A correction targets one position and one KV head. Pay four bytes for its index, two for the mean absolute residual and sixteen for 128 signs. Exclude the first and final 64 positions. Rank proposals after rounding the scale to FP16 and the changed value to BF16. Use the actual serialized size to fit the remaining budget.
