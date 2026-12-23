@@ -370,3 +370,9 @@ Use the same map during gradient fitting, rounded checkpoint selection and stand
 [#334](https://github.com/Smallfu666/compress-loop/issues/334) uses `--span-margin` on both rate commands. For each split and each of the last four token offsets, take the eight observed tokens from the prefix spans. Exclude every occurrence of the target token from its rivals. The margin is the log probability of the target minus that of the most probable rival, or zero if no rival remains. Compute it separately on the original and reconstructed caches.
 
 `span_margin` averages squared positive margin shortfalls over positions with positive original margins. The loss is zero when none qualify. `margin_copy` adds the original #320 loss with unit weight. Use the same objective for fitting and checking all six rounded steps. Calibration uses only the prefix, with separate rivals for even and odd bins. Packet format and decoding are unchanged.
+
+## Prefix-specific residual subspace
+
+[#336](https://github.com/Smallfu666/compress-loop/issues/336) uses `--prefix-subspace` on both rate commands. Before #320, form a matrix of original minus decoded keys after RoPE (`prefix_svd_k`) or values (`prefix_svd_v`). Each interior position has 36,864 coordinates. Exclude position zero and the last 64 positions. Use a seeded randomized SVD with eight oversampling columns and two power iterations. Limit rank to eight and reduce it until the serialized packet fits with room for a full channel correction.
+
+Each right singular vector costs 5,184 bytes for one sign per coordinate and one FP16 mean absolute magnitude per head. Fit the position coefficients to these decoded directions with ridge penalty 0.0001, then quantize to int8 with one FP32 scale per direction. Keep the factors only if they reduce squared error after BF16 rounding. Run the original six-step calibration on that reconstruction. The decoder adds the transmitted factors before applying any channel correction.
