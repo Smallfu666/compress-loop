@@ -108,6 +108,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         root_weight = 1.
         information = None
         signed_order = False
+        far_kind = None
 
         def __init__(self, params):
             super().__init__(None, None)
@@ -126,7 +127,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 flags = _priority(keys, self.information)
             (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
             if rate:
-                z = rates.decode(ids, scales, self.books, n - 1)
+                z = rates.decode(ids, scales, self.books, n - 1, weighted_values=self.far_kind == 1)
             elif fp32:
                 if ids.shape != (n - 1, 3072) or ids.dtype != torch.float32 or scales is not None:
                     raise ValueError("invalid FP32 control")
@@ -215,8 +216,13 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             budget = None
             if rate:
                 saved = sink.numel() * sink.element_size() - first_bytes
+                gain = None
+                if self.far_kind is not None:
+                    gain = rates.far_weights(kv, queries, self.blocks, self.far_kind, self.last_stats)
                 data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
                                             innovation=innovation,
+                                            key_gain=gain if self.far_kind == 0 else None,
+                                            value_gain=gain if self.far_kind == 1 else None,
                                             stats=self.last_stats if innovation else None)
             elif fp32:
                 values = [part for k, v, cross in codes

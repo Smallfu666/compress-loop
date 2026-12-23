@@ -15,8 +15,9 @@ INFORMATION = ("rare_step", "transition_step")
 SECOND = {"refine_mid": 1, "refine_end": 2}
 MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
+FAR = {"far_k": 0, "far_v": 1}
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
-        *MARGIN, *subspace.PROFILES, *SURPRISE)
+        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -163,6 +164,7 @@ def factory(parent, name, cap, model=None):
         root_weight = ROOT.get(name, 1.)
         information = name if name in INFORMATION else None
         signed_order = name in SURPRISE
+        far_kind = FAR.get(name)
 
         def _side_wire(self, base, packed, gain, budget):
             wire = super()._side_wire(base, packed, gain, budget)
