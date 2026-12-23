@@ -13,7 +13,7 @@ import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
 from notes.lag_pq import (anchor, attention, codec, entropy, feedback, moments, pairing, pq, predictor, probe, projected,
-                          rates, separation, side, value)
+                          rates, response, separation, side, value)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -111,7 +111,14 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     energy = lagged[detail].square().sum() / raw[detail].square().sum()
     buf = io.BytesIO()
     queries = [harness.ST["queries"][i] for i in range(len(kv))]
-    torch.save(encoder.compress(kv, queries, {"input_ids": ids[None]}), buf)
+    packet = encoder.compress(kv, queries, {"input_ids": ids[None]})
+    if name in response.PROFILES:
+        base = io.BytesIO()
+        torch.save(packet[0], base)
+        assert base.getvalue() == (out.parent / "calibrated" / "wire.pt").read_bytes()
+        record("response", arm=name, identical_base=True, **encoder.last_stats)
+    torch.save(packet, buf)
+    del packet
     size = buf.tell()
     (out / "wire.pt").write_bytes(buf.getvalue())
     restored = decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
@@ -136,7 +143,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
 def packet_cap(name):
     if name in rates.CORRECTIONS:
         return 245
-    if name in pairing.PROFILES:
+    if name in pairing.PROFILES or name in response.PROFILES:
         return rates.PROFILES["calibrated"][0]
     return 240 if name == "pq" else rates.PROFILES[name][0]
 
@@ -207,10 +214,12 @@ def main():
     variant.add_argument("--projected", action="store_true")
     variant.add_argument("--predict-values", action="store_true")
     variant.add_argument("--pairing", action="store_true")
+    variant.add_argument("--response-maps", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     args = parser.parse_args()
-    learner = predictor if args.predict_values or args.pairing else None
+    frozen_predictor = args.pairing or args.response_maps
+    learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
         learner = projected if args.projected else value
     anchored = args.joint or args.moments or args.separate or learner is not None
@@ -240,6 +249,8 @@ def main():
         profiles = ("anchor", *predictor.PROFILES)
     elif args.pairing:
         profiles = ("anchor", "calibrated", *pairing.PROFILES)
+    elif args.response_maps:
+        profiles = ("anchor", "calibrated", *response.PROFILES)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -249,15 +260,16 @@ def main():
     reference_path = out / "reference.pt"
     if learner:
         value_path = out / (learner.__name__.split(".")[-1] + ".pt")
-    if args.pairing:
+    if frozen_predictor:
         value_path = params.with_name("predictor.pt")
         digest = hashlib.sha256(value_path.read_bytes()).hexdigest()
         if digest != "f3ba95e68be22f8fd2b98a97105dcd27a19a6940d4bf25d91788ad88063e63e0":
             raise ValueError("expected the frozen #285 predictor")
 
     def decoder_type(name):
-        rate = "calibrated" if name in pairing.PROFILES else name
-        return codec.factory(frozen, rate=rate, reference=sink, value_model=value_model)
+        rate = "calibrated" if name in pairing.PROFILES or name in response.PROFILES else name
+        build = codec.factory(frozen, rate=rate, reference=sink, value_model=value_model)
+        return response.factory(frozen, build, name, packet_cap(name)) if name in response.PROFILES else build
 
     value_model = None
     sink = None
@@ -306,6 +318,9 @@ def main():
             if args.pairing:
                 pairing.check()
                 record("pairing_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
+            elif args.response_maps:
+                response.check(frozen)
+                record("response_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             else:
                 train_value(frozen, model, (first, second, third), params, sink, value_path, learner)
             asset = torch.load(value_path, weights_only=True, map_location="cpu")

@@ -201,3 +201,13 @@ Start with the 3072 projected K and V coordinates minus the lag prediction, befo
 * `spatial_tree` applies the geometric ordering to the single tree.
 
 When group membership is fixed, root energy is invariant to within-group permutations and so is total detail energy. Use that fraction as a consistency check. Compare the first level's fraction of squared energy and mean absolute transformed coefficient to check how well the permutation concentrates the signal. Use measured packet sizes and paired scores to judge the codec.
+
+## Fitting sparse value updates to prefix responses
+
+[#289](https://github.com/Smallfu666/compress-loop/issues/289) uses `--response-maps` on both rate commands. Put the frozen [#285](https://github.com/Smallfu666/compress-loop/issues/285#issuecomment-7964483934) `predictor.pt` next to `params.pt`. It compares anchor, calibrated, from_v, from_k and either. All three new profiles wrap the calibrated packet and preserve its side groups.
+
+For each KV head, let P be attention on decoded keys and E the original attention output minus the calibrated output. Use only prefix queries from the last 64 positions, attending to the earlier prefix. Include position zero in both softmax denominators. The correction excludes that position. For F equal to the remaining decoded V or post-RoPE K, use the frozen P82 rank-one fitter to predict E from P[:, 1:] F on the first 32 query positions. Two FP16 vectors a and b define the change to each non-first value as (F a) bᵀ. Keys stay fixed.
+
+Measure the decrease in squared output error after rounding the new values to BF16. Rank by the smaller of half the fitting gain and the gain on the next 16 query positions. Require both to be positive. The either profile chooses the better source for each head. The final 16 query positions stay out of map selection, although the base quantizer uses all 64 for its key weights.
+
+Each map adds a signed 16-bit head/source index and 512 bytes of factors. Binary search the largest prefix of the ranking that fits the serialized budget including tensor headers. Short inputs may already exceed the budget before a map can be added. On the diagnostic, check the inner packet byte-for-byte against calibrated and replay in a separate process without model weights or prefix queries.
