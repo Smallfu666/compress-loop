@@ -57,10 +57,53 @@ def _innovations(codes, received):
                         for i, (_, y, cross) in enumerate(codes)], 1)
 
 
-def _values(v, c):
+def _values(v, c, *, refit=False, stats=None):
+    if refit and (c is None or c.dtype != torch.float16):
+        raise ValueError("V refit requires a frozen FP16 codebook")
     sv = _scale(v)
     ic, c = _group(v / sv.float()[:, None, None], 32, c)
+    if not refit and stats is None:
+        return ic, sv, c
+
+    centers = c.to(device=v.device, dtype=torch.float32)
+    rows = _lookup(ic, centers)
+    before = (v - rows * sv.float()[:, None, None]).square().mean((1, 2))
+    after = before
+    if refit:
+        energy = rows.square().sum((1, 2))
+        gain = (v * rows).sum((1, 2)) / torch.where(energy > 0, energy, 1)
+        fitted = gain.half()
+        valid = (energy > 0) & (fitted > 0) & (gain <= torch.finfo(torch.float16).max)
+        fitted = torch.where(valid, fitted, sv)
+        scale = fitted.float()[:, None, None]
+        ids, _ = _group(v / scale, 32, centers)
+        error = (v - _lookup(ids, centers) * scale).square().mean((1, 2))
+        better = valid & (error < before)
+        ic = torch.where(better[:, None], ids, ic)
+        sv = torch.where(better, fitted, sv)
+        after = torch.where(better, error, before)
+    if stats is not None:
+        stats.update(v_refit_rows=int(better.sum()) if refit else 0,
+                     v_error_before=float(before.mean()), v_error_after=float(after.mean()))
     return ic, sv, c
+
+
+def check_refit():
+    v = torch.zeros(2, 2, 512, device="cuda")
+    v[0].fill_(1)
+    book = torch.zeros(32, 256, 32, dtype=torch.float16)
+    book[:, 1] = .5
+    book[0, 2] = 1
+    base, stats = {}, {}
+    ids, scale, _ = _values(v, book, stats=base)
+    fitted, gain, _ = _values(v, book, refit=True, stats=stats)
+    assert ids[0, 0] == 2 and (fitted[0] == 1).all()
+    assert gain[0] == gain.new_tensor((1 + 31 * .5) / (1 + 31 * .25))
+    assert torch.equal(fitted[1], ids[1]) and gain[1] == scale[1]
+    assert base["v_refit_rows"] == 0 and stats["v_refit_rows"] == 1
+    assert stats["v_error_after"] < stats["v_error_before"] == base["v_error_after"]
+    received = _lookup(fitted, book.cuda().float()) * gain.float()[:, None, None]
+    assert stats["v_error_after"] == float((v - received).square().mean())
 
 
 def _assign(codes, books):
