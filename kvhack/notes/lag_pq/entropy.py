@@ -81,6 +81,8 @@ def encode(x, budget: int, *, levels=False, banded=False):
     if banded:
         if levels:
             raise ValueError("conditional levels require the original layout")
+        if budget <= (len(x) + 3) // 4:
+            raise ValueError("no entropy budget after row labels")
         bands, labels, order = _bands(x)
         packed, step, restored = _encode(bands, budget - labels.nbytes, False)
         packed["bands"] = labels
@@ -166,6 +168,12 @@ def check_bands():
     for width in (1024, 2048):
         x = torch.randn(193, width, device="cuda")
         x[:96] = 0
+        try:
+            encode(x, 49, banded=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted a budget entirely consumed by labels")
         packed, step, restored = encode(x, 32768, banded=True)
         assert size(packed) <= 32768 and torch.equal(restored, (x / step).round() * step)
         assert torch.equal(decode(packed, step, len(x), width=width), restored)
