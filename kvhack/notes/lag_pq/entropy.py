@@ -7,7 +7,50 @@ from solutions.v17_pca_allpos import entropy_bits
 
 
 def size(packet):
-    return sum(packet[k].numel() * packet[k].element_size() for k in ("h", "t", "w"))
+    return sum(packet[k].nbytes for k in ("h", "t", "w")) + (packet["bands"].nbytes if "bands" in packet else 0)
+
+
+def _order(labels, rows):
+    length = (rows + 3) // 4
+    if (not isinstance(labels, torch.Tensor) or labels.device.type != "cpu"
+            or labels.dtype != torch.uint8 or labels.shape != (length,)):
+        raise ValueError("invalid row labels")
+    ids = ((labels[:, None] >> torch.arange(0, 8, 2)) & 3).flatten()
+    expected = torch.arange(rows) // length
+    order = ids[:rows].argsort(stable=True)
+    if ids[rows:].any() or not torch.equal(ids[order], expected):
+        raise ValueError("invalid band counts or padding")
+    return order.cuda()
+
+
+def _bands(x):
+    rows, width = x.shape
+    length = (rows + 3) // 4
+    labels = torch.zeros(4 * length, dtype=torch.long)
+    labels[x.abs().mean(1).argsort(stable=True).cpu()] = torch.arange(rows) // length
+    labels = (labels.view(-1, 4) << torch.arange(0, 8, 2)).sum(1).byte()
+    order = _order(labels, rows)
+    padded = torch.cat((x[order], x.new_zeros((-rows % 4, width))))
+    return padded.view(4, length, width).transpose(0, 1).reshape(length, 4 * width), labels, order
+
+
+def _unband(x, order):
+    flat = x.view(len(x), 4, -1).transpose(0, 1).reshape(4 * len(x), -1)
+    if flat[len(order):].any():
+        raise ValueError("nonzero band padding")
+    return flat[:len(order)][order.argsort()]
+
+
+def repack(x, packet, step):
+    bands, labels, _ = _bands(x)
+    candidate = _pack((bands / step).round().int())
+    candidate["bands"] = labels
+    # Keep the original when the saving cannot cover an extra tensor header.
+    if size(candidate) + 512 >= size(packet):
+        return packet
+    assert torch.equal(decode(candidate, 1., len(x), width=x.size(1)),
+                       decode(packet, 1., len(x), width=x.size(1)))
+    return candidate
 
 
 def _levels(x, symbols, step):
@@ -31,10 +74,21 @@ def _restore(symbols, step, table):
     return symbols * step
 
 
-def encode(x, budget: int, *, levels=False):
+def encode(x, budget: int, *, levels=False, banded=False):
     if (x.ndim != 2 or x.shape[1] not in (1024, 2048) or not len(x) or x.dtype != torch.float32
             or not x.is_cuda or not isinstance(budget, int) or budget <= 0):
         raise ValueError("expected nonempty CUDA rows of width 1024 or 2048 and a positive byte budget")
+    if banded:
+        if levels:
+            raise ValueError("conditional levels require the original layout")
+        bands, labels, order = _bands(x)
+        packed, step, restored = _encode(bands, budget - labels.nbytes, False)
+        packed["bands"] = labels
+        return packed, step, _unband(restored, order)
+    return _encode(x, budget, levels)
+
+
+def _encode(x, budget, levels):
     peak = float(x.abs().amax())
     if not math.isfinite(peak):
         raise ValueError("nonfinite coefficient")
@@ -71,8 +125,15 @@ def encode(x, budget: int, *, levels=False):
 
 
 def decode(packed, delta, rows, *, width=2048):
-    if (not isinstance(width, int) or width not in (1024, 2048) or rows < 1
-            or packed["m"][:2] != [rows * width, width // 8]):
+    if not isinstance(width, int) or width not in (1024, 2048) or not 1 <= rows <= 32767:
+        raise ValueError("invalid stream dimensions")
+    order = None
+    if "bands" in packed:
+        if isinstance(delta, tuple):
+            raise ValueError("invalid banded step")
+        order = _order(packed["bands"], rows)
+        rows, width = (rows + 3) // 4, width * 4
+    if packed["m"][:2] != [rows * width, width // 8]:
         raise ValueError("invalid stream dimensions")
     table = None
     if isinstance(delta, tuple):
@@ -86,7 +147,35 @@ def decode(packed, delta, rows, *, width=2048):
     x = _restore(_unpack(packed, rows, width, "cuda"), delta, table)
     if not torch.isfinite(x).all():
         raise ValueError("nonfinite decoded coefficients")
-    return x
+    return _unband(x, order) if order is not None else x
+
+
+def check_bands():
+    for rows in (1, 2, 3, 4, 193):
+        x = torch.arange(rows * 8, device="cuda").float().view(rows, 8).flip(0)
+        bands, labels, order = _bands(x)
+        assert torch.equal(x, _unband(bands, _order(labels, rows)))
+        if rows % 4:
+            bands[-1, -1] = 1
+            try:
+                _unband(bands, order)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("accepted nonzero padding")
+    for width in (1024, 2048):
+        x = torch.randn(193, width, device="cuda")
+        x[:96] = 0
+        packed, step, restored = encode(x, 32768, banded=True)
+        assert size(packed) <= 32768 and torch.equal(restored, (x / step).round() * step)
+        assert torch.equal(decode(packed, step, len(x), width=width), restored)
+        labels = packed["bands"]
+        for bad in (labels[:-1], labels.float(), labels * 0, labels | 192):
+            try:
+                decode({**packed, "bands": bad}, step, len(x), width=width)
+            except ValueError:
+                continue
+            raise AssertionError("accepted malformed band labels")
 
 
 def check():

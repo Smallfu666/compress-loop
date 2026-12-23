@@ -245,3 +245,13 @@ For the last two variants the encoder runs the frozen model with the original an
 [#299](https://github.com/Smallfu666/compress-loop/issues/299) uses `--conditional-levels` on both rate commands. Start with the `v50` reservation. For each group of eight adjacent coordinates, estimate the mean absolute coefficient in step units separately for integer magnitudes 1 through 4. Store each level in FP16 and apply the original sign. Reconstruct zero and larger symbols on the original grid. The conditional mean minimizes squared error for the fixed assignments before rounding.
 
 Compare levels on K only, V only or both with `v50`, calibrated and anchor. The K table costs 2048 bytes and the V table costs 1024 bytes before serialization headers. Both count in the actual packet. Check the same K integer stream, weights and step as `v50` on the WikiText diagnostic. Changing K reconstruction also changes the V prediction, so only the V-only comparison requires identical V symbols.
+
+## Conditioning entropy tables on residual magnitude
+
+[#301](https://github.com/Smallfu666/compress-loop/issues/301) uses `--residual-bands` on both rate commands and the same frozen files as #294. For each of the two streams separately, sort the Haar rows by mean absolute coefficient. Give each band up to ⌈rows / 4⌉ positions and store two bits of band ID per original row. Stable grouping by ID recovers the row order within each band. Zero-pad the final group and interleave the four bands as columns so the unchanged rANS coder learns a separate histogram per band and eight coordinates.
+
+* `band_repack` preserves the K and V integers, steps and side groups of v50. Only switch a stream if its saving after labels exceeds 512 bytes for serialization overhead. Check the decoded integers for every switched stream and compare the full diagnostic BF16 cache hash.
+* `band_v` uses the same lossless K repack. Search for a new V step within the original V reservation, charging for band IDs.
+* `band_joint` performs both step searches in the banded layout. Form V innovations using the keys received by the decoder. The remaining K budget determines the number of side groups.
+
+Compare all three with anchor, calibrated and v50. The measured packet includes all tables, IDs and tensor headers. A rate gain from repacking preserves any quality loss already present in v50.
