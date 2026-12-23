@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import harness
 from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
-from notes.lag_pq import (affine, anchor, attention, channel, codec, distill, entropy, feedback, moments, neighbors,
+from notes.lag_pq import (affine, anchor, attention, channel, codec, distant, distill, entropy, feedback, moments, neighbors,
                           pairing, pq, predictor, probe, projected, radial, rates, recall, repairs, reread, response, separation,
                           side, subspace, value)
 from notes.latent_residual.conditional import layout, load_frozen
@@ -170,7 +170,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     tail_preserved = name in (*distill.PROFILES, *repairs.PROFILES, *affine.PROFILES, *recall.PROFILES)
     if name in response.PROFILES or tail_preserved:
         if name in recall.PROFILES:
-            parent, event = "band_repack", "recall"
+            parent = "step_balanced" if name == "distant_kl" else "band_repack"
+            event = "recall"
         elif name in affine.PROFILES:
             parent, event = "band_repack", "affine"
         elif name in repairs.PROFILES:
@@ -207,6 +208,11 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             changed = original.getvalue() != base.getvalue()
             assert changed or encoder.last_stats.get("protected") == 0
             record(event, arm=name, identical_layout=True, changed_main=changed, **encoder.last_stats)
+        elif name == "distant_kl":
+            torch.save(packet[:2], base)
+            assert base.getvalue() == previous.read_bytes()
+            assert len(packet) == 3 and len(packet[2][0]) == encoder.last_stats["distant_rows"] > 0
+            record(event, arm=name, identical_step=True, **encoder.last_stats)
         elif name == "refill_step":
             main, (bits, rows, table) = torch.load(previous, weights_only=True)
             new, (mask, data, levels) = packet[0]
@@ -258,13 +264,18 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         body = (torch.load(out / "wire.pt", weights_only=True)[0]
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR) else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
-        before = decoder.decompress((body, None))
+        before = decoder.decompress(body if name == "distant_kl" else (body, None))
+        if name == "distant_kl":
+            assert any(not torch.equal(a[0], b[0]) for a, b in zip(before, restored, strict=True))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
             assert torch.equal(k[:, :, -64:], new_k[:, :, -64:]) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
             if name in distill.PROFILES or name in ("exact_v", "copy_v"):
                 assert torch.equal(k, new_k)
             elif name in ("exact_k", "copy_k"):
                 assert torch.equal(v, new_v)
+            elif name == "distant_kl":
+                assert torch.equal(v, new_v)
+                assert torch.equal(k[:, :, -319:], new_k[:, :, -319:])
     for src, dst in zip(kv, restored, strict=True):
         for x, y in zip(src, dst, strict=True):
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
@@ -386,6 +397,7 @@ def main():
     variant.add_argument("--prefix-subspace", action="store_true")
     variant.add_argument("--surprise-allocation", action="store_true")
     variant.add_argument("--far-allocation", action="store_true")
+    variant.add_argument("--distant-kl", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
@@ -393,7 +405,7 @@ def main():
     stable = (args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
               or args.haar_precision or args.radial_residual or args.local_information or args.second_view
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
-              or args.far_allocation)
+              or args.far_allocation or args.distant_kl)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -483,6 +495,8 @@ def main():
         profiles = ("band_repack", "step_balanced", *recall.SURPRISE)
     elif args.far_allocation:
         profiles = ("band_repack", "step_balanced", *recall.FAR)
+    elif args.distant_kl:
+        profiles = ("band_repack", "step_balanced", "distant_kl")
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -599,6 +613,9 @@ def main():
                 record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or stable:
                 recall.check()
+                if args.distant_kl:
+                    distant.check()
+                    record("distant_checks", passed=True)
                 if args.far_allocation:
                     rates.check_far()
                     record("far_checks", passed=True)
@@ -724,7 +741,7 @@ def main():
         return
     if (args.haar_precision or args.radial_residual or args.local_information or args.second_view
             or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
-            or args.far_allocation):
+            or args.far_allocation or args.distant_kl):
         del pairs["band_repack"]
     if args.separate:
         separation.check()

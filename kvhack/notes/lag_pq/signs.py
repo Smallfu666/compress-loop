@@ -3,6 +3,9 @@ import io
 import torch
 
 
+DISTANT_TAIL = 64 + 256 - 1
+
+
 def pack(error):
     if error.ndim != 2 or error.size(1) != 128 or not error.is_cuda or error.dtype != torch.float32:
         raise ValueError("expected CUDA FP32 value errors")
@@ -27,14 +30,17 @@ def unpack(payload):
     return torch.where(positive, scale, -scale)
 
 
-def apply(decoded, code):
-    if code is None:
+def apply(decoded, code, *, distant_keys=False):
+    if code is None and not distant_keys:
         return decoded
+    if not isinstance(code, tuple) or len(code) != 2:
+        raise ValueError("invalid sign packet")
     ids, payload = code
     n = decoded[0][1].size(2)
-    m = n - 65
+    m = n - 1 - (DISTANT_TAIL if distant_keys else 64)
     if (m <= 0 or not isinstance(ids, torch.Tensor) or ids.device.type != "cpu" or ids.dtype != torch.int32
-            or ids.ndim != 1 or not isinstance(payload, torch.Tensor) or payload.shape != (len(ids), 18)
+            or ids.ndim != 1 or (distant_keys and not len(ids))
+            or not isinstance(payload, torch.Tensor) or payload.shape != (len(ids), 18)
             or not ((ids >= 0) & (ids < len(decoded) * 8 * m)).all()):
         raise ValueError("invalid sign indices")
     index, order = ids.long().sort()
@@ -45,9 +51,10 @@ def apply(decoded, code):
         raise ValueError("invalid decoded cache")
     values = unpack(payload)
     counts = torch.bincount(index // (8 * m), minlength=len(decoded)).tolist()
-    for (_, v), idx, rows in zip(decoded, index.cuda().split(counts), order.cuda().split(counts), strict=True):
+    for pair, idx, rows in zip(decoded, index.cuda().split(counts), order.cuda().split(counts), strict=True):
         if len(idx):
-            v[0, idx // m % 8, 1 + idx % m] += values[rows]
+            stream = pair[0 if distant_keys else 1]
+            stream[0, idx // m % 8, 1 + idx % m] += values[rows]
     return decoded
 
 

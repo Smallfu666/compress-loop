@@ -3,7 +3,7 @@ import math
 
 import torch
 
-from notes.lag_pq import channel, codec, distill, radial, response, side, subspace
+from notes.lag_pq import channel, codec, distant, distill, radial, response, side, signs, subspace
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
 
@@ -17,7 +17,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1}
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
-        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR)
+        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, "distant_kl")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -183,6 +183,8 @@ def factory(parent, name, cap, model=None):
             body = super().compress(kv, queries, info)
             n = body[0][0]
             self.last_stats.update(accepted=False, fit=False, over_budget=False)
+            if name == "distant_kl":
+                self.last_stats.update(distant_rows=0)
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
@@ -270,6 +272,10 @@ def factory(parent, name, cap, model=None):
                     code = proposal
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
+            if name == "distant_kl":
+                packet = body, code if accept else None
+                current = channel.apply(decoded, packet[1], kinds)
+                return distant.repair(kv, current, queries, packet, cap * n, self.last_stats)
             if factors is not None:
                 packet = body, code if accept else None, factors
                 assert response._size(packet) <= cap * n
@@ -293,6 +299,10 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
+            if name == "distant_kl" and len(packet) == 3:
+                body, code, patch = packet
+                cache = channel.apply(super().decompress(body), code, kinds)
+                return signs.apply(cache, patch, distant_keys=True)
             if name in subspace.PROFILES and len(packet) == 3:
                 body, code, factors = packet
                 cache = subspace.apply(super().decompress(body), factors, subspace.PROFILES[name])
