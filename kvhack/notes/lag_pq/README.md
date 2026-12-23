@@ -239,3 +239,9 @@ For the [pre-registered 4K replication](https://github.com/Smallfu666/compress-l
 * `spread_kl` instead appends eight evenly spaced eight-token excerpts from that earlier prefix.
 
 For the last two variants the encoder runs the frozen model with the original and decoded caches. Minimize the mean KL divergence from the original next-token distributions to the decoded ones at those 64 queries. Rank each candidate change Δv by −⟨∇ᵥ KL, Δv⟩. Recompute KL for the actual selected corrections and discard them together if KL does not decrease. These probes are reused for acceptance, so their loss measures fit only. No question is available. The decoder consumes indices, scales and signs without a model or gradients.
+
+## Conditional levels for frequent scalar symbols
+
+[#299](https://github.com/Smallfu666/compress-loop/issues/299) uses `--conditional-levels` on both rate commands. Start with the `v50` reservation. For each group of eight adjacent coordinates, estimate the mean absolute coefficient in step units separately for integer magnitudes 1 through 4. Store each level in FP16 and apply the original sign. Reconstruct zero and larger symbols on the original grid. The conditional mean minimizes squared error for the fixed assignments before rounding.
+
+Compare levels on K only, V only or both with `v50`, calibrated and anchor. The K table costs 2048 bytes and the V table costs 1024 bytes before serialization headers. Both count in the actual packet. Check the same K integer stream, weights and step as `v50` on the WikiText diagnostic. Changing K reconstruction also changes the V prediction, so only the V-only comparison requires identical V symbols.

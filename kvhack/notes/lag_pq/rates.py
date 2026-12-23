@@ -23,6 +23,7 @@ CORRECTIONS = ("regression", "energy", "probe", "combined")
 PROBES = ("probe", "combined")
 VALUE_FITS = ("row_refit", "pq_seed", "matched", "matched_refit")
 VALUE_RANS = {"v18": 18, "v34": 34, "v50": 50, "centroid34": 34}
+LEVELS = ("levels_k", "levels_v", "levels_both")
 
 
 def synthesis_weights(x, restored, weights, name):
@@ -46,14 +47,14 @@ def importance(blocks, queries):
     return (weights / weights.mean().clamp_min(1e-8)).sqrt().clamp(0.5, 2).half()
 
 
-def key_packet(codes, blocks, queries, name, *, saved, reserve=None):
+def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
     weights = importance(blocks, queries) if weighted else x.new_ones(2048, dtype=torch.float16)
     room = cap * (m + 1) - 168000 - 6 * m - (reserve if reserve is not None else 34 * m) - (m + 3) // 4 + saved
     budget = max(8192 + 16 * m, room - minimum * m * 24)
-    packet, delta, restored = entropy.encode(x * weights, budget)
+    packet, delta, restored = entropy.encode(x * weights, budget, levels=levels)
     if name in ("regression", "energy", "combined"):
         weights = synthesis_weights(x * weights, restored, weights, name)
     k = (restored / weights).view(m, 2, 1024)
@@ -62,12 +63,14 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None):
 
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None):
-    reserve = max(8192, VALUE_RANS[innovation] * len(codes[0][0])) if innovation in VALUE_RANS else None
-    k, weights, packet, delta, groups = key_packet(codes, blocks, queries, name, saved=saved, reserve=reserve)
+    rate = 50 if innovation in LEVELS else VALUE_RANS.get(innovation)
+    reserve = max(8192, rate * len(codes[0][0])) if rate else None
+    k, weights, packet, delta, groups = key_packet(codes, blocks, queries, name, saved=saved, reserve=reserve,
+                                                  levels=innovation in ("levels_k", "levels_both"))
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)
-        symbols, step, restored = entropy.encode(v, reserve)
+        symbols, step, restored = entropy.encode(v, reserve, levels=innovation in ("levels_v", "levels_both"))
         before = (v - restored).square().mean()
         if innovation == "centroid34":
             q = (v / step).round()
@@ -75,6 +78,7 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
             if fitted > 0 and (v - q * fitted).square().mean() < before:
                 step, restored = fitted, q * fitted
         if stats is not None:
+            stats["level_bytes"] = sum(s[1].nbytes for s in (step, delta) if isinstance(s, tuple))
             stats.update(v_reserved=reserve, v_paid=entropy.size(symbols), k_paid=entropy.size(packet),
                          v_error_before=float(before), v_error_after=float((v - restored).square().mean()))
         return (symbols, (step, weights.cpu(), packet, delta)), groups

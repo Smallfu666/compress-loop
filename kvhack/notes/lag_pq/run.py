@@ -18,7 +18,8 @@ from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
 
-CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS, *distill.PROFILES)
+CALIBRATED_VARIANTS = (*pairing.PROFILES, *response.PROFILES, *rates.VALUE_FITS, *rates.VALUE_RANS,
+                       *distill.PROFILES, *rates.LEVELS)
 
 
 def prefill(model, ids):
@@ -160,6 +161,15 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         baseline = torch.load(out.parent / "v34" / "wire.pt", weights_only=True)
         torch.testing.assert_close(packet[0][3][3], baseline[0][3][3], atol=0, rtol=0)
         record("value_symbols", identical=True)
+    if name in rates.LEVELS:
+        reference = torch.load(out.parent / "v50" / "wire.pt", weights_only=True)[0][3]
+        data = packet[0][3]
+        torch.testing.assert_close(data[4][1:3], reference[4][1:3], atol=0, rtol=0)
+        k_step = data[4][3]
+        assert (k_step[0] if isinstance(k_step, tuple) else k_step) == reference[4][3]
+        if name == "levels_v":
+            torch.testing.assert_close(data[3], reference[3], atol=0, rtol=0)
+        record("levels", arm=name, identical_k_symbols=True, **encoder.last_stats)
     torch.save(packet, buf)
     del packet
     size = buf.tell()
@@ -266,13 +276,15 @@ def main():
     variant.add_argument("--innovation-fit", action="store_true")
     variant.add_argument("--value-rans", action="store_true")
     variant.add_argument("--prefix-distill", action="store_true")
+    variant.add_argument("--conditional-levels", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
     if args.replicate and not args.value_rans:
         parser.error("--replicate requires --value-rans")
-    frozen_predictor = args.pairing or args.response_maps or args.innovation_fit or args.value_rans or args.prefix_distill
+    frozen_predictor = (args.pairing or args.response_maps or args.innovation_fit or args.value_rans
+                        or args.prefix_distill or args.conditional_levels)
     learner = predictor if args.predict_values or frozen_predictor else None
     if args.projected or args.value_basis:
         learner = projected if args.projected else value
@@ -311,6 +323,8 @@ def main():
         profiles = ("anchor", "calibrated", *rates.VALUE_RANS)
     elif args.prefix_distill:
         profiles = ("anchor", "calibrated", "centroid34", *distill.PROFILES)
+    elif args.conditional_levels:
+        profiles = ("anchor", "calibrated", "v50", *rates.LEVELS)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -401,7 +415,7 @@ def main():
             elif args.prefix_distill:
                 distill.check()
                 record("distill_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
-            elif args.value_rans:
+            elif args.value_rans or args.conditional_levels:
                 record("frozen_predictor", size=value_path.stat().st_size, sha256=digest)
             else:
                 train_value(frozen, model, (first, second, third), params, sink, value_path, learner)
@@ -420,7 +434,7 @@ def main():
     arms = {"pq": make}
     if args.rates:
         entropy.check()
-        if args.value_rans:
+        if args.value_rans or args.conditional_levels:
             record("entropy_checks", passed=True)
         if args.marginal or measure_output:
             check_marginal(frozen.Frozen.unpack)
@@ -467,7 +481,8 @@ def main():
             parent = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model,
                                    innovation="centroid34")
             encode = distill.factory(parent, name, packet_cap(name), model)
-        elif (args.innovation_fit or args.value_rans or args.prefix_distill) and name != "anchor":
+        elif (args.innovation_fit or args.value_rans or args.prefix_distill
+              or args.conditional_levels) and name != "anchor":
             encode = codec.factory(frozen, rate="calibrated", reference=sink, value_model=value_model, innovation=name)
         path = parameters(name)
         pairs[name] = encode(torch.load(path, weights_only=True)), build(torch.load(path, weights_only=True))
