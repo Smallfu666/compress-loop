@@ -74,7 +74,7 @@ def factory(parent, name, cap, model=None):
         def compress(self, kv, queries, info):
             body = super().compress(kv, queries, info)
             n = body[0][0]
-            self.last_stats.update(accepted=False, fit=False)
+            self.last_stats.update(accepted=False, fit=False, over_budget=False)
             if n < 129:
                 return body, None
             decoded = super().decompress(body)
@@ -83,6 +83,7 @@ def factory(parent, name, cap, model=None):
             teacher = distill._log_probs(model, kv, fit_ids)[0]
             code = _fit(model, decoded, fit_ids, teacher, name)
             if response._size((body, code)) > cap * n:
+                self.last_stats.update(over_budget=True)
                 return body, None
             trial = apply(decoded, code, name)
             check = distill._log_probs(model, kv, check_ids)[0]
