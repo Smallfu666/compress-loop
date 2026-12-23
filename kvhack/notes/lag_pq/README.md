@@ -289,3 +289,14 @@ The future neighbor lies inside the received prefix. Missing rows contribute zer
 For the last four tokens of each span, compute the log probability of the next observed token with the original and reconstructed caches. Minimize the mean squared positive part of the original minus reconstructed log probability. Starting at identity, take six signed gradient steps of 0.04, 0.03, 0.025, 0.02, 0.015 and 0.01. Each layer, head and channel has its own gain shared across positions. Compare values only (`copy_v`), keys only (`copy_k`) and both (`copy_both`).
 
 Round offsets to multiples of 0.02 with four bits per channel. Send the correction only if the serialized packet fits and both losses fall strictly after rounding. Prefixes shorter than 193 tokens skip calibration. Checking spans participate in selection, so reduced loss on them does not establish performance on future questions. Replay uses only the packet and fixed parameters.
+
+### Frozen confirmation
+
+The [13-pair screen](https://github.com/Smallfu666/compress-loop/issues/309#issuecomment-7997841454) selected only `copy_both` at 650.65×, P100. The screen uses development items. Keep the predictor and params files next to the frozen P82 directory. With the same environment, run the following for `short` (4096 and 8192) and `long` (16384), with a fresh output directory for each.
+
+```sh
+python -u -m notes.lag_pq.confirm short
+env -u AR_MODEL -u KVH_DATA python -u -m notes.lag_pq.confirm replay
+```
+
+Each length uses skip 13, one per task, with a new identity evaluation. Capture the first accepted and first fallback packet if present per length. The harness measures the packet and inference before saving the sample. Replay in a new process compares the complete BF16 cache hash. Combine all 39 scores and serialized sizes by sums, then repeat on actual prefix lengths in [4096,16384]. These are public regression items used before in #257.
