@@ -82,6 +82,9 @@ def check():
     torch.testing.assert_close(_score(y, x, q, 1)[0], score, rtol=0, atol=0)
     src, dst = [(y, x)], [(x.clone(), x)]
     packet = (None, None)
+    assert score[3, 0] < 0 and repair(src, dst, [q], packet, 8192, {}) == packet
+    y[0, 3, 2] = .5
+    assert _score(y, x, q, 1)[0][3, 0] > 0
     assert repair(src, dst, [q], packet, 1, {}) == packet
     _, _, code = repair(src, dst, [q], packet, 8192, {})
     assert code[0].tolist() == [3]
