@@ -306,3 +306,9 @@ Each length uses skip 13, one per task, with a new identity evaluation. Capture 
 [#312](https://github.com/Smallfu666/compress-loop/issues/312) uses `--prefix-reread` on both rate commands. With the original cache as the past, feed positions 1 through n−1 again at positions n through 2n−2. Each second-pass row can attend to the entire original prefix. Keep the first row exactly. Average the remaining original values with the second-pass values in `reread_v`. In `reread_kv`, also rotate the repeated keys back by n−1 positions and average them with the original keys.
 
 The folded cache enters the #301 codec with the original queries. The #309 copy probes still compare against the original model cache. The same decoder applies to both variants. Compare against band_repack and copy_both on all 13 original development pairs. This adapts the motivation of [Re-Reading](https://arxiv.org/abs/2309.06275) and [prompt repetition](https://arxiv.org/abs/2512.14982) to the prefix alone. The actual question and generation remain unchanged.
+
+## Shrinking the joint correction
+
+[#314](https://github.com/Smallfu666/compress-loop/issues/314) uses `--recall-shrinkage` on both rate commands. Keep the original #309 acceptance decision. If accepted, try 25%, 50% and 100% of the quantized offsets and round again to the same grid. Require at least half the original reduction on each of the two copy losses.
+
+`copy_min` uses the smallest qualifying scale. `copy_kl` minimizes forward KL from the original model on the last 64 prefix tokens among qualifying scales, breaking ties toward smaller corrections. These tokens participate in selection. The wire format and decoder are unchanged. To confirm a selected variant, pass the same `--arm` to both the confirmation and replay commands.

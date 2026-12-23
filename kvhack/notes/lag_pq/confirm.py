@@ -16,7 +16,6 @@ from notes.latent_residual.conditional import load_frozen
 from solutions import identity
 
 
-ARM = "copy_both"
 LENGTHS = {"short": [4096, 8192], "long": [16384]}
 
 
@@ -49,6 +48,7 @@ class Capture:
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("mode", choices=(*LENGTHS, "replay"))
+    parser.add_argument("--arm", choices=("copy_both", *recall.SHRINK), default="copy_both")
     args = parser.parse_args()
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
@@ -80,8 +80,8 @@ def main():
     assert fixed == 103114362
     parent = codec.factory(frozen, rate="calibrated", reference=torch.load(ref, weights_only=True),
                            value_model=predictor.load(torch.load(path, weights_only=True)), innovation="band_repack")
-    cap = run.packet_cap(ARM)
-    decoder = recall.factory(parent, ARM, cap)(torch.load(params, weights_only=True))
+    cap = run.packet_cap(args.arm)
+    decoder = recall.factory(parent, args.arm, cap)(torch.load(params, weights_only=True))
     if args.mode == "replay":
         wires = sorted(out.glob("*/wire.pt"))
         assert wires
@@ -92,7 +92,7 @@ def main():
         return
 
     record("assets", total=fixed)
-    encoder = recall.factory(parent, ARM, cap, model)(torch.load(params, weights_only=True))
+    encoder = recall.factory(parent, args.arm, cap, model)(torch.load(params, weights_only=True))
     capture = Capture(decoder)
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
     groups = {length: [] for length in lengths}
@@ -106,10 +106,10 @@ def main():
         row["reference"] = base["score"]
         capture.save(out, row, encoder.last_stats["accepted"])
         groups[row["length"]].append(row)
-        record("item", arm=ARM, item_hash=digest, details=encoder.last_stats, **{k: row[k] for k in
+        record("item", arm=args.arm, item_hash=digest, details=encoder.last_stats, **{k: row[k] for k in
                ("id", "length", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
     for length, rows in groups.items():
-        run.report(f"{ARM}_{length}", rows, fixed)
+        run.report(f"{args.arm}_{length}", rows, fixed)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,11 @@ def pack(offsets):
     return (q[..., ::2] | (q[..., 1::2] << 4)).cpu()
 
 
+def offsets(code):
+    q = torch.stack((code & 15, code >> 4), -1).flatten(-2).float() - 7
+    return q * STEP
+
+
 def apply(decoded, code, kinds):
     if code is None:
         return decoded
@@ -31,9 +36,7 @@ def apply(decoded, code, kinds):
             or code.shape != (len(decoded), len(kinds), 8, 64)
             or ((code & 15) == 15).any() or (code >> 4 == 15).any()):
         raise ValueError("invalid channel calibration")
-    code = code.to(x.device)
-    q = torch.stack((code & 15, code >> 4), -1).flatten(-2).float() - 7
-    return transform(decoded, q * STEP, kinds)
+    return transform(decoded, offsets(code.to(x.device)), kinds)
 
 
 @torch.enable_grad()
