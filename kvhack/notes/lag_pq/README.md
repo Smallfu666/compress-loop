@@ -438,3 +438,11 @@ Each selected head costs 134 bytes before serialization for a head index and two
 [#357](https://github.com/Smallfu666/compress-loop/issues/357) uses `--deadzone-v` for rates and replay and `--arm deadzone_v` for confirmation. Compare with #351 at the same V reserve of 50 bytes per non-first row. During step search, packing and band repacking, zero each V innovation with magnitude strictly below 0.75 times the step. Round the rest normally. The received K stream, reconstruction grid rule and decoder format stay the same. Recompute side residuals and channel calibration from the resulting cache.
 
 `v_suppressed` counts coefficients that ordinary rounding would keep at the candidate's own step. Compare the two arms' actual steps, nonzero counts, transmitted bytes, innovation error and paired generation scores separately.
+
+## Pairing by common history
+
+[#359](https://github.com/Smallfu666/compress-loop/issues/359) uses `--suffix-pair` for rates and replay and `--arm suffix_pair` for confirmation. Compare against #351. Keep its lag predictor, one aligned rotation, quantizers and channel calibration. Within each full token ID, start with the same lexical order by current token and up to seven predecessors. If four occurrences have histories A, B, B, C, ordinary adjacent pairing splits the two B occurrences.
+
+Start at the longest shared histories. Merge equal-size blocks in order, carrying leftover blocks to the next shorter history, largest first. Emit the remaining blocks in descending size order at each token root. A group with m occurrences contributes exactly floor(m/s) complete aligned blocks of each power-of-two size s. Its blocks smaller than s contain m modulo s occurrences, and larger blocks are never split during later merges.
+
+Transmit the resulting permutation in the existing slots. The #351 decoder needs no history tree. The diagnostic checks its output against the new decoder on the same packet. Report how many positions gain or lose shared history with their first partner, counting changes in unpaired status separately. A higher total shared length does not guarantee better generation.

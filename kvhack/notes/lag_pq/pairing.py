@@ -1,10 +1,90 @@
+from collections import Counter
+from itertools import groupby
+
 import torch
 
+from notes.latent_residual.conditional import layout
 from solutions.latent_residual import _rotate, _tree
 
 
 PROFILES = ("same_token", "single_tree", "spatial_tree")
 ALIGNED = ("aligned_pair", "aligned_tree")
+
+
+def _blocks(rows, histories, depth):
+    if len(rows) == 1:
+        return [rows]
+    if depth == 8:
+        parts = ([i] for i in rows)
+    else:
+        groups = groupby(rows, key=lambda i: histories[i][depth:depth + 1])
+        parts = (block for _, group in groups for block in _blocks(list(group), histories, depth + 1))
+    bins = {}
+    for block in parts:
+        while len(block) in bins:
+            block = bins.pop(len(block)) + block
+        bins[len(block)] = block
+    # Larger blocks first keep every complete subtree aligned to its own width.
+    return [bins[size] for size in sorted(bins, reverse=True)]
+
+
+def suffix_order(ids, order, sizes):
+    tokens = ids.tolist()
+    histories = [tokens[max(0, i - 7):i + 1][::-1] for i in range(len(tokens))]
+    before, after = [0] * len(tokens), [0] * len(tokens)
+    result = []
+    for group in order.split(sizes.tolist()):
+        rows = group.tolist()
+        arranged = [i for block in _blocks(rows, histories, 1) for i in block]
+        result.extend(arranged)
+        for indices, lengths in ((rows, before), (arranged, after)):
+            for i, j in zip(indices[::2], indices[1::2]):
+                for a, b in zip(histories[i], histories[j]):
+                    if a != b:
+                        break
+                    lengths[i] += 1
+                lengths[j] = lengths[i]
+    counts = dict.fromkeys(("better", "worse", "equal", "new", "lost", "unpaired"), 0)
+    for a, b in zip(before, after, strict=True):
+        if not a or not b:
+            key = "unpaired" if a == b else "new" if b else "lost"
+        else:
+            key = "equal" if a == b else "better" if b > a else "worse"
+        counts[key] += 1
+    counts["gain"] = sum(after) - sum(before)
+    return order.new_tensor(result), {"suffix_" + k: v for k, v in counts.items()}
+
+
+def check_suffix():
+    for tokens in ([1, 9, 2, 9, 2, 9, 3, 9], [7] * 13, [1, 65537, 1, 65537, 2],
+                   list(range(9)), [0, 1, 2] * 7 + [0]):
+        ids = torch.tensor(tokens)
+        order, sizes = layout(ids, 1)
+        perm, stats = suffix_order(ids, order, sizes)
+        assert stats["suffix_gain"] >= 0 and stats["suffix_new"] == stats["suffix_lost"]
+        if tokens[0] == 1 and tokens[1] == 9:
+            assert perm.tolist()[-4:] == [3, 5, 1, 7] and stats["suffix_gain"] == 4
+        assert ids[order.long()].tolist() == ids[perm.long()].tolist()
+        n = len(tokens)
+        _, plan = _tree(perm.tolist(), sizes.tolist(), "cuda")
+        basis = torch.eye(n, device="cuda")
+        z = basis.clone()
+        _rotate(z, plan)
+        torch.testing.assert_close(z @ z.T, basis)
+        histories = [tuple(tokens[max(0, i - 7):i + 1]) for i in range(n)]
+        for h in set(histories):
+            tied = [i for i in perm.tolist() if histories[i] == h]
+            assert tied == sorted(tied)
+        for level, (_, right, _, _) in enumerate(plan, 1):
+            width = 2 ** level
+            supports = [row.nonzero().flatten().tolist() for row in z[right].cpu()]
+            for depth in range(1, 9):
+                keys = [h[-depth:] for h in histories]
+                expected = sum(count // width for count in Counter(keys).values())
+                actual = sum(len(row) == width and len({keys[i] for i in row}) == 1 for row in supports)
+                assert actual == expected
+        _rotate(z, reversed(plan))
+        torch.testing.assert_close(z, basis)
 
 
 def aligned(plan, mode):
