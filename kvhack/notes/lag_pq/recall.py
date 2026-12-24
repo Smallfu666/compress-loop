@@ -20,7 +20,7 @@ FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
-        "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k")
+        "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -232,9 +232,10 @@ def factory(parent, name, cap, model=None):
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
         deadzone_v = name == "deadzone_v"
+        prefix_split = name == "prefix_split"
         suffix_pair = name == "suffix_pair"
         aligned_mode = name if name in pairing.ALIGNED else None
-        if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient"):
+        if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget):
