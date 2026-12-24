@@ -3,7 +3,7 @@ import math
 
 import torch
 
-from notes.lag_pq import channel, codec, distant, distill, pairing, radial, response, side, signs, subspace, support
+from notes.lag_pq import channel, codec, distant, distill, pairing, radial, response, side, signs, subspace, support, value_key
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
 
@@ -18,7 +18,7 @@ SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
-        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k")
+        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -167,7 +167,7 @@ def factory(parent, name, cap, model=None):
         signed_order = name in SURPRISE
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
-        aligned_mode = "aligned_pair" if name == "support_k" else name if name in pairing.ALIGNED else None
+        aligned_mode = "aligned_pair" if name in ("support_k", "value_key") else name if name in pairing.ALIGNED else None
 
         def _side_wire(self, base, packed, gain, budget):
             wire = super()._side_wire(base, packed, gain, budget)
@@ -190,6 +190,8 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(distant_rows=0)
             if name == "support_k":
                 self.last_stats.update(support_heads=0)
+            if name == "value_key":
+                self.last_stats.update(vk_heads=0)
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
@@ -277,9 +279,11 @@ def factory(parent, name, cap, model=None):
                     code = proposal
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
-            if name == "support_k":
+            if name in ("support_k", "value_key"):
                 packet = body, code if accept else None
                 current = channel.apply(decoded, packet[1], kinds)
+                if name == "value_key":
+                    return value_key.repair(self.frozen_ops, kv, current, queries, packet, cap * n, self.last_stats)
                 return support.repair(kv, current, queries, packet, cap * n, self.last_stats)
             if name in DISTANT:
                 packet = body, code if accept else None
@@ -310,9 +314,12 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
-            if name == "support_k" and len(packet) == 3:
+            if name in ("support_k", "value_key") and len(packet) == 3:
                 body, code, patch = packet
-                return support.apply(channel.apply(super().decompress(body), code, kinds), patch)
+                cache = channel.apply(super().decompress(body), code, kinds)
+                if name == "value_key":
+                    return value_key.apply(self.frozen_ops, cache, patch)
+                return support.apply(cache, patch)
             if name in DISTANT and len(packet) == 3:
                 body, code, patch = packet
                 cache = channel.apply(super().decompress(body), code, kinds)

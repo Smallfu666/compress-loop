@@ -105,6 +105,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         raise ValueError("expected mixed K or V quantization")
 
     class Codec(frozen.Frozen):
+        frozen_ops = frozen
         root_weight = 1.
         information = None
         signed_order = False
