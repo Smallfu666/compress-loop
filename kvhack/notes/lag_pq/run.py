@@ -280,7 +280,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 assert torch.equal(k, new_k)
             elif name in ("exact_k", "copy_k"):
                 assert torch.equal(v, new_v)
-            elif name == "distant_kl":
+            elif name in ("distant_kl", "axis_k"):
                 assert torch.equal(v, new_v)
                 assert torch.equal(k[:, :, -319:], new_k[:, :, -319:])
             elif name == "shared_v":
@@ -409,6 +409,7 @@ def main():
     variant.add_argument("--far-allocation", action="store_true")
     variant.add_argument("--key-plane", action="store_true")
     variant.add_argument("--distant-kl", action="store_true")
+    variant.add_argument("--axis-k", action="store_true")
     variant.add_argument("--shared-v", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
@@ -417,7 +418,7 @@ def main():
     stable = (args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
               or args.haar_precision or args.radial_residual or args.local_information or args.second_view
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
-              or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v)
+              or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -511,6 +512,8 @@ def main():
         profiles = ("band_repack", "step_balanced", "key_plane")
     elif args.distant_kl:
         profiles = ("band_repack", "step_balanced", "distant_kl")
+    elif args.axis_k:
+        profiles = ("band_repack", "step_balanced", "axis_k")
     elif args.shared_v:
         profiles = ("band_repack", "step_balanced", "shared_v")
     root = Path(os.environ["AR_P82"])
@@ -632,6 +635,9 @@ def main():
                 if args.distant_kl:
                     distant.check()
                     record("distant_checks", passed=True)
+                if args.axis_k:
+                    distant.check_axis()
+                    record("axis_checks", passed=True)
                 if args.shared_v:
                     distant.check_values()
                     record("shared_checks", passed=True)
@@ -763,7 +769,7 @@ def main():
         return
     if (args.haar_precision or args.radial_residual or args.local_information or args.second_view
             or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
-            or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v):
+            or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k):
         del pairs["band_repack"]
     if args.separate:
         separation.check()

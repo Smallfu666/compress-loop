@@ -1,6 +1,6 @@
 import torch
 
-from notes.lag_pq import response, signs
+from notes.lag_pq import channel, response, signs
 
 
 def _gain(truth, decoded, shift):
@@ -16,11 +16,9 @@ def _gain(truth, decoded, shift):
     return (p * shift - cost).sum(-2)
 
 
-def _score(src, dst, queries, m):
+def _score(src, dst, queries, m, *, axis=False):
     x = dst[0, :, 1:m+1].float()
     error = src[0, :, 1:m+1].float() - x
-    scale = error.abs().mean(-1, keepdim=True).half().float()
-    rounded = (x + torch.where(error >= 0, scale, -scale)).to(dst.dtype)
     q = queries[0, :, -64:-16].float().reshape(8, 4 * 48, 128) * (128 ** -.5)
     n = src.size(2)
     pos = torch.arange(n - 64, n - 16, device=q.device).repeat(4)
@@ -29,7 +27,22 @@ def _score(src, dst, queries, m):
     def logits(keys):
         return (q @ keys[0].float().mT).masked_fill_(future, -torch.inf)
 
-    return _gain(logits(src), logits(dst), q @ (rounded.float() - x).mT), error
+    truth = logits(src)
+    if axis:
+        mass = truth.softmax(-1)[:, :, 1:m+1].sum(-1)
+        direction = (q * mass[..., None]).sum(1)
+        peak = direction.abs().amax(1, keepdim=True).clamp_min(1e-20)
+        packed = channel.pack(direction / peak * (7 * channel.STEP))
+        vector = channel.offsets(packed.cuda())[:, None]
+        coeff = ((error * vector).sum(-1) / vector.square().sum(-1).clamp_min(1e-12)).half()
+        change = coeff.float()[..., None] * vector
+        payload = coeff, packed
+    else:
+        scale = error.abs().mean(-1, keepdim=True).half().float()
+        change = torch.where(error >= 0, scale, -scale)
+        payload = error
+    rounded = (x + change).to(dst.dtype)
+    return _gain(truth, logits(dst), q @ (rounded.float() - x).mT), payload
 
 
 def _groups(labels):
@@ -57,14 +70,15 @@ def _value_score(src, dst, queries, order, inverse, counts):
     return weighted.masked_fill((counts < 2) | (raw <= 0), 0), mean
 
 
-def repair(kv, decoded, queries, packet, limit, stats, labels=None):
+def repair(kv, decoded, queries, packet, limit, stats, labels=None, *, axis=False):
     m = kv[0][0].size(2) - signs.DISTANT_TAIL - 1
-    room = limit - response._size((packet, None))
-    if m <= 0 or room < 22:
+    cost = 6 if axis else 22
+    room = limit - response._size((packet, None)) - (len(kv) * 8 * 64 if axis else 0)
+    if m <= 0 or room < cost:
         return packet
     triples = zip(kv, decoded, queries, strict=True)
     if labels is None:
-        layers = [_score(src[0], dst[0], q, m) for src, dst, q in triples]
+        layers = [_score(src[0], dst[0], q, m, axis=axis) for src, dst, q in triples]
     else:
         inverse, counts = _groups(labels)
         order = inverse.argsort(stable=True).cuda()
@@ -74,16 +88,25 @@ def repair(kv, decoded, queries, packet, limit, stats, labels=None):
     gains = torch.stack(gains).flatten()
     if not torch.isfinite(gains).all():
         raise ValueError("nonfinite distant repair gain")
-    top = gains.argsort(descending=True, stable=True)[:room // 22]
+    top = gains.argsort(descending=True, stable=True)[:room // cost]
     ids = top[gains[top] > 0]
     if not len(ids):
         return packet
-    rows = torch.stack(errors).view(-1, 128)[ids]
-    _, code = response._allocate(packet, ids.int().cpu(), signs.pack(rows), limit)
+    if axis:
+        coeffs, directions = zip(*errors)
+        values = torch.stack(coeffs).flatten()[ids].cpu()
+        basis = torch.stack(directions)
+        _, code = response._allocate((*packet, basis), ids.int().cpu(), values, limit)
+    else:
+        rows = torch.stack(errors).view(-1, 128)[ids]
+        _, code = response._allocate(packet, ids.int().cpu(), signs.pack(rows), limit)
     if code is None:
         return packet
     count = len(code[0])
     stats.update(distant_rows=count, isolated_gain=float(gains[ids[:count]].sum()))
+    if axis:
+        stats.update(axis_bytes=basis.nbytes, axis_heads=len((code[0] // m).unique()))
+        code = (*code, basis)
     if labels is not None:
         stats.update(covered_rows=int(counts[ids[:count] % len(counts)].sum()))
     result = (*packet, code)
@@ -112,6 +135,35 @@ def apply_values(decoded, code, labels):
     for (_, v), layer in zip(decoded, rows, strict=True):
         v[0, :, 1:1 + len(inverse)] += offsets[layer[:, inverse]]
     return decoded
+
+
+def check_axis():
+    check()
+    k = torch.zeros(1, 8, 322, 128, device="cuda", dtype=torch.bfloat16)
+    target = k.clone()
+    target[0, 3, 1], target[0, 6, 2] = 1, -1
+    target[0, 4, 1, 64:] = 1
+    q = [k.new_ones(1, 32, 64, 128)]
+    q[0][:, 16:20, :, 64:] = 0
+    src, dst = [(target, k)], [(k.clone(), k)]
+    packet = (None, None)
+    assert repair(src, dst, q, packet, 1, {}, axis=True) == packet
+    stats = {}
+    _, _, patch = repair(src, dst, q, packet, 8192, stats, axis=True)
+    ids, coeff, basis = patch
+    assert sorted(ids.tolist()) == [6, 13] and stats["axis_heads"] == 2
+    assert stats["axis_bytes"] == 512 and stats["distant_rows"] == 2
+    keys, values = signs.apply(dst, patch, distant_keys=True, axis=True)[0]
+    target[0, 4, 1] = 0
+    assert values is k and torch.equal(keys, target)
+    assert repair(src, dst, q, packet, 8192, {}, axis=True) == packet
+    for bad in ((ids, coeff * float("nan"), basis), (ids * 0, coeff, basis), (ids, coeff, basis[:, :7]),
+                (ids, coeff, basis | 15), (ids + 16, coeff, basis)):
+        try:
+            signs.apply(dst, bad, distant_keys=True, axis=True)
+        except ValueError:
+            continue
+        raise AssertionError("invalid key direction packet accepted")
 
 
 def check_values():

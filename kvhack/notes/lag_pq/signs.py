@@ -2,6 +2,8 @@ import io
 
 import torch
 
+from notes.lag_pq import channel
+
 
 DISTANT_TAIL = 64 + 256 - 1
 
@@ -30,17 +32,17 @@ def unpack(payload):
     return torch.where(positive, scale, -scale)
 
 
-def apply(decoded, code, *, distant_keys=False):
+def apply(decoded, code, *, distant_keys=False, axis=False):
     if code is None and not distant_keys:
         return decoded
-    if not isinstance(code, tuple) or len(code) != 2:
+    if not isinstance(code, tuple) or len(code) != (3 if axis else 2):
         raise ValueError("invalid sign packet")
-    ids, payload = code
+    ids, payload = code[:2]
     n = decoded[0][1].size(2)
     m = n - 1 - (DISTANT_TAIL if distant_keys else 64)
     if (m <= 0 or not isinstance(ids, torch.Tensor) or ids.device.type != "cpu" or ids.dtype != torch.int32
             or ids.ndim != 1 or (distant_keys and not len(ids))
-            or not isinstance(payload, torch.Tensor) or payload.shape != (len(ids), 18)
+            or not isinstance(payload, torch.Tensor) or payload.shape != ((len(ids),) if axis else (len(ids), 18))
             or not ((ids >= 0) & (ids < len(decoded) * 8 * m)).all()):
         raise ValueError("invalid sign indices")
     index, order = ids.long().sort()
@@ -49,7 +51,17 @@ def apply(decoded, code, *, distant_keys=False):
     if any(t.shape != (1, 8, n, 128) or not t.is_cuda or t.dtype != torch.bfloat16
            for pair in decoded for t in pair):
         raise ValueError("invalid decoded cache")
-    values = unpack(payload)
+    if axis:
+        basis = code[2]
+        if (not distant_keys or payload.device.type != "cpu" or payload.dtype != torch.float16
+                or not torch.isfinite(payload).all() or not isinstance(basis, torch.Tensor)
+                or basis.device.type != "cpu" or basis.dtype != torch.uint8 or basis.shape != (len(decoded), 8, 64)
+                or ((basis & 15) == 15).any() or (basis >> 4 == 15).any()):
+            raise ValueError("invalid key direction")
+        vectors = channel.offsets(basis.cuda()).view(-1, 128)
+        values = vectors[ids.long().cuda() // m] * payload.cuda().float()[:, None]
+    else:
+        values = unpack(payload)
     counts = torch.bincount(index // (8 * m), minlength=len(decoded)).tolist()
     for pair, idx, rows in zip(decoded, index.cuda().split(counts), order.cuda().split(counts), strict=True):
         if len(idx):
