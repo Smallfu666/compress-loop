@@ -4,10 +4,50 @@ import torch
 
 from solutions.latent_residual import _pack, _unpack
 from solutions.v17_pca_allpos import entropy_bits
+from solutions.v5 import pack_bits, unpack_bits
 
 
 def size(packet):
-    return sum(packet[k].nbytes for k in ("h", "t", "w")) + (packet["bands"].nbytes if "bands" in packet else 0)
+    return (sum(packet[k].nbytes for k in ("h", "t", "w"))
+            + sum(packet[k].nbytes for k in ("bands", "plane") if k in packet))
+
+
+def _apply_plane(coarse, step, plane):
+    if (coarse.size(1) != 2048 or not isinstance(plane, torch.Tensor) or plane.device.type != "cpu"
+            or plane.dtype != torch.uint8 or plane.ndim != 2 or plane.size(0) != 1
+            or not 256 < plane.size(1) <= 256 + coarse.numel() // 8):
+        raise ValueError("invalid key bit plane")
+    bits = unpack_bits(plane.cuda(), 1, plane.numel() * 8).bool()
+    columns = bits[:2048]
+    selected = (coarse != 0) & columns
+    count = int(selected.sum())
+    if (not torch.equal(selected.any(0), columns) or plane.numel() != 256 + (count + 7) // 8
+            or bits[2048 + count:].any()):
+        raise ValueError("invalid key bit count or padding")
+    coarse[selected] += torch.where(bits[2048:2048 + count], step / 4, -step / 4)
+    return coarse
+
+
+def refine_keys(x, coarse, step, sensitivity, budget, stats):
+    stats.update(plane_budget=budget, plane_bytes=0, plane_bits=0, plane_columns=0)
+    if budget <= 256:
+        return None
+    nonzero = coarse != 0
+    cost = nonzero.sum(0)
+    error = x - coarse
+    gain = ((error.abs() * (step / 2) - step ** 2 / 16) * nonzero).sum(0)
+    score = gain * sensitivity.float().square() / cost.clamp_min(1)
+    order = score.argsort(descending=True, stable=True)
+    keep = (score[order] > 0) & (cost[order].cumsum(0) <= (budget - 256) * 8)
+    if not keep.any():
+        return None
+    columns = torch.zeros_like(keep)
+    columns[order[keep]] = True
+    residual = error[nonzero & columns]
+    plane = pack_bits(torch.cat((columns, residual >= 0)).byte(), 1).cpu()
+    stats.update(plane_bytes=plane.nbytes, plane_bits=len(residual), plane_columns=int(columns.sum()))
+    assert plane.nbytes <= budget
+    return plane
 
 
 def _order(labels, rows):
@@ -149,7 +189,39 @@ def decode(packed, delta, rows, *, width=2048):
     x = _restore(_unpack(packed, rows, width, "cuda"), delta, table)
     if not torch.isfinite(x).all():
         raise ValueError("nonfinite decoded coefficients")
-    return _unband(x, order) if order is not None else x
+    if order is not None:
+        x = _unband(x, order)
+    if "plane" in packed:
+        if order is None:
+            raise ValueError("key bit plane requires banded keys")
+        return _apply_plane(x, delta, packed["plane"])
+    return x
+
+
+def check_plane():
+    x = torch.zeros(5, 2048, device="cuda")
+    x[:, :3] = x.new_tensor([1.375, -1.3125, 1.])
+    x[0, 1] = -.75
+    x[1, 1] = .25
+    coarse = x.round()
+    weight = x.new_ones(2048)
+    weight[1] = 1.5
+    stats = {}
+    assert refine_keys(x, coarse, 1., weight, 256, stats) is None
+    assert refine_keys(coarse, coarse, 1., weight, 257, stats) is None
+    plane = refine_keys(x, coarse, 1., weight, 257, stats)
+    assert stats["plane_bits"] == 4 and stats["plane_columns"] == 1
+    expected = coarse.clone()
+    expected[:, 1] = x.new_tensor([-.75, 0., -1.25, -1.25, -1.25])
+    assert torch.equal(_apply_plane(coarse.clone(), 1., plane), expected)
+    bad = plane.clone()
+    bad[0, -1] |= 1
+    for invalid in (bad, plane[:, :-1], plane.float(), plane * 0):
+        try:
+            _apply_plane(coarse.clone(), 1., invalid)
+        except ValueError:
+            continue
+        raise AssertionError("accepted malformed key bit plane")
 
 
 def check_bands():

@@ -196,7 +196,13 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             if name in recall.FAR:
                 old, current = main[3][4], new[3][4]
                 assert encoder.last_stats["far_changed"] > 0
-                if name == "far_v":
+                if name == "key_plane":
+                    assert torch.equal(old[1], current[1]) and old[3] == current[3]
+                    coarse = dict(current[2])
+                    plane = coarse.pop("plane")
+                    assert plane.nbytes == encoder.last_stats["plane_bytes"] > 256
+                    torch.testing.assert_close(old[2], coarse, atol=0, rtol=0)
+                elif name == "far_v":
                     assert torch.equal(old[1], current[1][:2048])
                     torch.testing.assert_close(old[2:], current[2:], atol=0, rtol=0)
                     assert current[1].numel() == 3072
@@ -401,6 +407,7 @@ def main():
     variant.add_argument("--prefix-subspace", action="store_true")
     variant.add_argument("--surprise-allocation", action="store_true")
     variant.add_argument("--far-allocation", action="store_true")
+    variant.add_argument("--key-plane", action="store_true")
     variant.add_argument("--distant-kl", action="store_true")
     variant.add_argument("--shared-v", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
@@ -410,7 +417,7 @@ def main():
     stable = (args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
               or args.haar_precision or args.radial_residual or args.local_information or args.second_view
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
-              or args.far_allocation or args.distant_kl or args.shared_v)
+              or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -499,7 +506,9 @@ def main():
     elif args.surprise_allocation:
         profiles = ("band_repack", "step_balanced", *recall.SURPRISE)
     elif args.far_allocation:
-        profiles = ("band_repack", "step_balanced", *recall.FAR)
+        profiles = ("band_repack", "step_balanced", "far_k", "far_v")
+    elif args.key_plane:
+        profiles = ("band_repack", "step_balanced", "key_plane")
     elif args.distant_kl:
         profiles = ("band_repack", "step_balanced", "distant_kl")
     elif args.shared_v:
@@ -626,7 +635,10 @@ def main():
                 if args.shared_v:
                     distant.check_values()
                     record("shared_checks", passed=True)
-                if args.far_allocation:
+                if args.key_plane:
+                    entropy.check_plane()
+                    record("plane_checks", passed=True)
+                if args.far_allocation or args.key_plane:
                     rates.check_far()
                     record("far_checks", passed=True)
                 if args.surprise_allocation:
@@ -751,7 +763,7 @@ def main():
         return
     if (args.haar_precision or args.radial_residual or args.local_information or args.second_view
             or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
-            or args.far_allocation or args.distant_kl or args.shared_v):
+            or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v):
         del pairs["band_repack"]
     if args.separate:
         separation.check()
