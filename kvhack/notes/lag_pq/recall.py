@@ -204,7 +204,8 @@ def check_copy_gradient():
     assert stats["copy_heads"] == 0 and (heads == 1).all()
     g[:, 0, source] = 1
     heads, stats = _copy_heads([g], source)
-    assert stats["copy_heads"] == 1 and abs(stats["copy_share"] - 1/7) < 1e-6
+    expected_share = (32 + 32) / (32 + 64 + 128)
+    assert stats["copy_heads"] == 1 and abs(stats["copy_share"] - expected_share) < 1e-6
     torch.testing.assert_close(heads, g.new_tensor([1.75, .75, .75, .75]))
     g[:, 0, 1] = torch.inf
     try:
