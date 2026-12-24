@@ -21,7 +21,7 @@ FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
-        "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber")
+        "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -130,7 +130,14 @@ def _span_huber(teacher, student, history):
     return (2 * mse / ((1 + mse).sqrt() + 1)).mean()
 
 
-def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None):
+def _round_fit(offsets, code, gaps):
+    point = channel.offsets(code.to(offsets.device))
+    gaps.append(float((point - offsets.detach()).square().mean().sqrt()))
+    return point.requires_grad_()
+
+
+def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
+         round_gaps=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -140,13 +147,15 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         steps = (channel.STEP,)
     for i, step in enumerate(steps):
         ids, teacher = probes[i % len(probes)]
+        # Differentiate at the last transmitted grid point, but accumulate sub-bin updates in FP32.
+        point = _round_fit(offsets, path[-1], round_gaps) if round_gaps is not None and i else offsets
         with torch.enable_grad():
-            trial = channel.transform(decoded, offsets, kinds, rotary)
+            trial = channel.transform(decoded, point, kinds, rotary)
             logits, _ = distill._log_probs(model, trial, ids, track_cache=True)
             student = _read(logits, ids, objective)
             loss = (_loss(teacher, student, objective) if span_errors is None else
                     _span_huber(teacher, student, span_errors))
-            grad, = torch.autograd.grad(loss, offsets)
+            grad, = torch.autograd.grad(loss, point)
         del trial, logits, student, loss
         if not torch.isfinite(grad).all():
             raise ValueError("nonfinite channel gradient")
@@ -246,7 +255,7 @@ def factory(parent, name, cap, model=None):
         suffix_pair = name == "suffix_pair"
         aligned_mode = name if name in pairing.ALIGNED else None
         if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                    "span_huber"):
+                    "span_huber", "round_fit"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget):
@@ -269,7 +278,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(stats)
             else:
                 body = super().compress(kv, queries, info)
-            if name in ("aligned_pair", "span_huber"):
+            if name in ("aligned_pair", "span_huber", "round_fit"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -312,8 +321,11 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(views=views)
                 probes = fit if name == "span_cycle" else fit[:1]
                 errors = [] if name == "span_huber" else None
+                gaps = [] if name == "round_fit" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
-                               span_errors=errors)
+                               span_errors=errors, round_gaps=gaps)
+                if gaps is not None:
+                    self.last_stats["round_gaps"] = gaps
                 if errors is not None:
                     self.last_stats["span_errors"] = errors
                 self.last_stats.update(full_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
@@ -433,6 +445,20 @@ def factory(parent, name, cap, model=None):
             return channel.apply(super().decompress(body), code, kinds, rotary)
 
     return Recall
+
+
+@torch.enable_grad()
+def check_round_fit():
+    x = torch.tensor([.04, -.04, .009, -.009, .071, -.071, .16, -.16], device="cuda")
+    code = channel.pack(x)
+    gaps = []
+    point = _round_fit(x, code, gaps)
+    assert torch.equal(point, channel.offsets(code.cuda())) and gaps[0] > 0
+    torch.testing.assert_close(point, x.new_tensor([.04, -.04, 0., 0., .08, -.08, .14, -.14]))
+    grad, = torch.autograd.grad((point - .005).square().sum(), point)
+    assert grad[2] < 0 and x[2] > .005
+    x.sub_(.01 * grad.sign())
+    torch.testing.assert_close(x[2], x.new_tensor(.019))
 
 
 @torch.enable_grad()

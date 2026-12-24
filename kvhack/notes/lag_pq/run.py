@@ -172,7 +172,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         if name in recall.PROFILES:
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
             if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
-                        "prefix_split", "span_huber"):
+                        "prefix_split", "span_huber", "round_fit"):
                 parent = "aligned_pair"
             event = "recall"
         elif name in affine.PROFILES:
@@ -185,7 +185,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent, event = "calibrated", "response"
         base = io.BytesIO()
         previous = out.parent / parent / "wire.pt"
-        if name == "span_huber":
+        if name in ("span_huber", "round_fit"):
             old_body, _ = torch.load(previous, weights_only=True)
             torch.save(old_body, base)
             assert hashlib.sha256(base.getbuffer()).hexdigest() == encoder.last_stats["body_sha256"]
@@ -320,7 +320,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         body = (torch.load(out / "wire.pt", weights_only=True)[0]
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                            "span_huber") else
+                            "span_huber", "round_fit") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k")
         before = decoder.decompress(body if patched else (body, None))
@@ -344,7 +344,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
-    if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber"):
+    if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit"):
         control = aligned_decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
         assert fingerprint(control) == digest
         record("recall", arm=name, same_groups=True, compatible_decoder=True, **encoder.last_stats)
@@ -478,6 +478,7 @@ def main():
     variant.add_argument("--mass-k", action="store_true")
     variant.add_argument("--prefix-split", action="store_true")
     variant.add_argument("--span-huber", action="store_true")
+    variant.add_argument("--round-fit", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
@@ -487,7 +488,8 @@ def main():
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
               or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
               or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
-              or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber)
+              or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
+              or args.round_fit)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -593,8 +595,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "prefix_split" if args.prefix_split else "suffix_pair")
     elif args.joint_kl or args.mass_k:
         profiles = ("band_repack", "aligned_pair", "mass_k" if args.mass_k else "joint_kl")
-    elif args.span_huber:
-        profiles = ("band_repack", "aligned_pair", "span_huber")
+    elif args.span_huber or args.round_fit:
+        profiles = ("band_repack", "aligned_pair", "round_fit" if args.round_fit else "span_huber")
     elif args.copy_gradient:
         profiles = ("band_repack", "aligned_pair", "copy_gradient")
     elif args.support_k or args.value_key:
@@ -716,7 +718,8 @@ def main():
             elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or stable:
                 recall.check()
                 if (args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
-                        or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber):
+                        or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
+                        or args.round_fit):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
@@ -731,6 +734,9 @@ def main():
                 if args.span_huber:
                     recall.check_span_huber()
                     record("huber_checks", passed=True)
+                if args.round_fit:
+                    recall.check_round_fit()
+                    record("round_fit_checks", passed=True)
                 if args.prefix_split:
                     rates.check_split()
                     record("split_checks", passed=True)
@@ -877,7 +883,7 @@ def main():
                        measure_values=frozen if learner is predictor else None, compare_v_symbols=args.value_rans,
                        compare_repack=args.residual_bands,
                        aligned_decoder=pairs["aligned_pair"][1] if name in (
-                           "suffix_pair", "copy_gradient", "prefix_split", "span_huber") else None)
+                           "suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit") else None)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:
@@ -889,7 +895,8 @@ def main():
             or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
             or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
             or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
-            or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber):
+            or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
+            or args.round_fit):
         del pairs["band_repack"]
     if args.separate:
         separation.check()
