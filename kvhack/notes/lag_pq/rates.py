@@ -96,7 +96,8 @@ def check_far():
     torch.testing.assert_close(projected, scale.new_tensor([.75, 1.5, 1., 1.]))
 
 
-def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None, key_gain=None):
+def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None, key_gain=None,
+               plane_gain=None, stats=None):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
@@ -108,20 +109,34 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
     packet, delta, restored = entropy.encode(x * weights, budget, levels=levels, banded=bands == "band_joint")
     if name in ("regression", "energy", "combined"):
         weights = synthesis_weights(x * weights, restored, weights, name)
-    k = (restored / weights).view(m, 2, 1024)
-    groups = max(m, min(4 * m, (room - entropy.size(packet)) // 24))
+    paid = entropy.size(packet)
+    groups = max(m, min(4 * m, (room - paid) // 24))
     if bands in ("band_repack", "band_v"):
         packet = entropy.repack(x * weights, packet, delta)
+    if plane_gain is not None:
+        header_reserve = 1024
+        budget = max(0, paid - entropy.size(packet) - header_reserve)
+        target = x * weights
+        plane = entropy.refine_keys(target, restored, delta, plane_gain, budget, stats)
+        if plane is not None:
+            packet["plane"] = plane
+            refined = entropy.decode(packet, delta, m)
+            before = (target - restored).square().sum()
+            after = (target - refined).square().sum()
+            assert after < before and entropy.size(packet) <= paid
+            stats.update(plane_before=float(before), plane_after=float(after))
+            restored = refined
+    k = (restored / weights).view(m, 2, 1024)
     return k, weights, packet, delta, groups
 
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None,
-           key_gain=None, value_gain=None):
+           key_gain=None, value_gain=None, plane_gain=None):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups = key_packet(codes, blocks, queries, name, saved=saved, reserve=reserve,
                                                   levels=innovation in ("levels_k", "levels_both"), bands=innovation,
-                                                  key_gain=key_gain)
+                                                  key_gain=key_gain, plane_gain=plane_gain, stats=stats)
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)
