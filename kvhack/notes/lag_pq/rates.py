@@ -130,7 +130,7 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
     return k, weights, packet, delta, groups
 
 
-def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None,
+def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False,
            key_gain=None, value_gain=None, plane_gain=None):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
@@ -145,9 +145,13 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
             reserve -= value_gain.nbytes
             v = v * value_gain
         symbols, step, restored = entropy.encode(v, reserve, levels=innovation in ("levels_v", "levels_both"),
-                                                 banded=innovation in ("band_v", "band_joint"))
+                                                 banded=innovation in ("band_v", "band_joint"), deadzone=deadzone)
         if innovation == "band_repack":
-            symbols = entropy.repack(v, symbols, step)
+            symbols = entropy.repack(v, symbols, step, deadzone=deadzone)
+            if stats is not None:
+                stats.update(v_step=step, v_nonzero=int((restored != 0).sum()))
+                if deadzone:
+                    stats.update(v_suppressed=int(((v / step).round() != 0).sum()) - stats["v_nonzero"])
         if value_gain is not None:
             v, restored = residual.flatten(1), restored / value_gain
         before = (v - restored).square().mean()

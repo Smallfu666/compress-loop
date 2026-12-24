@@ -111,6 +111,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         signed_order = False
         far_kind = None
         key_plane = False
+        deadzone_v = False
         aligned_mode = None
 
         def __init__(self, params):
@@ -228,7 +229,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 if self.far_kind is not None:
                     gain = rates.far_weights(kv, queries, self.blocks, self.far_kind, self.last_stats)
                 data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
-                                            innovation=innovation,
+                                            innovation=innovation, deadzone=self.deadzone_v,
                                             key_gain=gain if self.far_kind == 0 and not self.key_plane else None,
                                             plane_gain=gain if self.key_plane else None,
                                             value_gain=gain if self.far_kind == 1 else None,
