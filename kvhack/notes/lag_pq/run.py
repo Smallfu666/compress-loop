@@ -147,7 +147,7 @@ def train_value(frozen, model, chunks, params, sink, path, learner):
 
 
 def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False, measure_values=None,
-               compare_v_symbols=False, compare_repack=True):
+               compare_v_symbols=False, compare_repack=True, aligned_decoder=None):
     kv = prefill(model, ids)
     order, sizes = layout(ids[1:], 1)
     roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
@@ -171,7 +171,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     if name in response.PROFILES or tail_preserved:
         if name in recall.PROFILES:
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
-            if name in ("support_k", "value_key", "deadzone_v"):
+            if name in ("support_k", "value_key", "deadzone_v", "suffix_pair"):
                 parent = "aligned_pair"
             event = "recall"
         elif name in affine.PROFILES:
@@ -184,7 +184,16 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent, event = "calibrated", "response"
         base = io.BytesIO()
         previous = out.parent / parent / "wire.pt"
-        if name == "deadzone_v":
+        if name == "suffix_pair":
+            (main, _), _ = torch.load(previous, weights_only=True)
+            new = packet[0][0]
+            torch.testing.assert_close(main[:3], new[:3], atol=0, rtol=0)
+            old_keys, old_order, old_sizes = main[3][:3]
+            keys, order, sizes = new[3][:3]
+            assert torch.equal(keys, old_keys) and torch.equal(sizes, old_sizes)
+            assert order.dtype == old_order.dtype and not torch.equal(order, old_order)
+            assert torch.equal(ids[1:][order.long()], ids[1:][old_order.long()])
+        elif name == "deadzone_v":
             (main, _), _ = torch.load(previous, weights_only=True)
             new = packet[0][0]
             torch.testing.assert_close(main[:3], new[:3], atol=0, rtol=0)
@@ -290,7 +299,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     if tail_preserved:
         body = (torch.load(out / "wire.pt", weights_only=True)[0]
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
-                            *pairing.ALIGNED, "deadzone_v") else
+                            *pairing.ALIGNED, "deadzone_v", "suffix_pair") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key")
         before = decoder.decompress(body if patched else (body, None))
@@ -314,6 +323,10 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
+    if name == "suffix_pair":
+        control = aligned_decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
+        assert fingerprint(control) == digest
+        record("recall", arm=name, same_groups=True, compatible_decoder=True, **encoder.last_stats)
     if name == "band_repack" and compare_repack:
         assert digest == (out.parent / "v50" / "expected").read_text()
         assert size <= (out.parent / "v50" / "wire.pt").stat().st_size
@@ -438,6 +451,7 @@ def main():
     variant.add_argument("--support-k", action="store_true")
     variant.add_argument("--value-key", action="store_true")
     variant.add_argument("--deadzone-v", action="store_true")
+    variant.add_argument("--suffix-pair", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
@@ -446,7 +460,7 @@ def main():
               or args.haar_precision or args.radial_residual or args.local_information or args.second_view
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
               or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
-              or args.aligned_details or args.support_k or args.value_key or args.deadzone_v)
+              or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -548,6 +562,8 @@ def main():
         profiles = ("band_repack", "step_balanced", *pairing.ALIGNED)
     elif args.deadzone_v:
         profiles = ("band_repack", "aligned_pair", "deadzone_v")
+    elif args.suffix_pair:
+        profiles = ("band_repack", "aligned_pair", "suffix_pair")
     elif args.support_k or args.value_key:
         profiles = ("band_repack", "aligned_pair", "value_key" if args.value_key else "support_k")
     root = Path(os.environ["AR_P82"])
@@ -666,9 +682,12 @@ def main():
                 record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or stable:
                 recall.check()
-                if args.aligned_details or args.support_k or args.value_key or args.deadzone_v:
+                if args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair:
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
+                if args.suffix_pair:
+                    pairing.check_suffix()
+                    record("suffix_checks", passed=True)
                 if args.deadzone_v:
                     entropy.check_deadzone()
                     record("deadzone_checks", passed=True)
@@ -805,7 +824,8 @@ def main():
             (out / name).mkdir()
             diagnostic(model, check, *pair, out / name, name, measure_output=measure_output,
                        measure_values=frozen if learner is predictor else None, compare_v_symbols=args.value_rans,
-                       compare_repack=args.residual_bands)
+                       compare_repack=args.residual_bands,
+                       aligned_decoder=pairs["aligned_pair"][1] if name == "suffix_pair" else None)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:
@@ -816,7 +836,7 @@ def main():
     if (args.haar_precision or args.radial_residual or args.local_information or args.second_view
             or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
             or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
-            or args.aligned_details or args.support_k or args.value_key or args.deadzone_v):
+            or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair):
         del pairs["band_repack"]
     if args.separate:
         separation.check()

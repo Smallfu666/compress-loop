@@ -112,6 +112,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         far_kind = None
         key_plane = False
         deadzone_v = False
+        suffix_pair = False
         aligned_mode = None
 
         def __init__(self, params):
@@ -196,6 +197,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 raise ValueError("expected 2..32768 prefix positions")
             keys = labels(ids)
             order, sizes = layout(ids, 1)
+            if self.suffix_pair:
+                order, suffix_stats = pairing.suffix_order(ids, order, sizes)
             h = design(keys, self.embedding) @ self.regression.cuda().float()
             original = self.analyze(kv)
             if layout_mode:
@@ -211,6 +214,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             first = anchor.pack(sink, reference) if anchored else sink
             first_bytes = first.numel() * first.element_size()
             self.last_stats = {"first_bytes": first_bytes, "edits": 0, "extra_bytes": 0}
+            if self.suffix_pair:
+                self.last_stats.update(suffix_stats)
             if rate == "calibrated":
                 self.last_stats.update(pairing.energy(codes, roots, plan))
             if self.aligned_mode:
