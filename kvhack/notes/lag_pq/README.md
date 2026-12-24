@@ -426,3 +426,9 @@ Apply the same rotations to K and V after lag prediction and lexical Haar, befor
 Send a four-bit direction per channel and the top two original distant inner products along that decoded direction (two int32 indices and two FP32 scores). Project those two rows onto their target planes and clip other projections at the original runner-up. Keep the inner packet when the full serialized extension exceeds the budget. BF16 rounding can change the resulting rank.
 
 On the final 16 prefix queries per query head count unique distant causal winners, coverage by the stored pairs and retained winners before and after projection. Sum positive losses of the original winner's margin over its strongest competitor. These diagnostics do not select a packet.
+
+## Predicting key residuals from decoded values
+
+[#355](https://github.com/Smallfu666/compress-loop/issues/355) uses `--value-key` for rates and replay and `--arm value_key` for confirmation. Keep #351's `aligned_pair` packet, including its channel calibration decision. Center decoded V over positions 1 through n−65 per head and undo RoPE on the remaining K error. Whiten the cross moment by Cholesky with a ridge of 1% of the mean feature variance, floored at 1e−6. Starting at the largest column by norm, take 12 power steps on the right Gram matrix to estimate one right singular vector. Solve for its regression coefficients.
+
+Each selected head costs 134 bytes before serialization for a head index and two signed four-bit vectors with FP16 scales. Rank by positive squared error reduction after decoding both vectors, applying RoPE and rounding to BF16. Fit the longest ranked prefix within 244 serialized bytes per position. Absolute position zero, the last 64 keys and all values stay unchanged. The final 16 prefix queries measure unique distant winner retention independently of head selection.
