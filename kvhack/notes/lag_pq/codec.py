@@ -110,6 +110,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         signed_order = False
         far_kind = None
         key_plane = False
+        aligned_mode = None
 
         def __init__(self, params):
             super().__init__(None, None)
@@ -139,6 +140,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 z = pq.decode(ids, scales, self.books)
             if self.root_weight != 1.:
                 z[roots] /= self.root_weight
+            if self.aligned_mode:
+                plan.extend(pairing.aligned(plan, self.aligned_mode))
             _rotate(z, reversed(plan))
             if weights is not None:
                 z.div_(weights)
@@ -199,7 +202,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
             if self.signed_order:
                 order = torch.where(flags, ~order, order)
-            codes = center(original, h, plan, weights)
+            extra = pairing.aligned(plan, self.aligned_mode) if self.aligned_mode else []
+            codes = center(original, h, plan + extra, weights)
             del original
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
             first = anchor.pack(sink, reference) if anchored else sink
@@ -207,6 +211,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             self.last_stats = {"first_bytes": first_bytes, "edits": 0, "extra_bytes": 0}
             if rate == "calibrated":
                 self.last_stats.update(pairing.energy(codes, roots, plan))
+            if self.aligned_mode:
+                self.last_stats.update(aligned_rotations=sum(len(level[0]) for level in extra))
             if flags is not None:
                 self.last_stats.update(protected=int(flags.sum()))
             if self.root_weight != 1.:

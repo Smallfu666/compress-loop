@@ -182,7 +182,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent, event = "calibrated", "response"
         base = io.BytesIO()
         previous = out.parent / parent / "wire.pt"
-        if name in (*recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR):
+        if name in (*recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR, *pairing.ALIGNED):
             main, _ = torch.load(previous, weights_only=True)
             new = packet[0][0]
             assert new[:2] == main[:2] and torch.equal(new[2], main[2])
@@ -212,7 +212,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             torch.save(main, original)
             torch.save(new, base)
             changed = original.getvalue() != base.getvalue()
-            assert changed or encoder.last_stats.get("protected") == 0
+            assert changed or encoder.last_stats.get("protected") == 0 or encoder.last_stats.get("aligned_rotations") == 0
             record(event, arm=name, identical_layout=True, changed_main=changed, **encoder.last_stats)
         elif name in recall.DISTANT:
             torch.save(packet[:2], base)
@@ -268,7 +268,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         record("second_read", arm=name, **encoder.last_stats)
     if tail_preserved:
         body = (torch.load(out / "wire.pt", weights_only=True)[0]
-                if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR) else
+                if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
+                            *pairing.ALIGNED) else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         before = decoder.decompress(body if name in recall.DISTANT else (body, None))
         if name in recall.DISTANT:
@@ -411,6 +412,7 @@ def main():
     variant.add_argument("--distant-kl", action="store_true")
     variant.add_argument("--axis-k", action="store_true")
     variant.add_argument("--shared-v", action="store_true")
+    variant.add_argument("--aligned-details", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
@@ -418,7 +420,8 @@ def main():
     stable = (args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
               or args.haar_precision or args.radial_residual or args.local_information or args.second_view
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
-              or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k)
+              or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
+              or args.aligned_details)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -516,6 +519,8 @@ def main():
         profiles = ("band_repack", "step_balanced", "axis_k")
     elif args.shared_v:
         profiles = ("band_repack", "step_balanced", "shared_v")
+    elif args.aligned_details:
+        profiles = ("band_repack", "step_balanced", *pairing.ALIGNED)
     root = Path(os.environ["AR_P82"])
     out = Path(os.environ["AR_OUT"])
     frozen = load_frozen(root)
@@ -632,6 +637,9 @@ def main():
                 record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or stable:
                 recall.check()
+                if args.aligned_details:
+                    pairing.check_aligned()
+                    record("aligned_checks", passed=True)
                 if args.distant_kl:
                     distant.check()
                     record("distant_checks", passed=True)
@@ -769,7 +777,8 @@ def main():
         return
     if (args.haar_precision or args.radial_residual or args.local_information or args.second_view
             or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
-            or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k):
+            or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
+            or args.aligned_details):
         del pairs["band_repack"]
     if args.separate:
         separation.check()
