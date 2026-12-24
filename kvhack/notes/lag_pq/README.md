@@ -418,3 +418,11 @@ Use the signed FP16 projection coefficient and BF16 writeback to score each sing
 [#351](https://github.com/Smallfu666/compress-loop/issues/351) uses `--aligned-details` on both rate commands. Take the first lexical Haar pairs and sort the two endpoints of each into chronological order. Chain (i, j) to (i+1, j+1). Rotate the corresponding detail rows once in `aligned_pair` or recursively with population weights in `aligned_tree`. Multiply each off-diagonal rotation coefficient by the product of the two orientation signs. This aligns earlier-minus-later differences even when the lexical order reverses.
 
 Apply the same rotations to K and V after lag prediction and lexical Haar, before K quantization and V prediction from received K. The decoder derives the chains from the packet permutation and sizes, then reverses the extra rotations before the lexical transform. Isolated pairs and lexical roots stay unchanged. Compare against #320 at the same byte limit with no new side information.
+
+## Distant key projections
+
+[#353](https://github.com/Smallfu666/compress-loop/issues/353) uses `--support-k` for rates and replay, and `--arm support_k` for confirmation. Compare with #351 `aligned_pair`. For each KV head choose the query with the largest distant top-two probability gap over the first 48 of the final 64 prefix positions and four grouped query heads. Normalize over every causal position. Exclude position zero and the final 319 positions from repairs.
+
+Send a four-bit direction per channel and the top two original distant inner products along that decoded direction (two int32 indices and two FP32 scores). Project those two rows onto their target planes and clip other projections at the original runner-up. Keep the inner packet when the full serialized extension exceeds the budget. BF16 rounding can change the resulting rank.
+
+On the final 16 prefix queries per query head count unique distant causal winners, coverage by the stored pairs and retained winners before and after projection. Sum positive losses of the original winner's margin over its strongest competitor. These diagnostics do not select a packet.
