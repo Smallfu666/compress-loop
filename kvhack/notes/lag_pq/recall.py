@@ -16,8 +16,9 @@ SECOND = {"refine_mid": 1, "refine_end": 2}
 MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1}
+DISTANT = ("distant_kl", "shared_v")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
-        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, "distant_kl")
+        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -183,7 +184,7 @@ def factory(parent, name, cap, model=None):
             body = super().compress(kv, queries, info)
             n = body[0][0]
             self.last_stats.update(accepted=False, fit=False, over_budget=False)
-            if name == "distant_kl":
+            if name in DISTANT:
                 self.last_stats.update(distant_rows=0)
             if n < 193:
                 return body, None
@@ -272,10 +273,11 @@ def factory(parent, name, cap, model=None):
                     code = proposal
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
-            if name == "distant_kl":
+            if name in DISTANT:
                 packet = body, code if accept else None
                 current = channel.apply(decoded, packet[1], kinds)
-                return distant.repair(kv, current, queries, packet, cap * n, self.last_stats)
+                labels = body[0][3][0] if name == "shared_v" else None
+                return distant.repair(kv, current, queries, packet, cap * n, self.last_stats, labels)
             if factors is not None:
                 packet = body, code if accept else None, factors
                 assert response._size(packet) <= cap * n
@@ -299,9 +301,11 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
-            if name == "distant_kl" and len(packet) == 3:
+            if name in DISTANT and len(packet) == 3:
                 body, code, patch = packet
                 cache = channel.apply(super().decompress(body), code, kinds)
+                if name == "shared_v":
+                    return distant.apply_values(cache, patch, body[0][3][0])
                 return signs.apply(cache, patch, distant_keys=True)
             if name in subspace.PROFILES and len(packet) == 3:
                 body, code, factors = packet
