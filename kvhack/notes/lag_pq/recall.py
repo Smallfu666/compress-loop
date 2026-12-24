@@ -3,7 +3,8 @@ import math
 
 import torch
 
-from notes.lag_pq import channel, codec, distant, distill, pairing, radial, response, side, signs, subspace, support, value_key
+from notes.lag_pq import (channel, codec, distant, distill, pairing, radial, rates, response, side, signs,
+                          subspace, support, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
 
@@ -19,7 +20,7 @@ FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
-        "deadzone_v", "suffix_pair")
+        "deadzone_v", "suffix_pair", "copy_gradient")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -145,14 +146,73 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
     return channel.pack(offsets) if path is None else path[-1]
 
 
-def _stable_fit(model, decoded, probes, kinds, path, start=None, rotary=0, objective=None):
+def _stable(fn, *args, **kwargs):
     enabled = torch.are_deterministic_algorithms_enabled()
     warn = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
         torch.use_deterministic_algorithms(True)
-        return _fit(model, decoded, probes, kinds, path, start, rotary, objective)
+        return fn(*args, **kwargs)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn)
+
+
+def _copy_heads(gradients, source):
+    energy = torch.cat([g[0, :, 1:].float().square().sum(-1) for g in gradients])
+    total = energy.sum(1)
+    # Source indices are absolute. Column zero of energy is prefix position one.
+    selected = energy[:, source - 1].sum(1)
+    if not torch.isfinite(total).all():
+        raise ValueError("nonfinite copy gradient")
+    excess = (selected - total * (len(source) / energy.size(1))).clamp_min(0)
+    scores = torch.where(total > 1e-12, excess / (total + .01 * total.mean() + 1e-12), 0.)
+    mean = scores.mean()
+    heads = torch.where(mean > 0, .75 + .25 * scores / mean.clamp_min(1e-30), 1.)
+    stats = dict(copy_heads=int((scores > 0).sum()), copy_mean=float(mean), copy_peak=float(scores.max()),
+                 copy_share=float(selected.sum() / total.sum().clamp_min(1e-30)))
+    return heads, stats
+
+
+def _copy_gain(model, kv, ids, blocks):
+    positions, _ = _probes(torch.arange(ids.size(1), device=ids.device)[None])
+    excerpt = ids[:, positions[0]]
+    with torch.enable_grad():
+        logits, values = distill._log_probs(model, kv, excerpt, grad=True)
+        gradients = torch.autograd.grad(_read(logits, excerpt).mean(), values)
+    source = positions.view(8, 8)[:, 4:].flatten()
+    heads, stats = _copy_heads(gradients, source)
+    if stats["copy_heads"]:
+        gain = torch.cat([rates._project(block[1], block[2], h)
+                          for block, h in zip(blocks, heads.split(144), strict=True)]).half()
+    else:
+        gain = heads.new_ones(2048, dtype=torch.float16)
+    stats.update(copy_min_scale=float(gain.min()), copy_max_scale=float(gain.max()),
+                 copy_changed=int((gain != 1).sum()))
+    return gain, stats
+
+
+def check_copy_gradient():
+    positions = torch.arange(193, device="cuda")[None]
+    fit, check = _probes(positions)
+    source = fit.view(8, 8)[:, 4:].flatten()
+    assert source.tolist() == [1 + 16 * i + j for i in range(8) for j in range(4, 8)]
+    g = torch.zeros(1, 4, 129, 1, device="cuda")
+    g[:, :, 0] = 100
+    g[:, 1, check[0]] = 1
+    g[:, 2, 1:] = 1
+    g[:, 3, source] = 1e-8
+    heads, stats = _copy_heads([g], source)
+    assert stats["copy_heads"] == 0 and (heads == 1).all()
+    g[:, 0, source] = 1
+    heads, stats = _copy_heads([g], source)
+    assert stats["copy_heads"] == 1 and abs(stats["copy_share"] - 1/7) < 1e-6
+    torch.testing.assert_close(heads, g.new_tensor([1.75, .75, .75, .75]))
+    g[:, 0, 1] = torch.inf
+    try:
+        _copy_heads([g], source)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted nonfinite gradient")
 
 
 def factory(parent, name, cap, model=None):
@@ -171,7 +231,7 @@ def factory(parent, name, cap, model=None):
         deadzone_v = name == "deadzone_v"
         suffix_pair = name == "suffix_pair"
         aligned_mode = name if name in pairing.ALIGNED else None
-        if name in ("support_k", "value_key", "deadzone_v", "suffix_pair"):
+        if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget):
@@ -188,7 +248,12 @@ def factory(parent, name, cap, model=None):
                 logits = model(input_ids=ids[:, :-1], use_cache=False, logits_to_keep=ids.size(1)-1).logits
                 info = dict(info, precision_mask=_surprise(logits, ids, SURPRISE[name]))
                 del logits
-            body = super().compress(kv, queries, info)
+            if name == "copy_gradient" and kv[0][0].size(2) >= 193:
+                gain, stats = _stable(_copy_gain, model, kv, info["input_ids"], self.blocks)
+                body = super().compress(kv, queries, info, key_gain=gain)
+                self.last_stats.update(stats)
+            else:
+                body = super().compress(kv, queries, info)
             n = body[0][0]
             self.last_stats.update(accepted=False, fit=False, over_budget=False)
             if name in DISTANT:
@@ -227,7 +292,7 @@ def factory(parent, name, cap, model=None):
             if stable:
                 self.last_stats.update(views=views)
                 probes = fit if name == "span_cycle" else fit[:1]
-                code = _stable_fit(model, decoded, probes, kinds, path, rotary=rotary, objective=objective)
+                code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective)
                 self.last_stats.update(full_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             else:
                 code = _fit(model, decoded, fit, kinds)
@@ -267,7 +332,7 @@ def factory(parent, name, cap, model=None):
             self.last_stats.update(accepted=accept, fit=True, old_fit=a, old_check=b, new_fit=c, new_check=d)
             if accept and name in SECOND and n - 65 >= 16 * 24:
                 extra = [(ids, read(kv, ids)) for ids in _probes(info["input_ids"], SECOND[name])]
-                proposal = _stable_fit(model, decoded, extra[:1], kinds, None, start=code)
+                proposal = _stable(_fit, model, decoded, extra[:1], kinds, None, start=code)
                 prior = channel.apply(decoded, code, kinds)
                 updated = channel.apply(decoded, proposal, kinds)
                 before = [mean_loss(prior, [p]) for p in extra]

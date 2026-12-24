@@ -190,7 +190,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         def _side_wire(self, base, packed, gain, budget):
             return side.marginal(packed, gain, budget)
 
-        def compress(self, kv, queries, info):
+        def compress(self, kv, queries, info, *, key_gain=None):
             n = kv[0][0].shape[2]
             ids = info["input_ids"][0, 1:]
             if len(ids) != n - 1 or not 2 <= n <= 32768:
@@ -235,7 +235,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     gain = rates.far_weights(kv, queries, self.blocks, self.far_kind, self.last_stats)
                 data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
                                             innovation=innovation, deadzone=self.deadzone_v,
-                                            key_gain=gain if self.far_kind == 0 and not self.key_plane else None,
+                                            key_gain=gain if self.far_kind == 0 and not self.key_plane else key_gain,
                                             plane_gain=gain if self.key_plane else None,
                                             value_gain=gain if self.far_kind == 1 else None,
                                             stats=self.last_stats if innovation else None)
