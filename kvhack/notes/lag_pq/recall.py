@@ -3,7 +3,7 @@ import math
 
 import torch
 
-from notes.lag_pq import channel, codec, distant, distill, radial, response, side, signs, subspace
+from notes.lag_pq import channel, codec, distant, distill, pairing, radial, response, side, signs, subspace
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
 
@@ -18,7 +18,7 @@ SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
-        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT)
+        *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -167,6 +167,7 @@ def factory(parent, name, cap, model=None):
         signed_order = name in SURPRISE
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
+        aligned_mode = name if name in pairing.ALIGNED else None
 
         def _side_wire(self, base, packed, gain, budget):
             wire = super()._side_wire(base, packed, gain, budget)

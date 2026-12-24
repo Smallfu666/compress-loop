@@ -4,6 +4,58 @@ from solutions.latent_residual import _rotate, _tree
 
 
 PROFILES = ("same_token", "single_tree", "spatial_tree")
+ALIGNED = ("aligned_pair", "aligned_tree")
+
+
+def aligned(plan, mode):
+    if not plan:
+        return []
+    left, right = plan[0][:2]
+    pairs = {(min(i, j), max(i, j)): (j, 1 if i < j else -1)
+             for i, j in zip(left.tolist(), right.tolist(), strict=True)}
+    rows, signs, sizes = [], [], []
+    for i, j in pairs:
+        if (i - 1, j - 1) in pairs or (i + 1, j + 1) not in pairs:
+            continue
+        start = len(rows)
+        while (i, j) in pairs:
+            row, sign = pairs[i, j]
+            rows.append(row)
+            signs.append(sign)
+            i, j = i + 1, j + 1
+        sizes.append(len(rows) - start)
+    if not rows:
+        return []
+    _, levels = _tree(list(range(len(rows))), sizes, left.device)
+    if mode == "aligned_pair":
+        levels = levels[:1]
+    idx = left.new_tensor(rows)
+    s = left.new_tensor(signs)[:, None]
+    # Conjugating each rotation by the signs keeps the original detail orientation.
+    return [(idx[i], idx[j], a, b * s[i] * s[j]) for i, j, a, b in levels]
+
+
+def check_aligned():
+    assert not aligned([], "aligned_tree")
+    assert not aligned(_tree([0, 2, 1], [2, 1], "cuda")[1], "aligned_pair")
+    roots, plan = _tree([0, 4, 5, 1, 2, 6, 3], [2, 2, 2, 1], "cuda")
+    x = torch.arange(7, device="cuda").float()[:, None]
+    original = x.clone()
+    _rotate(original, plan)
+    for mode, count in zip(ALIGNED, (1, 2), strict=True):
+        extra = aligned(plan, mode)
+        assert len(extra) == count
+        z = original.clone()
+        _rotate(z, extra)
+        assert torch.equal(z[roots], original[roots])
+        assert z[1].abs() < 1e-6
+        if count == 2:
+            assert z[6].abs() < 1e-6
+        else:
+            assert z[6] == original[6]
+        torch.testing.assert_close(z.square().sum(), x.square().sum())
+        _rotate(z, reversed(plan + extra))
+        torch.testing.assert_close(z, x)
 
 
 def partition(x, order, lengths):
