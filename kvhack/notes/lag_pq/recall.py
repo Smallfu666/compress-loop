@@ -16,7 +16,7 @@ SECOND = {"refine_mid": 1, "refine_end": 2}
 MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
-DISTANT = ("distant_kl", "shared_v")
+DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT)
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
@@ -278,7 +278,8 @@ def factory(parent, name, cap, model=None):
                 packet = body, code if accept else None
                 current = channel.apply(decoded, packet[1], kinds)
                 labels = body[0][3][0] if name == "shared_v" else None
-                return distant.repair(kv, current, queries, packet, cap * n, self.last_stats, labels)
+                return distant.repair(kv, current, queries, packet, cap * n, self.last_stats, labels,
+                                      axis=name == "axis_k")
             if factors is not None:
                 packet = body, code if accept else None, factors
                 assert response._size(packet) <= cap * n
@@ -307,7 +308,7 @@ def factory(parent, name, cap, model=None):
                 cache = channel.apply(super().decompress(body), code, kinds)
                 if name == "shared_v":
                     return distant.apply_values(cache, patch, body[0][3][0])
-                return signs.apply(cache, patch, distant_keys=True)
+                return signs.apply(cache, patch, distant_keys=True, axis=name == "axis_k")
             if name in subspace.PROFILES and len(packet) == 3:
                 body, code, factors = packet
                 cache = subspace.apply(super().decompress(body), factors, subspace.PROFILES[name])
