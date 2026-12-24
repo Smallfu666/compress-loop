@@ -432,3 +432,9 @@ On the final 16 prefix queries per query head count unique distant causal winner
 [#355](https://github.com/Smallfu666/compress-loop/issues/355) uses `--value-key` for rates and replay and `--arm value_key` for confirmation. Keep #351's `aligned_pair` packet, including its channel calibration decision. Center decoded V over positions 1 through n−65 per head and undo RoPE on the remaining K error. Whiten the cross moment by Cholesky with a ridge of 1% of the mean feature variance, floored at 1e−6. Starting at the largest column by norm, take 12 power steps on the right Gram matrix to estimate one right singular vector. Solve for its regression coefficients.
 
 Each selected head costs 134 bytes before serialization for a head index and two signed four-bit vectors with FP16 scales. Rank by positive squared error reduction after decoding both vectors, applying RoPE and rounding to BF16. Fit the longest ranked prefix within 244 serialized bytes per position. Absolute position zero, the last 64 keys and all values stay unchanged. The final 16 prefix queries measure unique distant winner retention independently of head selection.
+
+## Wider zero interval for V innovations
+
+[#357](https://github.com/Smallfu666/compress-loop/issues/357) uses `--deadzone-v` for rates and replay and `--arm deadzone_v` for confirmation. Compare with #351 at the same V reserve of 50 bytes per non-first row. During step search, packing and band repacking, zero each V innovation with magnitude strictly below 0.75 times the step. Round the rest normally. The received K stream, reconstruction grid rule and decoder format stay the same. Recompute side residuals and channel calibration from the resulting cache.
+
+`v_suppressed` counts coefficients that ordinary rounding would keep at the candidate's own step. Compare the two arms' actual steps, nonzero counts, transmitted bytes, innovation error and paired generation scores separately.

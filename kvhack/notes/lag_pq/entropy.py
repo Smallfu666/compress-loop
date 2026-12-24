@@ -81,9 +81,16 @@ def _unband(x, order):
     return flat[:len(order)][order.argsort()]
 
 
-def repack(x, packet, step):
+def _symbols(x, step, deadzone):
+    scaled = x / step
+    if deadzone:
+        scaled.masked_fill_(scaled.abs() < .75, 0)
+    return scaled.round().int()
+
+
+def repack(x, packet, step, *, deadzone=False):
     bands, labels, _ = _bands(x)
-    candidate = _pack((bands / step).round().int())
+    candidate = _pack(_symbols(bands, step, deadzone))
     candidate["bands"] = labels
     # Keep the original when the saving cannot cover an extra tensor header.
     if size(candidate) + 512 >= size(packet):
@@ -114,7 +121,7 @@ def _restore(symbols, step, table):
     return symbols * step
 
 
-def encode(x, budget: int, *, levels=False, banded=False):
+def encode(x, budget: int, *, levels=False, banded=False, deadzone=False):
     if (x.ndim != 2 or x.shape[1] not in (1024, 2048) or not len(x) or x.dtype != torch.float32
             or not x.is_cuda or not isinstance(budget, int) or budget <= 0):
         raise ValueError("expected nonempty CUDA rows of width 1024 or 2048 and a positive byte budget")
@@ -124,13 +131,13 @@ def encode(x, budget: int, *, levels=False, banded=False):
         if budget <= (len(x) + 3) // 4:
             raise ValueError("no entropy budget after row labels")
         bands, labels, order = _bands(x)
-        packed, step, restored = _encode(bands, budget - labels.nbytes, False)
+        packed, step, restored = _encode(bands, budget - labels.nbytes, False, deadzone)
         packed["bands"] = labels
         return packed, step, _unband(restored, order)
-    return _encode(x, budget, levels)
+    return _encode(x, budget, levels, deadzone)
 
 
-def _encode(x, budget, levels):
+def _encode(x, budget, levels, deadzone):
     peak = float(x.abs().amax())
     if not math.isfinite(peak):
         raise ValueError("nonfinite coefficient")
@@ -142,7 +149,7 @@ def _encode(x, budget, levels):
     hi = max(2.01 * peak, lo) if peak else 1.0
     for _ in range(11 if peak else 0):
         step = math.sqrt(lo * hi)
-        q = (groups / step).round().int()
+        q = _symbols(groups, step, deadzone)
         escape = q.abs() > 127
         bits = entropy_bits(q.masked_fill_(escape, 128)) + 16 * int(escape.sum())
         if bits > target:
@@ -152,7 +159,7 @@ def _encode(x, budget, levels):
 
     delta = hi
     while True:
-        symbols = (x / delta).round().int()
+        symbols = _symbols(x, delta, deadzone)
         packet = _pack(symbols)
         paid = size(packet)
         if paid <= budget:
@@ -256,6 +263,21 @@ def check_bands():
             except ValueError:
                 continue
             raise AssertionError("accepted malformed band labels")
+
+
+def check_deadzone():
+    edges = torch.tensor([-1.5, -.75, -.625, 0., .5, .625, .75, 2.5], device="cuda")
+    assert _symbols(edges * 2, 2., True).tolist() == [-2, -1, 0, 0, 0, 0, 1, 2]
+    assert torch.equal(_symbols(edges, 1., False), edges.round().int())
+    x = torch.arange(193 * 1024, device="cuda").float().view(193, 1024) % 113 - 56
+    x[:96] = 0
+    packed, step, restored = encode(x, 32768, deadzone=True)
+    scaled = x / step
+    expected = torch.where(scaled.abs() < .75, 0., scaled.round()) * step
+    assert torch.equal(restored, expected) and (restored != scaled.round() * step).any()
+    wire = repack(x, packed, step, deadzone=True)
+    assert size(wire) <= size(packed) <= 32768
+    assert torch.equal(decode(wire, step, len(x), width=1024), expected)
 
 
 def check():
