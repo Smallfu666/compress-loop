@@ -137,14 +137,16 @@ def encode(x, budget: int, *, levels=False, banded=False, deadzone=False):
     return _encode(x, budget, levels, deadzone)
 
 
-def _encode(x, budget, levels, deadzone):
+def estimate_step(x, budget, rows, deadzone=False):
     peak = float(x.abs().amax())
     if not math.isfinite(peak):
         raise ValueError("nonfinite coefficient")
 
     groups = x.reshape(len(x), -1, 8).transpose(1, 2).reshape(len(x) * 8, -1)
-    states = max(128, x.numel() // 1400)
+    states = max(128, rows * x.size(1) // 1400)
     target = 8 * max(0, 0.97 * budget - 4 * states - 4096)
+    if rows != len(x):
+        target *= len(x) / rows
     lo = max(peak / 32767, torch.finfo(x.dtype).tiny)
     hi = max(2.01 * peak, lo) if peak else 1.0
     for _ in range(11 if peak else 0):
@@ -157,7 +159,11 @@ def _encode(x, budget, levels, deadzone):
         else:
             hi = step
 
-    delta = hi
+    return hi, peak
+
+
+def _encode(x, budget, levels, deadzone):
+    delta, peak = estimate_step(x, budget, len(x), deadzone)
     while True:
         symbols = _symbols(x, delta, deadzone)
         packet = _pack(symbols)

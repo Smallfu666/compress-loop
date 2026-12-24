@@ -1,3 +1,5 @@
+import math
+
 import torch
 
 from notes.lag_pq import entropy, moments, pq, predictor, value
@@ -96,15 +98,54 @@ def check_far():
     torch.testing.assert_close(projected, scale.new_tensor([.75, 1.5, 1., 1.]))
 
 
+def _split(codes, x, weights, total, stats):
+    m = len(x)
+    if 34 * m < 8192 or total - 66 * m < 8192 + 16 * m:
+        stats.update(split_rows=0, split_curve=[])
+        return max(8192, 50 * m)
+    count = min(m, 256)
+    idx = (2 * torch.arange(count, device=x.device) + 1) * m // (2 * count)
+    keys = x[idx] * weights
+    sample = [(None, y[idx], cross) for _, y, cross in codes]
+    curve = []
+    for rate in (50, 42, 58, 34, 66):
+        dk, _ = entropy.estimate_step(keys, total - rate * m, m)
+        received = (keys / dk).round() * dk
+        values = pq._innovations(sample, (received / weights).view(count, 2, 1024)).flatten(1)
+        dv, _ = entropy.estimate_step(values, rate * m, m)
+        k_error = float((keys - received).square().mean())
+        v_error = float((values - (values / dv).round() * dv).square().mean())
+        if not math.isfinite(k_error + v_error):
+            raise ValueError("nonfinite split distortion")
+        curve.append((rate, k_error, v_error))
+    stats.update(split_rows=count, split_curve=curve)
+    _, k0, v0 = curve[0]
+    best = min(curve, key=lambda r: r[1] / max(k0, 1e-12) + r[2] / max(v0, 1e-12))
+    return best[0] * m
+
+
+def check_split():
+    x = torch.zeros(257, 2048, device="cuda")
+    weights = x.new_ones(2048)
+    codes = [(None, x[:, :512], None)] * 2
+    stats = {}
+    assert _split(codes, x, weights, 257 * 180, stats) == 257 * 50
+    assert stats["split_rows"] == 256 and all(k == v == 0 for _, k, v in stats["split_curve"])
+    assert _split(codes, x, weights, 257 * 80, stats) == 257 * 50 and not stats["split_curve"]
+
+
 def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None, key_gain=None,
-               plane_gain=None, stats=None):
+               plane_gain=None, stats=None, prefix_split=False):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
     weights = importance(blocks, queries) if weighted else x.new_ones(2048, dtype=torch.float16)
     if key_gain is not None:
         weights = weights * key_gain
-    room = cap * (m + 1) - 168000 - 6 * m - (reserve if reserve is not None else 34 * m) - (m + 3) // 4 + saved
+    room = cap * (m + 1) - 168000 - 6 * m - (m + 3) // 4 + saved
+    if prefix_split:
+        reserve = _split(codes, x, weights, room - minimum * m * 24, stats)
+    room -= reserve if reserve is not None else 34 * m
     budget = max(8192 + 16 * m, room - minimum * m * 24)
     packet, delta, restored = entropy.encode(x * weights, budget, levels=levels, banded=bands == "band_joint")
     if name in ("regression", "energy", "combined"):
@@ -127,16 +168,16 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
             stats.update(plane_before=float(before), plane_after=float(after))
             restored = refined
     k = (restored / weights).view(m, 2, 1024)
-    return k, weights, packet, delta, groups
+    return k, weights, packet, delta, groups, reserve
 
 
-def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False,
+def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
            key_gain=None, value_gain=None, plane_gain=None):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
-    k, weights, packet, delta, groups = key_packet(codes, blocks, queries, name, saved=saved, reserve=reserve,
-                                                  levels=innovation in ("levels_k", "levels_both"), bands=innovation,
-                                                  key_gain=key_gain, plane_gain=plane_gain, stats=stats)
+    k, weights, packet, delta, groups, reserve = key_packet(
+        codes, blocks, queries, name, saved=saved, reserve=reserve, levels=innovation in ("levels_k", "levels_both"),
+        bands=innovation, key_gain=key_gain, plane_gain=plane_gain, stats=stats, prefix_split=prefix_split)
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)
