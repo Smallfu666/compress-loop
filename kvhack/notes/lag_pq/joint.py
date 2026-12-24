@@ -3,7 +3,7 @@ import io
 
 import torch
 
-from notes.lag_pq import response, signs
+from notes.lag_pq import mass, response, signs
 
 
 def _bound(p, r, shift):
@@ -79,7 +79,9 @@ def repair(kv, decoded, queries, packet, limit, stats):
     return result
 
 
-def factory(aligned, cap, *, control=False):
+def factory(aligned, cap, *, control=False, mass_k=False):
+    correct = mass.repair if mass_k else repair
+
     class Joint(aligned):
         query_window = 64 if control else 0
 
@@ -93,13 +95,14 @@ def factory(aligned, cap, *, control=False):
             if control:
                 return packet
             self.last_stats.update(query_bytes=sum(q.nbytes for q in queries))
-            result = repair(kv, super().decompress(packet), queries, packet, cap * kv[0][0].size(2), self.last_stats)
+            result = correct(kv, super().decompress(packet), queries, packet, cap * kv[0][0].size(2), self.last_stats)
             self.last_stats.update(peak_allocated=torch.cuda.max_memory_allocated())
             return result
 
         def decompress(self, packet):
             if len(packet) == 3:
-                return signs.apply(super().decompress(packet[:2]), packet[2], distant_keys=True)
+                cache = super().decompress(packet[:2])
+                return mass.apply(cache, packet[2]) if mass_k else signs.apply(cache, packet[2], distant_keys=True)
             return super().decompress(packet)
 
     return Joint

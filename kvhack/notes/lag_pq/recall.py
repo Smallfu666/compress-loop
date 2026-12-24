@@ -20,7 +20,7 @@ FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
-        "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl")
+        "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -217,8 +217,8 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name == "joint_kl":
-        return joint.factory(factory(parent, "aligned_pair", cap, model), cap)
+    if name in ("joint_kl", "mass_k"):
+        return joint.factory(factory(parent, "aligned_pair", cap, model), cap, mass_k=name == "mass_k")
     stable = name in STABLE or name in COVERAGE or name in PATH
     policy = STABLE.get(name, "copy_both") if stable else name
     kinds = channel.PROFILES["copy_both" if policy in SHRINK else policy]
