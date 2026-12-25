@@ -260,7 +260,7 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
-           key_gain=None, value_gain=None, plane_gain=None, key_swap=False):
+           key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve = key_packet(
@@ -270,11 +270,15 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)
+        mask = None
+        if v_pair:
+            v, mask = entropy.pair_values(v, stats)
         if value_gain is not None:
             weights = torch.cat((weights, value_gain))
             reserve -= value_gain.nbytes
             v = v * value_gain
-        symbols, step, restored = entropy.encode(v, reserve, levels=innovation in ("levels_v", "levels_both"),
+        budget = reserve if mask is None else reserve - mask.nbytes - 512
+        symbols, step, restored = entropy.encode(v, budget, levels=innovation in ("levels_v", "levels_both"),
                                                  banded=innovation in ("band_v", "band_joint"), deadzone=deadzone)
         if innovation == "band_repack":
             symbols = entropy.repack(v, symbols, step, deadzone=deadzone)
@@ -284,6 +288,9 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
                     stats.update(v_suppressed=int(((v / step).round() != 0).sum()) - stats["v_nonzero"])
         if value_gain is not None:
             v, restored = residual.flatten(1), restored / value_gain
+        if mask is not None:
+            v = residual.flatten(1)
+            restored = entropy.decode(symbols, (step, mask), len(v), width=1024, v_pair=True)
         before = (v - restored).square().mean()
         if innovation == "centroid34":
             q = (v / step).round()
@@ -295,23 +302,26 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
                 stats.update(k_banded="bands" in packet, v_banded="bands" in symbols,
                              band_bytes=sum(p["bands"].nbytes for p in (packet, symbols) if "bands" in p))
             stats["level_bytes"] = sum(s[1].nbytes for s in (step, delta) if isinstance(s, tuple))
-            stats.update(v_reserved=reserve, v_paid=entropy.size(symbols), k_paid=entropy.size(packet),
+            stats.update(v_reserved=reserve, v_paid=entropy.size(symbols), k_paid=entropy.size(packet), k_groups=groups,
                          v_error_before=float(before), v_error_after=float((v - restored).square().mean()))
+        if mask is not None:
+            step = (step, mask)
+            stats["v_paid"] += mask.nbytes
         return (symbols, (step, weights.cpu(), packet, delta)), groups
     refit = innovation in ("row_refit", "matched_refit")
     ids, scale, _ = pq._values(residual, books[2], refit=refit, stats=stats)
     return (ids.contiguous().cpu(), (scale.cpu(), weights.cpu(), packet, delta)), groups
 
 
-def decode(ids, extra, books, m, *, weighted_values=False):
+def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False):
     scale, weights, packet, delta = extra
     if (weights.shape != (3072 if weighted_values else 2048,) or weights.dtype != torch.float16
             or not ((weights >= 0.25) & (weights <= 4)).all()):
         raise ValueError("invalid entropy packet")
-    if weighted_values and not isinstance(ids, dict):
-        raise ValueError("weighted values require an entropy stream")
+    if (weighted_values or v_pair) and not isinstance(ids, dict):
+        raise ValueError("expected a V entropy stream")
     if isinstance(ids, dict):
-        v = entropy.decode(ids, scale, m, width=1024).view(m, 2, 512)
+        v = entropy.decode(ids, scale, m, width=1024, v_pair=v_pair).view(m, 2, 512)
         if weighted_values:
             weights, gain = weights.split((2048, 1024))
             v.div_(gain.cuda().view(2, 512))
