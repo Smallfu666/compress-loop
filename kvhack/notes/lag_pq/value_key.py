@@ -9,20 +9,24 @@ def _center(v):
     return x - x.mean(1, keepdim=True)
 
 
-def _fit(x, y):
-    m = x.size(1)
-    gram = (x.mT @ x) / m
+def _directions(gram, cross):
+    """Add ridge to gram in place and solve the rank-one regression."""
     diag = gram.diagonal(dim1=-2, dim2=-1)
     diag.add_((.01 * diag.mean(-1, keepdim=True)).clamp_min(1e-6))
     lower = torch.linalg.cholesky(gram)
-    c = torch.linalg.solve_triangular(lower, (x.mT @ y) / m, upper=False)
+    c = torch.linalg.solve_triangular(lower, cross, upper=False)
     normal = c.mT @ c
     start = normal.diagonal(dim1=-2, dim2=-1).argmax(-1)
-    b = torch.eye(128, device=x.device)[start, :, None]
+    b = torch.eye(128, device=gram.device)[start, :, None]
     for _ in range(12):
         b = torch.nn.functional.normalize(normal @ b, dim=1)
     a = torch.linalg.solve_triangular(lower.mT, c @ b, upper=True)
-    factors = torch.cat((a.view(len(a), -1, 128), b.mT), 1)
+    return torch.cat((a.view(len(a), -1, 128), b.mT), 1)
+
+
+def _fit(x, y):
+    m = x.size(1)
+    factors = _directions((x.mT @ x) / m, (x.mT @ y) / m)
     scales = (factors.abs().amax(-1) / 7).clamp_min(1e-7).half()
     code = channel.pack(factors / scales.float()[..., None] * channel.STEP)
     return code, scales.cpu()
