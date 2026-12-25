@@ -40,14 +40,99 @@ def synthesis_weights(x, restored, weights, name):
     return (weights.float() / gain).half()
 
 
+def _energy(queries, i, scale):
+    q = torch.stack(queries[i * 18:(i + 1) * 18]).float().reshape(18, 8, -1, 2, 64)
+    return q.square().mean((2, 3)).repeat(1, 1, 2).flatten() * scale.flatten().square()
+
+
 def importance(blocks, queries):
     weights = []
     for i, (_, scale, basis, *_) in enumerate(blocks):
-        q = torch.stack(queries[i * 18:(i + 1) * 18]).float().reshape(18, 8, -1, 2, 64)
-        energy = q.square().mean((2, 3)).repeat(1, 1, 2).flatten()
-        weights.append(basis.square() @ (energy * scale.flatten().square()))
+        weights.append(basis.square() @ _energy(queries, i, scale))
     weights = torch.cat(weights)
     return (weights / weights.mean().clamp_min(1e-8)).sqrt().clamp(0.5, 2).half()
+
+
+def _swap_block(target, q, step, h):
+    # Search within entropy groups, but the gradient includes the entire block.
+    pairs = torch.triu_indices(8, 8, 1, device=q.device)
+    offsets = torch.arange(0, q.size(1), 8, device=q.device)
+    i, j = (pairs[:, None, :] + offsets[None, :, None]).flatten(1)
+    cost = h[i, i] + h[j, j] - 2 * h[i, j]
+    totals = q.new_zeros(4, dtype=torch.float64)
+    for x, codes in zip(target.split(512), q.split(512), strict=True):
+        r = x - step * codes
+        g = r @ h
+        d = step * (codes[:, j] - codes[:, i])
+        gain, idx = (2 * d * (g[:, i] - g[:, j]) - d.square() * cost).max(1)
+        rows = torch.arange(len(x), device=x.device)
+        a, b = i[idx], j[idx]
+        b = torch.where(gain > 0, b, a)
+        codes[rows, a], codes[rows, b] = codes[rows, b], codes[rows, a]
+        new = x - step * codes
+        totals += torch.stack(((gain > 0).sum(), gain.clamp_min(0).double().sum(),
+                               (r * g).double().sum(), (new * (new @ h)).double().sum()))
+    return totals
+
+
+def _swap_keys(target, weights, blocks, queries, packet, step, stats):
+    q = entropy.decode(packet, 1., len(target))
+    totals = q.new_zeros(4, dtype=torch.float64)
+    for i, (_, scale, basis, *_) in enumerate(blocks):
+        cols = slice(i * 1024, (i + 1) * 1024)
+        u = basis * _energy(queries, i, scale).sqrt() / weights[cols, None].float()
+        totals += _swap_block(target[:, cols], q[:, cols], step, u @ u.T)
+    count, predicted, before, after = totals.tolist()
+    if not all(map(math.isfinite, (predicted, before, after))):
+        raise ValueError("nonfinite swap objective")
+    trial = entropy.pack_swaps(q, packet) if count else packet
+    assert torch.equal(entropy.decode(trial, 1., len(q)), q)
+    return _select_swaps(packet, trial, count, predicted, before, after, stats)
+
+
+def _select_swaps(packet, trial, count, predicted, before, after, stats):
+    keep = count > 0 and after < before and entropy.size(trial) <= entropy.size(packet)
+    stats.update(swap_proposed=int(count), swap_used=int(count) if keep else 0,
+                 swap_base=entropy.size(packet), swap_trial=entropy.size(trial), swap_gain=predicted,
+                 swap_before=before, swap_after=after if keep else before)
+    return trial if keep else packet
+
+
+def check_key_swap():
+    x = torch.zeros(513, 16, device="cuda")
+    x[0, :2] = x.new_tensor([.6, -.6])
+    x[1].fill_(1.)
+    x[-1, [0, 1, 8]] = x.new_tensor([.51, .49, .4])
+    h = torch.eye(16, device=x.device)
+    for off_diag in (0., .9):
+        h[0, 1] = h[1, 0] = off_diag
+        q = x.round()
+        assert _swap_block(x, q, 1., h)[0] == 0 and torch.equal(q, x.round())
+    h[0, 1] = h[1, 0] = 0.
+    h[0, 8] = h[8, 0] = -.5
+    x[0].zero_()
+    q = x.round()
+    totals = _swap_block(x, q, 1., h)
+    torch.testing.assert_close(totals, totals.new_tensor([1., .36, .8362, .4762]), atol=1e-6, rtol=1e-6)
+    assert torch.equal(q, x.round()[:, [1, 0, *range(2, 16)]])
+    u = torch.linalg.cholesky(h)
+    for value, codes in zip(totals[2:], (x.round(), q), strict=True):
+        torch.testing.assert_close(value.float(), ((x - codes) @ u).square().sum())
+    symbols = x.new_zeros(5, 2048)
+    symbols[2, :4] = x.new_tensor([-32767, 128, 127, -1])
+    labels = entropy._bands(symbols)[1]
+    for layout in ({}, {"bands": labels}):
+        base = entropy.pack_swaps(symbols, layout)
+        changed = symbols.clone()
+        changed[2, :2] = symbols[2, :2].flip(0)
+        trial = entropy.pack_swaps(changed, base)
+        assert torch.equal(entropy.decode(trial, 1., 5), changed)
+        smaller, larger = sorted((base, trial), key=entropy.size)
+        if entropy.size(smaller) == entropy.size(larger):
+            larger = dict(larger, w=torch.cat((larger["w"].flatten(), larger["w"].new_zeros(1))))
+        stats = {}
+        assert _select_swaps(smaller, larger, 1, 1., 2., 1., stats) is smaller and not stats["swap_used"]
+        assert _select_swaps(larger, smaller, 1, 1., 2., 1., stats) is smaller and stats["swap_used"] == 1
 
 
 def _distant(keys, queries):
@@ -135,7 +220,7 @@ def check_split():
 
 
 def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None, key_gain=None,
-               plane_gain=None, stats=None, prefix_split=False):
+               plane_gain=None, stats=None, prefix_split=False, key_swap=False):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
@@ -154,6 +239,9 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
     groups = max(m, min(4 * m, (room - paid) // 24))
     if bands in ("band_repack", "band_v"):
         packet = entropy.repack(x * weights, packet, delta)
+    if key_swap:
+        packet = _swap_keys(x * weights, weights, blocks, queries, packet, delta, stats)
+        restored = entropy.decode(packet, delta, m)
     if plane_gain is not None:
         header_reserve = 1024
         budget = max(0, paid - entropy.size(packet) - header_reserve)
@@ -172,12 +260,13 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
-           key_gain=None, value_gain=None, plane_gain=None):
+           key_gain=None, value_gain=None, plane_gain=None, key_swap=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve = key_packet(
         codes, blocks, queries, name, saved=saved, reserve=reserve, levels=innovation in ("levels_k", "levels_both"),
-        bands=innovation, key_gain=key_gain, plane_gain=plane_gain, stats=stats, prefix_split=prefix_split)
+        bands=innovation, key_gain=key_gain, plane_gain=plane_gain, stats=stats, prefix_split=prefix_split,
+        key_swap=key_swap)
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)

@@ -63,6 +63,12 @@ def _order(labels, rows):
     return order.cuda()
 
 
+def _band_rows(x, order):
+    rows, width = x.shape
+    padded = torch.cat((x[order], x.new_zeros((-rows % 4, width))))
+    return padded.view(4, -1, width).transpose(0, 1).reshape((rows + 3) // 4, 4 * width)
+
+
 def _bands(x):
     rows, width = x.shape
     length = (rows + 3) // 4
@@ -70,8 +76,16 @@ def _bands(x):
     labels[x.abs().mean(1).argsort(stable=True).cpu()] = torch.arange(rows) // length
     labels = (labels.view(-1, 4) << torch.arange(0, 8, 2)).sum(1).byte()
     order = _order(labels, rows)
-    padded = torch.cat((x[order], x.new_zeros((-rows % 4, width))))
-    return padded.view(4, length, width).transpose(0, 1).reshape(length, 4 * width), labels, order
+    return _band_rows(x, order), labels, order
+
+
+def pack_swaps(symbols, packet):
+    if "bands" not in packet:
+        return _pack(symbols.int())
+    labels = packet["bands"]
+    packed = _pack(_band_rows(symbols.int(), _order(labels, len(symbols))))
+    packed["bands"] = labels
+    return packed
 
 
 def _unband(x, order):
