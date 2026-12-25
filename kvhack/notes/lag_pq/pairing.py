@@ -115,6 +115,58 @@ def aligned(plan, mode):
     return [(idx[i], idx[j], a, b * s[i] * s[j]) for i, j, a, b in levels]
 
 
+def four_details(plan):
+    if len(plan) < 2:
+        return []
+    left, right = plan[0][:2]
+    halves = {i: (min(i, j), max(i, j)) for i, j in zip(left.tolist(), right.tolist(), strict=True)}
+    left, right, weight, _ = plan[1]
+    splits = {}
+    for i, j in zip(left.tolist(), right.tolist(), strict=True):
+        if j not in halves:
+            continue
+        a, b = halves[i], halves[j]
+        splits[a + b if a < b else b + a] = (j, 1 if a < b else -1)
+    matches = []
+    # Translation preserves the canonical order. Consume each successor only once.
+    for key in sorted(splits):
+        other = tuple(x + 1 for x in key)
+        if key in splits and other in splits:
+            i, s = splits[key]
+            j, t = splits.pop(other)
+            matches.append((i, j, s * t))
+    if not matches:
+        return []
+    i, j, signs = left.new_tensor(matches).T
+    scale = weight.new_full((len(matches), 1), 2 ** -.5)
+    return [(i, j, scale, scale * signs[:, None])]
+
+
+def check_four_details():
+    assert not four_details([])
+    for order, sizes in (([0, 2, 4, 1, 3, 5], [3, 3]), ([0, 2, 4, 6, 1, 5, 3, 7], [4, 4])):
+        assert not four_details(_tree(order, sizes, "cuda")[1])
+    even = _tree([0, 2, 4, 6, 1, 3, 5, 7], [4, 4], "cuda")[1]
+    (i, j, _, b), = four_details(even)
+    assert i.tolist() == [4] and j.tolist() == [5] and b.item() > 0
+    roots, plan = _tree([0, 3, 6, 9, 10, 7, 4, 1, 2, 5, 8, 11], [4, 4, 4], "cuda")
+    extra = four_details(plan)
+    (i, j, _, b), = extra
+    assert i.tolist() == [6] and j.tolist() == [4] and b.item() < 0
+    old = plan + aligned(plan, "aligned_pair")
+    basis = torch.eye(12, device="cuda")
+    z = basis.clone()
+    _rotate(z, old)
+    before = z.clone()
+    _rotate(z, extra)
+    for keep in (roots, plan[0][1], [8]):
+        assert torch.equal(z[keep], before[keep])
+    assert (z[4] @ basis.new_tensor(list(range(12)))).abs() < 1e-5
+    torch.testing.assert_close(z @ z.T, basis)
+    _rotate(z, reversed(old + extra))
+    torch.testing.assert_close(z, basis)
+
+
 def check_aligned():
     assert not aligned([], "aligned_tree")
     assert not aligned(_tree([0, 2, 1], [2, 1], "cuda")[1], "aligned_pair")
