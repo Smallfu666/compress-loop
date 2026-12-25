@@ -119,6 +119,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         gram_gain = False
         suffix_pair = False
         aligned_mode = None
+        angle_pair = False
         four_detail = False
         shared_side = False
 
@@ -130,6 +131,13 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
 
         def symbols(self, archive):
             n, _, _, (keys, order, sizes, ids, scales) = archive
+            if self.angle_pair:
+                if not isinstance(order, tuple) or len(order) != 2:
+                    raise ValueError("missing detail angles")
+                order, angles = order
+                if (not isinstance(order, torch.Tensor) or order.device.type != "cpu"
+                        or order.dtype != torch.int16 or order.shape != (n - 1,)):
+                    raise ValueError("invalid detail permutation")
             if not (2 <= n <= 32768 and keys.shape == (n - 1,) and keys.dtype == torch.int16
                     and len(order) == len(keys) and (rate or len(ids) == len(keys))):
                 raise ValueError("invalid lag packet")
@@ -153,6 +161,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 z[roots] /= self.root_weight
             if self.aligned_mode:
                 extra = pairing.aligned(plan, self.aligned_mode)
+                if self.angle_pair:
+                    extra = pairing.angle_plan(extra, angles)
                 if self.four_detail:
                     extra.extend(pairing.four_details(plan))
                 plan.extend(extra)
@@ -221,7 +231,16 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 order = torch.where(flags, ~order, order)
             extra = pairing.aligned(plan, self.aligned_mode) if self.aligned_mode else []
             fours = pairing.four_details(plan) if self.four_detail else []
-            codes = center(original, h, plan + extra + fours, weights)
+            if self.angle_pair:
+                codes = center(original, h, plan, weights)
+                parts = [part for k, v, _ in codes for part in (k, v)]
+                angles, angle_stats = pairing.select_angles(extra, parts)
+                rotation = pairing.angle_plan(extra, angles)
+                for part in parts:
+                    _rotate(part, rotation)
+                order = order, angles
+            else:
+                codes = center(original, h, plan + extra + fours, weights)
             del original
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
             first = anchor.pack(sink, reference) if anchored else sink
@@ -233,6 +252,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 self.last_stats.update(pairing.energy(codes, roots, plan))
             if self.aligned_mode:
                 self.last_stats.update(aligned_rotations=sum(len(level[0]) for level in extra))
+            if self.angle_pair:
+                self.last_stats.update(angle_bytes=angles.nbytes, **angle_stats)
             if self.four_detail:
                 self.last_stats.update(four_rotations=sum(len(level[0]) for level in fours))
             if flags is not None:
