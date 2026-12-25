@@ -115,6 +115,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         prefix_split = False
         suffix_pair = False
         aligned_mode = None
+        four_detail = False
 
         def __init__(self, params):
             super().__init__(None, None)
@@ -145,7 +146,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             if self.root_weight != 1.:
                 z[roots] /= self.root_weight
             if self.aligned_mode:
-                plan.extend(pairing.aligned(plan, self.aligned_mode))
+                extra = pairing.aligned(plan, self.aligned_mode)
+                if self.four_detail:
+                    extra.extend(pairing.four_details(plan))
+                plan.extend(extra)
             _rotate(z, reversed(plan))
             if weights is not None:
                 z.div_(weights)
@@ -209,7 +213,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             if self.signed_order:
                 order = torch.where(flags, ~order, order)
             extra = pairing.aligned(plan, self.aligned_mode) if self.aligned_mode else []
-            codes = center(original, h, plan + extra, weights)
+            fours = pairing.four_details(plan) if self.four_detail else []
+            codes = center(original, h, plan + extra + fours, weights)
             del original
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
             first = anchor.pack(sink, reference) if anchored else sink
@@ -221,6 +226,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 self.last_stats.update(pairing.energy(codes, roots, plan))
             if self.aligned_mode:
                 self.last_stats.update(aligned_rotations=sum(len(level[0]) for level in extra))
+            if self.four_detail:
+                self.last_stats.update(four_rotations=sum(len(level[0]) for level in fours))
             if flags is not None:
                 self.last_stats.update(protected=int(flags.sum()))
             if self.root_weight != 1.:
