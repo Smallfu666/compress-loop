@@ -179,7 +179,7 @@ def check_share(decode):
     layout = torch.tensor([3, 0, 4, 1, 2], dtype=torch.int16), torch.tensor([3, 2], dtype=torch.int16)
     base = (6, 1., None, (None, *layout))
     mask = torch.tensor([0x49, 0xa0, 0], dtype=torch.uint8)
-    data = torch.full((4, 24), 170, dtype=torch.uint8)
+    data = torch.full((5, 24), 170, dtype=torch.uint8)
     table = torch.tensor([3, -1, 1, -3], dtype=torch.float16)[:, None].repeat(1, 384)
     wire = mask, data, table
     original = unpack(wire, 6, decode, independent=True)
