@@ -115,6 +115,82 @@ def aligned(plan, mode):
     return [(idx[i], idx[j], a, b * s[i] * s[j]) for i, j, a, b in levels]
 
 
+def angle_plan(extra, wire):
+    count = len(extra[0][0]) if extra else 0
+    if (not isinstance(wire, torch.Tensor) or wire.device.type != "cpu" or wire.dtype != torch.uint8
+            or wire.shape != ((count + 1) // 2,) or (count % 2 and wire[-1] >= 16)):
+        raise ValueError("invalid packed detail angles")
+    if not extra:
+        return []
+    (i, j, a, b), = extra
+    k = torch.stack((wire & 15, wire >> 4), 1).flatten()[:count]
+    theta = k.to(device=i.device, dtype=torch.float64)[:, None] * (torch.pi / 32)
+    return [(i, j, theta.cos().to(a), b.sign() * theta.sin().to(b))]
+
+
+def select_angles(extra, parts):
+    if not extra:
+        return torch.empty(0, dtype=torch.uint8), dict(angle_hist=[0] * 16, angle_before=0., angle_after=0.)
+    (i, j, _, b), = extra
+    x, y = (torch.cat([part[idx] for part in parts], 1).double() for idx in (i, j))
+    left, right = x.square().sum(1), y.square().sum(1)
+    cross = 2 * b[:, 0].sign() * (x * y).sum(1)
+    phase = torch.arange(16, device=i.device, dtype=torch.float64) * (torch.pi / 16)
+    gap = ((left - right)[:, None] * phase.cos() + cross[:, None] * phase.sin()).abs()
+    # Use the exact 45-degree gap and preserve the old basis on ties.
+    gap[:, 8] = cross.abs()
+    best, k = gap.max(1)
+    k[best == gap[:, 8]] = 8
+    k = k.cpu()
+    wire = k[::2].byte()
+    wire[:len(k) // 2] |= k[1::2].byte() << 4
+    return wire, dict(angle_hist=torch.bincount(k, minlength=16).tolist(),
+                      angle_before=float((left + right - cross.abs()).clamp_min(0).sum() / 2),
+                      angle_after=float((left + right - best).clamp_min(0).sum() / 2))
+
+
+def check_angles():
+    empty, _ = select_angles([], [])
+    assert not angle_plan([], empty)
+    k = torch.arange(16, device="cuda")
+    theta = k.double() * (torch.pi / 32)
+    sign = 1 - 2 * (k % 2)
+    x = torch.stack((theta.cos(), theta.cos()), 1)
+    y = torch.stack((sign * theta.sin(), sign * theta.sin()), 1)
+    # Include zero, equal, opposite, unequal orthogonal and equal-energy orthogonal pairs.
+    x = torch.cat((x, x.new_tensor([[0, 0], [1, 0], [1, 0], [2, 0], [1, 0]])))
+    y = torch.cat((y, y.new_tensor([[0, 0], [1, 0], [-1, 0], [0, 1], [0, 1]])))
+    z = torch.cat((x, y))
+
+    def low(u, v):
+        return torch.minimum(u.square().sum(1), v.square().sum(1))
+
+    packed = [lo + 16 * (lo + 1) for lo in range(0, 16, 2)]
+    for n, expected in ((1, [0]), (16, packed), (len(x), packed + [136, 8, 8])):
+        i = torch.arange(n, device="cuda")
+        s = (1 - 2 * (i % 2))[:, None]
+        a = x.new_full((n, 1), 2 ** -.5)
+        extra = [(i, i + len(x), a, a * s)]
+        wire, stats = select_angles(extra, z.split(1, 1))
+        assert wire.tolist() == expected
+        assert stats["angle_after"] <= stats["angle_before"]
+        plan = angle_plan(extra, wire)
+        result = z.clone()
+        _rotate(result, plan)
+        direct = torch.stack([low(c*x[i] + s*d*y[i], s*d*x[i] - c*y[i])
+                              for c, d in zip(theta.cos(), theta.sin(), strict=True)])
+        torch.testing.assert_close(low(result[i], result[i + len(x)]), direct.min(0).values)
+        torch.testing.assert_close(result.square().sum(), z.square().sum())
+        _rotate(result, reversed(plan))
+        torch.testing.assert_close(result, z)
+    for bad in (wire[:-1], wire.long(), wire[None], wire.cuda(), wire + 16):
+        try:
+            angle_plan(extra, bad)
+        except ValueError:
+            continue
+        raise AssertionError("invalid angle stream accepted")
+
+
 def four_details(plan):
     if len(plan) < 2:
         return []

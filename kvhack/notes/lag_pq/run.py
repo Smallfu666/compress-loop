@@ -172,7 +172,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         if name in recall.PROFILES:
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
             if name in ("ternary_v", "support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
-                        "prefix_split", "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "zero_sum", "key_swap",
+                        "prefix_split", "span_huber", "round_fit", "angle_pair", "four_detail", "cue_fit", "gap_fit", "block_fit", "zero_sum", "key_swap",
                         "v_pair", "shared_side", "gram_gain", "walsh_v"):
                 parent = "aligned_pair"
             event = "recall"
@@ -208,18 +208,22 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert torch.equal(keys, old_keys) and torch.equal(sizes, old_sizes)
             assert order.dtype == old_order.dtype and not torch.equal(order, old_order)
             assert torch.equal(ids[1:][order.long()], ids[1:][old_order.long()])
-        elif name in ("copy_gradient", "prefix_split", "four_detail", "key_swap", "gram_gain"):
+        elif name in ("copy_gradient", "prefix_split", "angle_pair", "four_detail", "key_swap", "gram_gain"):
             (main, _), _ = torch.load(previous, weights_only=True)
             new = packet[0][0]
             torch.testing.assert_close(main[:3], new[:3], atol=0, rtol=0)
-            torch.testing.assert_close(main[3][:3], new[3][:3], atol=0, rtol=0)
+            keys, order, sizes = new[3][:3]
+            if name == "angle_pair":
+                order, angles = order
+                assert angles.nbytes == encoder.last_stats["angle_bytes"]
+            torch.testing.assert_close(main[3][:3], (keys, order, sizes), atol=0, rtol=0)
             old_weights, weights = main[3][4][1], new[3][4][1]
             assert weights.shape == (2048,) and weights.dtype == torch.float16
             if name == "gram_gain":
                 torch.testing.assert_close(main[3][4][2:], new[3][4][2:], atol=0, rtol=0)
                 assert int((old_weights != weights).sum()) == sum(b[3] for b in encoder.last_stats["gram_blocks"])
                 assert ((old_weights.float() / weights - 1).abs() <= 1/16 + .001).all()
-            elif name in ("prefix_split", "four_detail", "key_swap"):
+            elif name in ("prefix_split", "angle_pair", "four_detail", "key_swap"):
                 assert torch.equal(old_weights, weights)
                 if name == "key_swap":
                     old, step = main[3][4][2:]
@@ -231,7 +235,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                     a, b = (entropy.decode(p, 1., len(ids) - 1) for p in (old, current))
                     assert torch.equal(a.view(-1, 8).sort().values, b.view(-1, 8).sort().values)
                     assert int((a != b).sum()) == 2 * encoder.last_stats["swap_used"]
-                if name == "four_detail":
+                if name in ("angle_pair", "four_detail"):
                     record(event, arm=name, identical_layout=True, **encoder.last_stats)
             else:
                 assert not torch.equal(old_weights, weights) and encoder.last_stats["copy_changed"] > 0
@@ -361,7 +365,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         body = (torch.load(out / "wire.pt", weights_only=True)[0]
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                            "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "zero_sum", "key_swap",
+                            "span_huber", "round_fit", "angle_pair", "four_detail", "cue_fit", "gap_fit", "block_fit", "zero_sum", "key_swap",
                             "v_pair", "shared_side", "gram_gain", "walsh_v") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
@@ -526,6 +530,7 @@ def main():
     variant.add_argument("--prefix-split", action="store_true")
     variant.add_argument("--span-huber", action="store_true")
     variant.add_argument("--round-fit", action="store_true")
+    variant.add_argument("--angle-pair", action="store_true")
     variant.add_argument("--four-detail", action="store_true")
     variant.add_argument("--cue-fit", action="store_true")
     variant.add_argument("--gap-fit", action="store_true")
@@ -543,7 +548,7 @@ def main():
               or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
               or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-              or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
+              or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
               or args.v_pair or args.shared_side or args.gram_gain or args.walsh_v or args.zero_sum)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
@@ -644,6 +649,8 @@ def main():
         profiles = ("band_repack", "step_balanced", "shared_v")
     elif args.aligned_details:
         profiles = ("band_repack", "step_balanced", *pairing.ALIGNED)
+    elif args.angle_pair:
+        profiles = ("band_repack", "aligned_pair", "angle_pair")
     elif args.four_detail:
         profiles = ("band_repack", "aligned_pair", "four_detail")
     elif args.gap_fit:
@@ -796,7 +803,7 @@ def main():
                 recall.check()
                 if (args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-                        or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
+                        or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
                         or args.ternary_v or args.v_pair or args.shared_side or args.gram_gain or args.walsh_v or args.zero_sum):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
@@ -839,6 +846,9 @@ def main():
                 if args.prefix_split:
                     rates.check_split()
                     record("split_checks", passed=True)
+                if args.angle_pair:
+                    pairing.check_angles()
+                    record("angle_pair_checks", passed=True)
                 if args.four_detail:
                     pairing.check_four_details()
                     record("four_detail_checks", passed=True)
@@ -1008,7 +1018,7 @@ def main():
             or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
             or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-            or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
+            or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
             or args.v_pair or args.shared_side or args.gram_gain or args.walsh_v or args.zero_sum):
         del pairs["band_repack"]
     if args.separate:
