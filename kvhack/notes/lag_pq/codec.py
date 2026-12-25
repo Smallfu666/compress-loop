@@ -113,6 +113,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         key_plane = False
         deadzone_v = False
         prefix_split = False
+        key_swap = False
         suffix_pair = False
         aligned_mode = None
         four_detail = False
@@ -243,7 +244,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     gain = rates.far_weights(kv, queries, self.blocks, self.far_kind, self.last_stats)
                 data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
                                             innovation=innovation, deadzone=self.deadzone_v,
-                                            prefix_split=self.prefix_split,
+                                            prefix_split=self.prefix_split, key_swap=self.key_swap,
                                             key_gain=gain if self.far_kind == 0 and not self.key_plane else key_gain,
                                             plane_gain=gain if self.key_plane else None,
                                             value_gain=gain if self.far_kind == 1 else None,
