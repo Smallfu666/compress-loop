@@ -172,7 +172,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         if name in recall.PROFILES:
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
             if name in ("ternary_v", "support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
-                        "prefix_split", "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "key_swap",
+                        "prefix_split", "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "key_swap",
                         "v_pair", "shared_side"):
                 parent = "aligned_pair"
             event = "recall"
@@ -186,7 +186,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent, event = "calibrated", "response"
         base = io.BytesIO()
         previous = out.parent / parent / "wire.pt"
-        if name in ("span_huber", "round_fit", "cue_fit", "gap_fit"):
+        if name in ("span_huber", "round_fit", "cue_fit", "gap_fit", "block_fit"):
             old_body, _ = torch.load(previous, weights_only=True)
             torch.save(old_body, base)
             assert hashlib.sha256(base.getbuffer()).hexdigest() == encoder.last_stats["body_sha256"]
@@ -349,7 +349,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         body = (torch.load(out / "wire.pt", weights_only=True)[0]
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                            "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "key_swap", "v_pair", "shared_side") else
+                            "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "key_swap", "v_pair", "shared_side") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
         before = decoder.decompress(body if patched else (body, None))
@@ -373,7 +373,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
-    if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit", "key_swap"):
+    if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit", "block_fit", "key_swap"):
         control = aligned_decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
         assert fingerprint(control) == digest
         record("recall", arm=name, same_groups=True, compatible_decoder=True, **encoder.last_stats)
@@ -514,6 +514,7 @@ def main():
     variant.add_argument("--four-detail", action="store_true")
     variant.add_argument("--cue-fit", action="store_true")
     variant.add_argument("--gap-fit", action="store_true")
+    variant.add_argument("--block-fit", action="store_true")
     variant.add_argument("--key-swap", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
@@ -525,7 +526,7 @@ def main():
               or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
               or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-              or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.key_swap or args.ternary_v
+              or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
               or args.v_pair or args.shared_side)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
@@ -630,6 +631,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "four_detail")
     elif args.gap_fit:
         profiles = ("band_repack", "aligned_pair", "gap_fit")
+    elif args.block_fit:
+        profiles = ("band_repack", "aligned_pair", "block_fit")
     elif args.cue_fit:
         profiles = ("band_repack", "aligned_pair", "cue_fit")
     elif args.key_swap:
@@ -770,7 +773,7 @@ def main():
                 recall.check()
                 if (args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-                        or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.key_swap
+                        or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
                         or args.ternary_v or args.v_pair or args.shared_side):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
@@ -795,6 +798,9 @@ def main():
                 if args.gap_fit:
                     delta = recall.check_gap_fit(model, prefill(model, check[:256]), check[None, :256])
                     record("gap_fit_checks", passed=True, max_logit_change=delta)
+                if args.block_fit:
+                    delta = recall.check_block_fit(model, prefill(model, check[:256]), check[None, :256])
+                    record("block_fit_checks", passed=True, max_logit_change=delta)
                 if args.cue_fit:
                     recall.check_cue_fit()
                     record("cue_fit_checks", passed=True)
@@ -956,7 +962,7 @@ def main():
                        measure_values=frozen if learner is predictor else None, compare_v_symbols=args.value_rans,
                        compare_repack=args.residual_bands,
                        aligned_decoder=pairs["aligned_pair"][1] if name in (
-                           "suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit",
+                           "suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit", "block_fit",
                            "key_swap") else None)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
@@ -970,7 +976,7 @@ def main():
             or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
             or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-            or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.key_swap or args.ternary_v
+            or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
             or args.v_pair or args.shared_side):
         del pairs["band_repack"]
     if args.separate:

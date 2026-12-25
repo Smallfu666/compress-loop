@@ -27,8 +27,9 @@ def _logits(model, kv, ids, *, grad=False, track_cache=False, position_ids=None,
     return logits, values
 
 
-def _log_probs(model, kv, ids, *, grad=False, track_cache=False, position_ids=None):
-    logits, values = _logits(model, kv, ids, grad=grad, track_cache=track_cache, position_ids=position_ids)
+def _log_probs(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None):
+    logits, values = _logits(model, kv, ids, grad=grad, track_cache=track_cache, position_ids=position_ids,
+                             attention_mask=attention_mask)
     return logits.float().log_softmax(-1), values
 
 

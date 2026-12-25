@@ -22,7 +22,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
-        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side")
+        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -169,8 +169,16 @@ def _gap_positions(n, limit, device):
     return torch.arange(n, n + 64, device=device)[None]
 
 
+def _block_mask(n, device):
+    # Keep the shared cache visible and isolate the eight synthetic excerpts.
+    mask = torch.ones(1, 1, 64, n, dtype=torch.bool, device=device)
+    i = torch.arange(64, device=device)
+    mask[..., -64:] = (i <= i[:, None]) & (i // 8 == i[:, None] // 8)
+    return mask
+
+
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
-         round_gaps=None, position_ids=None):
+         round_gaps=None, position_ids=None, attention_mask=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -184,7 +192,8 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         point = _round_fit(offsets, path[-1], round_gaps) if round_gaps is not None and i else offsets
         with torch.enable_grad():
             trial = channel.transform(decoded, point, kinds, rotary)
-            logits, _ = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids)
+            logits, _ = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
+                                           attention_mask=attention_mask)
             student = _read(logits, ids, objective)
             loss = (_loss(teacher, student, objective) if span_errors is None else
                     _span_huber(teacher, student, span_errors))
@@ -292,7 +301,8 @@ def factory(parent, name, cap, model=None):
         shared_side = name == "shared_side"
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                    "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit"):
+                    "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
+                    "block_fit"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget, projected, restored):
@@ -328,7 +338,8 @@ def factory(parent, name, cap, model=None):
                 buf = io.BytesIO()
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
-            if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "gap_fit"):
+            if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap",
+                        "gap_fit", "block_fit"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -377,6 +388,15 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(views=views)
                 probes = fit if name == "span_cycle" else fit[:1]
                 positions = None
+                mask = None
+                if name == "block_fit":
+                    ids, original = fit[0]
+                    mask = _block_mask(n, ids.device)
+                    teacher, _ = distill._log_probs(model, kv, ids, attention_mask=mask)
+                    target = _read(teacher, ids)
+                    probes = [(ids, target)]
+                    self.last_stats.update(visible=int(mask.sum()), target_delta=float((target - original).abs().max()))
+                    del teacher
                 if name == "gap_fit":
                     ids = fit[0][0]
                     limit = model.config.max_position_embeddings
@@ -390,7 +410,7 @@ def factory(parent, name, cap, model=None):
                 errors = [] if name == "span_huber" else None
                 gaps = [] if name == "round_fit" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
-                               span_errors=errors, round_gaps=gaps, position_ids=positions)
+                               span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask)
                 if gaps is not None:
                     self.last_stats["round_gaps"] = gaps
                 if errors is not None:
@@ -518,6 +538,26 @@ def factory(parent, name, cap, model=None):
             return channel.apply(super().decompress(body), code, kinds, rotary)
 
     return Recall
+
+
+def check_block_fit(model, kv, ids):
+    n = ids.size(1)
+    mask = _block_mask(n, ids.device)
+    assert mask[..., :-64].all()
+    for i, row in enumerate(mask[0, 0, :, -64:].tolist()):
+        assert [j for j, seen in enumerate(row) if seen] == list(range(i - i % 8, i + 1))
+    tokens, _ = _probes(ids)
+    plain, _ = distill._logits(model, kv, tokens)
+    isolated, _ = distill._logits(model, kv, tokens, attention_mask=mask)
+    assert torch.isfinite(isolated).all() and torch.equal(plain[:, :8], isolated[:, :8])
+    changed = tokens.clone()
+    changed[:, 4] = (changed[:, 4] + 1) % model.config.vocab_size
+    trial, _ = distill._logits(model, kv, changed, attention_mask=mask)
+    assert torch.equal(trial[:, :4], isolated[:, :4]) and torch.equal(trial[:, 8:], isolated[:, 8:])
+    assert not torch.equal(trial[:, 5:8], isolated[:, 5:8])
+    control, _ = distill._logits(model, kv, changed)
+    assert not torch.equal(control[:, 8:], plain[:, 8:])
+    return float((plain.float() - isolated.float()).abs().max())
 
 
 def check_gap_fit(model, kv, ids):
