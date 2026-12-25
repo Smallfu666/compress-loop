@@ -22,7 +22,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
-        "four_detail")
+        "four_detail", "cue_fit")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -92,6 +92,32 @@ def _probes(ids, view=0):
         starts += (ends - starts - 8) * view // 2
     spans = ids[0, starts[:, None] + bins[:8]]
     return spans[::2].reshape(1, 64), spans[1::2].reshape(1, 64)
+
+
+def _cue_fit(ids, stats):
+    tokens = ids[0].tolist()
+    bounds = [1 + i * (len(tokens) - 65) // 16 for i in range(17)]
+    bins = [tokens[bounds[i]:bounds[i + 1]] for i in range(0, 16, 2)]
+    successors = {}
+    for block in bins:
+        for i in range(4, len(block)):
+            for width in (2, 4):
+                successors.setdefault(tuple(block[i-width:i]), set()).add(block[i])
+
+    selected = []
+    before = after = moved = 0
+    for block in bins:
+        hits = [len(successors[tuple(block[i-2:i])]) > 1 and len(successors[tuple(block[i-4:i])]) == 1
+                for i in range(4, len(block))]
+        # hits[0] describes the first target, four tokens into the bin.
+        scores = [sum(hits[j:j+4]) for j in range(len(block) - 7)]
+        start = scores.index(max(scores))
+        selected.extend(block[start:start+8])
+        before += scores[0]
+        after += scores[start]
+        moved += start != 0
+    stats.update(cue_before=before, cue_after=after, cue_moved=moved)
+    return ids.new_tensor([selected])
 
 
 def _read(log_probs, ids, objective=None):
@@ -257,7 +283,7 @@ def factory(parent, name, cap, model=None):
         four_detail = name == "four_detail"
         aligned_mode = name if name in pairing.ALIGNED else None
         if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                    "span_huber", "round_fit", "four_detail"):
+                    "span_huber", "round_fit", "four_detail", "cue_fit"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget):
@@ -280,7 +306,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(stats)
             else:
                 body = super().compress(kv, queries, info)
-            if name in ("aligned_pair", "span_huber", "round_fit", "four_detail"):
+            if name in ("aligned_pair", "span_huber", "round_fit", "four_detail", "cue_fit"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -313,6 +339,8 @@ def factory(parent, name, cap, model=None):
                     del updated
             views = 3 if name in COVERAGE and n - 65 >= 16 * 24 else 1
             spans = [_probes(info["input_ids"], i) for i in range(views)]
+            if name == "cue_fit":
+                spans[0] = _cue_fit(info["input_ids"], self.last_stats), spans[0][1]
 
             def read(cache, ids):
                 return _read(distill._log_probs(model, cache, ids)[0], ids, objective)
@@ -447,6 +475,26 @@ def factory(parent, name, cap, model=None):
             return channel.apply(super().decompress(body), code, kinds, rotary)
 
     return Recall
+
+
+def check_cue_fit():
+    stats = {}
+    for n in (193, 225, 238):
+        ids = torch.arange(n, device="cuda")[None]
+        assert torch.equal(_cue_fit(ids, stats), _probes(ids)[0])
+        assert stats == dict(cue_before=0, cue_after=0, cue_moved=0)
+    ids = torch.arange(225, device="cuda")[None]
+    ids[0, 25:29] = ids.new_tensor([65541, 6, 7, 8])
+    fit = _cue_fit(ids, stats)
+    assert stats == dict(cue_before=0, cue_after=2, cue_moved=2)
+    assert torch.equal(fit[0, :16], torch.cat((ids[0, 2:10], ids[0, 22:30])))
+    ids[0, 11:21] = ids[0, 1:11] + 100
+    ids[0, 15:19] = ids[0, 5:9]
+    ids[0, -64:-60] = ids[0, 25:29]
+    assert torch.equal(_cue_fit(ids, stats), fit)
+    ids[0, 25] = 5
+    assert torch.equal(_cue_fit(ids, stats), _probes(ids)[0])
+    assert stats == dict(cue_before=0, cue_after=0, cue_moved=0)
 
 
 @torch.enable_grad()
