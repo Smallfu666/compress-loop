@@ -22,14 +22,14 @@ def _fit(x, y):
     for _ in range(12):
         b = torch.nn.functional.normalize(normal @ b, dim=1)
     a = torch.linalg.solve_triangular(lower.mT, c @ b, upper=True)
-    factors = torch.cat((a, b), -1).mT
+    factors = torch.cat((a.view(len(a), -1, 128), b.mT), 1)
     scales = (factors.abs().amax(-1) / 7).clamp_min(1e-7).half()
     code = channel.pack(factors / scales.float()[..., None] * channel.STEP)
     return code, scales.cpu()
 
 
 def _unpack(frozen, code, scales):
-    return frozen.unpack_matrix((code.cuda().flatten(0, 1), scales.cuda().reshape(-1, 1))).view(-1, 2, 128)
+    return frozen.unpack_matrix((code.cuda().flatten(0, 1), scales.cuda().reshape(-1, 1))).view(*code.shape[:2], 128)
 
 
 def _restore(frozen, rot, k, x, factors):
@@ -88,7 +88,7 @@ def _propose(frozen, rot, source, decoded, query):
     return code, scales, torch.stack((before, after, eligible.sum(1), *hits), 1).cpu()
 
 
-def _allocate(packet, code, scales, gain, limit):
+def _allocate(packet, code, scales, gain, limit, offset=0):
     order = gain.argsort(descending=True, stable=True)
     order = order[gain[order] > 0]
     lo, hi = 0, len(order)
@@ -96,7 +96,7 @@ def _allocate(packet, code, scales, gain, limit):
     while lo < hi:
         mid = (lo + hi + 1) // 2
         ids = order[:mid]
-        trial = (*packet, (ids.short(), code[ids], scales[ids]))
+        trial = (*packet, ((ids + offset).short(), code[ids], scales[ids]))
         if response._size(trial) <= limit:
             lo, result = mid, trial
         else:
