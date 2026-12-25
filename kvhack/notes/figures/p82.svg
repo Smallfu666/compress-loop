@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 288" width="960" height="288" role="img" aria-labelledby="title desc">
-  <title id="title">公開 RULER 39 題的分組對照</title>
-  <desc id="desc">橫軸為相對表現 P，虛線標示門檻 95。原版 P82 得 91.11，p82pair 得 94.17，p82tree 得 99.44。三者封包倍率依序為 311.24、307.23、307.31 倍。</desc>
+  <title id="title">Comparing three P82 layouts on 39 public RULER pairs</title>
+  <desc id="desc">Relative performance was 91.11 for P82, 94.17 for p82pair and 99.44 for p82tree. Only p82tree cleared 95. Packet ratios were 311.24, 307.23 and 307.31 respectively.</desc>
   <rect width="960" height="288" rx="14" fill="#101c30"/>
-  <g font-family="Arial, 'PingFang TC', 'Microsoft JhengHei', sans-serif" fill="#f5f8ff">
+  <g font-family="Arial, Helvetica, sans-serif" fill="#f5f8ff">
     <g font-size="19" font-weight="600">
-      <text x="34" y="40">分組方式</text>
-      <text x="208" y="40">相對表現 P</text>
-      <text x="458" y="40" fill="#ffce83" text-anchor="middle">門檻 95</text>
-      <text x="915" y="40" text-anchor="end">封包倍率</text>
+      <text x="34" y="40">Layout</text>
+      <text x="208" y="40">Performance (P)</text>
+      <text x="458" y="40" fill="#ffce83" text-anchor="middle">P = 95</text>
+      <text x="915" y="40" text-anchor="end">Packet ratio</text>
     </g>
     <path d="M34 59H926 M34 231H926" stroke="#35465f"/>
     <rect x="458" y="60" width="250" height="170" fill="#53dbc5" opacity=".07"/>

@@ -1,79 +1,79 @@
-# 兩層預測與逐層量化回授
+# Two-layer prediction with quantized feedback at each layer
 
-[實驗 #241](https://github.com/Smallfu666/compress-loop/issues/241) · [編解碼器](../../solutions/closed_loop.py) · [評測](run.py) · [獨立解碼](diagnose.py)
+[Experiment #241](https://github.com/Smallfu666/compress-loop/issues/241) · [Codec](../../solutions/closed_loop.py) · [Evaluation](run.py) · [Independent decoding](diagnose.py)
 
-**公開 RULER 39 題測得 461.59×、P 5.83，未達 P 95。** 同題的 [#239](../context_ar2/README.md) 有 530.32×、P 35.23。新版多用了 15,565,872 bytes，得分 0 勝、23 平、16 負。這條路沒有改善原有結果。未送件。
+**On 39 public RULER items, 461.59× and P 5.83 fell short of P 95.** [#239](../context_ar2/README.md) reached 530.32× and P 35.23 on the same items. The new codec sent 15,565,872 more bytes and recorded 0 wins, 23 ties and 16 losses. It offered no improvement. We did not submit it.
 
-## 同題、同傳輸量比較
+## Same items and packet sizes
 
-只壓縮聊天前綴與上下文，之後才輸入問題。採用未修改的 [harness](../../harness.py)。P 為候選總分除以同題完整模型總分再乘 100，完整模型零分題也保留。每組都在相同題目重新生成。以下三個壓縮版逐題的 `torch.save` 大小相同。
+The unmodified [harness](../../harness.py) compressed only the chat prefix and context before adding the question. P = 100 × total candidate score / full-model total on the same items, including full-model zeros. Each method generated fresh answers on the same items. All three codecs had identical `torch.save` sizes per item.
 
-[第一輪](https://github.com/Smallfu666/compress-loop/issues/241#issuecomment-7868616450) 使用 4K、種子 `kvh`、每任務 1 題、skip 8。完整模型得 13 分。AR0 和 AR1 各得 1 分，AR2 得 2.3333 分。三組倍率都是 430.06×。
+[Round 1](https://github.com/Smallfu666/compress-loop/issues/241#issuecomment-7868616450) used 4K, seed `kvh`, 1 item per task and skip 8. The full model scored 13, AR0 and AR1 each scored 1, and AR2 scored 2.3333. All three codecs reached 430.06×.
 
-[第二輪](https://github.com/Smallfu666/compress-loop/issues/241#issuecomment-7868776683) 凍結參數，種子與每任務題數不變，改用 skip 13。39 題內容雜湊與第一輪無重疊，與 #239 的 39 題完全相同。核對過兩次的實際長度、原始位元組和逐題完整模型分數。這批公開題目在先前研究已經用過。
+[Round 2](https://github.com/Smallfu666/compress-loop/issues/241#issuecomment-7868776683) froze parameters, kept the seed and items per task, and used skip 13. The 39 content hashes had no overlap with round 1 and matched all 39 in #239. We checked actual lengths, raw bytes and per-item full-model scores across runs. Earlier studies had used these public items.
 
-| 名義長度 | 完整模型 | 無預測 AR0 | 前一層 AR1 | 前兩層 AR2 | AR2 的 P | 三組傳輸倍率 |
+| Nominal length | Full model | AR0 (none) | AR1 (one layer) | AR2 (two layers) | AR2 P | Ratio for all three |
 |---|---:|---:|---:|---:|---:|---:|
 | 4K | 12 | 0 | 0.10 | 1.10 | 9.17 | 430.09× |
 | 8K | 13 | 0 | 0 | 0 | 0 | 457.70× |
 | 16K | 11 | 0 | 0.25 | 1.00 | 9.09 | 471.38× |
-| **合計** | **36** | **0** | **0.35** | **2.10** | **5.83** | **461.59×** |
+| **Total** | **36** | **0** | **0.35** | **2.10** | **5.83** | **461.59×** |
 
-AR2 相對 AR1 為 2 勝、36 平、1 負，只有三題能區分這兩種方法。AR2 在 `niah_single_1` 和 `qa_1` 各多得一分，在 `niah_multivalue` 少得 0.25 分。證據不足以推論多看一層能穩定提升品質。
+AR2 had 2 wins, 36 ties and 1 loss against AR1. Only three items differed. AR2 gained one point each on `niah_single_1` and `qa_1` and lost 0.25 on `niah_multivalue`. This is too little evidence for a consistent benefit from the extra layer.
 
-實際前綴有 2,311 到 22,282 個 token。另取符合 4,096 到 16,384 的 24 題做事後檢查，AR2 為 1.10 / 23（463.73×、P 4.78），#239 為 8.9167 / 23（550.43×、P 38.77）。主表仍保留全部 39 題。
+Actual prefixes ranged from 2,311 to 22,282 tokens. A post hoc check on the 24 items within 4,096–16,384 tokens gave AR2 1.10 / 23 (463.73×, P 4.78) and #239 8.9167 / 23 (550.43×, P 38.77). The main table retains all 39 items.
 
-原始 BF16 KV 共 55,442,276,352 bytes，每個壓縮版共傳 120,110,947 bytes。固定參數依賽規另計。
+Raw BF16 KV totaled 55,442,276,352 bytes. Each codec sent 120,110,947 bytes. Contest rules count fixed assets separately.
 
-| 版本 | P | 固定檔 bytes | 整批計入一次固定檔 | 最慢單題（秒） |
+| Codec | P | Fixed asset bytes | Ratio including assets once per batch | Slowest item (s) |
 |---|---:|---:|---:|---:|
 | AR0 | 0 | 7,294,661 | 435.16× | 4.98 |
 | AR1 | 0.97 | 55,301,959 | 316.07× | 6.12 |
 | AR2 | 5.83 | 77,592,263 | 280.43× | 5.87 |
 
-## 這次修了什麼
+## Changes to prediction
 
-[#237](../palu_ar2/README.md) 將整條預測鏈合成一個線性解碼器。[#239](../context_ar2/README.md) 先重建 PCA 快取，再預測基底的誤差，編碼與解碼用的歷史精度不同。本次直接預測每一層完整的 K 和 V，訓練、編碼、解碼都回授已量化還原的值。
+[#237](../palu_ar2/README.md) combined the entire prediction chain into one linear decoder. [#239](../context_ar2/README.md) reconstructed a PCA cache before predicting its errors, with different history precision at encoding and decoding. Here we predict full K and V directly for each layer and feed back quantized reconstructions during training, encoding and decoding.
 
-1. 第一個位置原樣保留。每個其餘位置先移除 K 的 RoPE，再把同層 K 和 V 合成 2,048 維。各層扣除校準均值，依頭部變異及續文損失對該頭 KV 的梯度調整權重。
-2. AR2 使用前兩層還原值，AR1 只用上一層，AR0 預測值為零。第一層沒有歷史，第二層最多只能看一層。預測器用秩 160 的降秩迴歸，正則項是 Gram 對角平均值的 0.05 倍。預測器和殘差基底以 FP16 保存。
-3. 對當層的預測殘差做截斷 SVD。第一輪近乎平均分配各層位元，第二輪用第一輪的能量譜，按高斯量化的預期失真降幅分配 0 到 4 位元，再重新擬合。AR2 每層只保留 9 到 111 個方向，全部 2,148 個方向中有 1,880 個只用一位元。
-4. 每個非首位 token 固定 2,432 bits（304 bytes），約合每個原始純量 0.033 bit。各層共用同一份位元預算，每題另付首位 147,456 bytes 和序列化開銷。單題倍率以外的總倍率一律由總位元組相除。解碼仍展開全部位置，這是傳輸倍率。
+1. Preserve the first position exactly. Elsewhere, undo RoPE on K and concatenate each layer's K and V into 2,048 dimensions. Subtract per-layer calibration means and weight heads by variance and the gradient of continuation loss with respect to each head's KV.
+2. AR2 uses the previous two reconstructions, AR1 uses the last one and AR0 predicts zero. The first layer has no history and the second has at most one layer. Fit rank-160 reduced-rank regression with regularization equal to 0.05 times the mean Gram diagonal. Store predictors and residual bases in FP16.
+3. Apply truncated SVD to each layer's prediction residual. The first fitting pass allocates bits nearly evenly across layers. The second uses the first pass's energy spectra to allocate 0 to 4 bits by expected reduction in Gaussian quantization distortion, then refits. AR2 retains 9 to 111 directions per layer. Of 2,148 directions, 1,880 use just one bit.
+4. Each token after the first gets 2,432 bits (304 bytes) across all layers, about 0.033 bit per original scalar. Each item adds 147,456 bytes for the first position plus serialization overhead. Aggregate ratios divide total byte counts. Decoding expands all positions, so ratios measure transfer size.
 
-各組固定檔分開訓練，容量不同。等量比較控制了每題傳輸大小，包含更換預測歷史後隨之重新估計的基底和位元分配，無法單獨歸因於某個迴歸係數。
+Each codec trained separate fixed assets of different sizes. Matching packet sizes controls transfer cost per item. Changing history also refits bases and reallocates bits, so the comparison cannot isolate a regression coefficient's effect.
 
-## 誤差出在哪裡
+## Sources of error
 
-在 WikiText-2 訓練集另一段連續 4,096 個 token（索引 16,384 到 20,479）上固定前層已解碼的歷史，逐層量測 AR2。分母為移除各層校準均值後的能量，排除首位，K 在旋轉前量測。各行只改變當層的還原方式。
+We measured AR2 layer by layer on a separate contiguous span of 4,096 WikiText-2 training tokens (indices 16,384–20,479). We fixed decoded history and varied only the current layer's reconstruction. The denominator is signal energy after subtracting each layer's calibration mean. We excluded the first position and measured K before rotation.
 
-| 當層還原方式 | K 正規化平方誤差 | V 正規化平方誤差 |
+| Current layer reconstruction | K normalized squared error | V normalized squared error |
 |---|---:|---:|
-| 只預測 | 0.40844 | 0.60160 |
-| 加上保留方向的浮點投影 | 0.22708 | 0.48290 |
-| 加上實際量化的投影 | 0.26044 | 0.53174 |
+| Prediction alone | 0.40844 | 0.60160 |
+| Plus floating-point projection onto retained directions | 0.22708 | 0.48290 |
+| Plus quantized projection onto retained directions | 0.26044 | 0.53174 |
 
-以 V 為例，當層量化帶來約 0.049 的額外誤差。即使保留方向上的係數全用浮點，仍剩下 0.483。此診斷包含之前各層的量化影響，也只涵蓋一段文本，不能推算換成浮點後的生成分數。[第一輪](https://github.com/Smallfu666/compress-loop/issues/241#issuecomment-7868616450) 使用另一段文本及未扣均值的分母，數字不能直接比較。
+For V, current-layer quantization adds about 0.049 error. Even floating-point coefficients on retained directions leave 0.483. This single passage still reflects earlier layers' quantization, so it cannot predict generation scores with floating-point coefficients. [Round 1](https://github.com/Smallfu666/compress-loop/issues/241#issuecomment-7868616450) used a different passage and an uncentered denominator, precluding direct comparison.
 
-另用獨立程序將 1,394,125 bytes 的封包載入 CPU，再移到固定參數所在裝置。該程序未載入模型、原文或原始 KV。全部 BF16 K 和 V 的 SHA-256 與編碼端的還原結果相同，為 `d202d210f71afa684829a2c567e6a07f2be960520e1d5de00ab70201368ed127`。校準與執行兩份 RoPE 實作在 16,384 個合成位置上的正反向最大差都是零。
+A separate process loaded a 1,394,125-byte packet onto the CPU and moved it to the fixed assets' device. It loaded no model, text or original KV. The SHA-256 of all BF16 K and V matched the encoder's reconstruction, `d202d210f71afa684829a2c567e6a07f2be960520e1d5de00ab70201368ed127`. Calibration and runtime RoPE implementations had zero maximum difference in both directions over 16,384 synthetic positions.
 
-## 文獻與取捨
+## Related work and trade-offs
 
-沒有取得冠軍原始碼或簡報。本實驗驗證「前兩層預測下一層，加上 SVD 殘差」這個假設。
+The winner's source code and slides were unavailable. We tested the hypothesis that the previous two layers can predict the next layer with an SVD residual correction.
 
-- [Palu](https://arxiv.org/abs/2407.21118) 對投影權重做低秩分解，依 Fisher 資訊選秩。這裡借用敏感度分配的想法，在校準 KV 的殘差上做 SVD，解碼不使用模型權重。
-- [AQUA-KV，附錄 D 表 5](https://arxiv.org/html/2501.19392#A4.T5) 的預設做法會用已還原的當層 K 和上一層 V 預測 V。Llama 3.2 3B 預設與使用兩層輸入的 LongBench 平均分為 44.26、44.42。這裡聯合預測 K、V，以 AR1 檢驗多看一層的價值。
-- [xKV](https://arxiv.org/abs/2503.18893) 利用相鄰層間對齊的奇異方向。[BellowsKV](https://arxiv.org/abs/2610.35023) 發現相同記憶體下，縮小共用表示的維度比降低精度損失更大。值得測試讓多層共同分攤較寬的表示。本次每層分開選擇少量方向。
-- [KVTC](https://arxiv.org/abs/2511.01815) 透過變換、適應性量化和熵編碼節省空間。本次用固定位元包裝讓三組能逐題精確對齊，未使用熵編碼。[LowRAM](https://arxiv.org/abs/2611.07025) 從 K 預測 V，集中修補最難預測的位置，提示可以改用不均勻的位置預算。
-- [PrismCache](https://arxiv.org/abs/2612.18227) 將靜態映射與分段仿射修正分開。賽規限制解碼端使用模型權重，可改試校準資料學得的映射，並把動態修正計入封包。
-- [PiedPiperKV 的 Healing 訓練](https://arxiv.org/pdf/2612.15818) 凍結模型，利用完整快取的 logits 和隱藏狀態訓練 16 層共用表示，報告三個模型在 47× 時保留 LongBench 平均分的 96.9%。這與本賽制的 Qwen3-8B、P 和序列化倍率不能直接換算。論文表 6 保留開頭 4 個、結尾 64 個完整位置。單算結尾 64 個位置，即使其餘位置都免費，4K、8K、16K 的倍率上限也只有 64×、128×、256×。
+- [Palu](https://arxiv.org/abs/2407.21118) factorizes projection weights and chooses ranks using Fisher information. We adapted sensitivity-based allocation to SVD on calibration KV residuals. Decoding uses no model weights.
+- [AQUA-KV, Appendix D, Table 5](https://arxiv.org/html/2501.19392#A4.T5) predicts V from reconstructed current K and previous V by default. Llama 3.2 3B averaged 44.26 on LongBench by default and 44.42 with two-layer inputs. We predict K and V jointly and compare against AR1 to test the extra layer.
+- [xKV](https://arxiv.org/abs/2503.18893) exploits aligned singular directions across adjacent layers. [BellowsKV](https://arxiv.org/abs/2610.35023) found that at equal memory, narrowing a shared representation hurt more than reducing precision. A wider representation shared across layers merits testing. Here each layer selects a few directions independently.
+- [KVTC](https://arxiv.org/abs/2511.01815) combines transforms, adaptive quantization and entropy coding. We used fixed-width packing without entropy coding to match packet sizes exactly. [LowRAM](https://arxiv.org/abs/2611.07025) predicts V from K and corrects the hardest positions, suggesting unequal budgets across positions.
+- [PrismCache](https://arxiv.org/abs/2612.18227) separates static maps from piecewise affine corrections. Contest rules restrict decoder access to model weights. A future test could learn maps from calibration data and count dynamic corrections in packet bytes.
+- [PiedPiperKV's Healing training](https://arxiv.org/pdf/2612.15818) freezes the model and uses full-cache logits and hidden states to train a representation shared across 16 layers. It reports retaining 96.9% of mean LongBench scores across three models at 47×. These figures do not translate directly to Qwen3-8B, contest P or serialized ratios. Table 6 keeps the first 4 and last 64 positions intact. The last 64 alone cap 4K, 8K and 16K ratios at 64×, 128× and 256× even if all other positions cost nothing.
 
-下一個實驗可以在相同傳輸預算下比較一般 SVD 與用續文分布蒸餾的分塊基底，保留單一完整首位，其餘全部量化。先看校準集以外的輸出 KL 散度，再看配對生成。這項蒸餾尚未實作。
+A future experiment could compare standard SVD with block bases distilled from continuation distributions at equal transfer cost. Keep only the first position intact and quantize the rest. Measure output KL divergence outside calibration data before paired generation. We have not implemented this distillation.
 
-## 重現
+## Reproduction
 
-使用 [#242 合併版](https://github.com/Smallfu666/compress-loop/commit/9dbf1b07b1222093372f9cba9b6d1ceeb6446a6a) 校準並跑 13 題，[#243 合併版](https://github.com/Smallfu666/compress-loop/commit/3efede866c4995f76c56b6ffbdece9d6dbc90cb3) 加入獨立程序及 39 題的 AR0。後者也能執行兩輪。資料及環境沿用 [#239 的固定版本](../context_ar2/README.md#重現)，無須下載 v17 參數。H100 80 GB、CUDA 12.6、PyTorch 2.12.1+cu126、Transformers 5.12.1。PyTorch 種子 241。取 WikiText-2 訓練集開頭 8 段各 2,048 個 token。前 7 段各用 1,792 個位置當前綴，後 256 個位置估算續文損失梯度。扣除首位後用 12,537 列擬合，最後一段的 1,791 列僅做診斷。重新訓練的浮點細節可能受硬體影響。原始固定檔雜湊見[第二輪紀錄](https://github.com/Smallfu666/compress-loop/issues/241#issuecomment-7868641511)。
+The [#242 merge](https://github.com/Smallfu666/compress-loop/commit/9dbf1b07b1222093372f9cba9b6d1ceeb6446a6a) covered calibration and 13 items. The [#243 merge](https://github.com/Smallfu666/compress-loop/commit/3efede866c4995f76c56b6ffbdece9d6dbc90cb3) added independent decoding and AR0 on 39 items and can run both rounds. Use [#239's pinned data and environment](../context_ar2/README.md#reproduction) without v17 assets. We used an H100 80 GB, CUDA 12.6, PyTorch 2.12.1+cu126, Transformers 5.12.1 and PyTorch seed 241. Take the first 8 blocks of 2,048 WikiText-2 training tokens. In each of the first 7, use 1,792 prefix positions and estimate continuation loss gradients on the last 256. Excluding first positions leaves 12,537 fitting rows. Reserve the final block's 1,791 rows for diagnostics. Retraining may vary slightly by hardware. See the [round 2 log](https://github.com/Smallfu666/compress-loop/issues/241#issuecomment-7868641511) for original asset hashes.
 
-從根目錄執行。模型與資料置於相鄰的 `model` 和 `data` 目錄，輸出目錄須尚未存在。
+Run from the repository root with sibling `model` and `data` directories. Output directories must not exist yet.
 
 ```sh
 export AR_MODEL="$PWD/../model" KVH_DATA="$PWD/../data" PYTHONPATH=kvhack
@@ -86,4 +86,4 @@ env -u AR_MODEL -u KVH_DATA python "$d/diagnose.py" decode ../assets241/ar2.pt .
 python -u "$d/run.py" --bits 2432 --assets ../assets241 --confirm
 ```
 
-檢查解碼輸出的雜湊是否等於編碼輸出的 `expected`。主評測使用同一程序內的兩個獨立實例。獨立程序驗證只涵蓋上述 WikiText 封包。未測正式隱藏集或 RTX 5090。
+Check the decoded hash against the encoder's `expected`. The main evaluation used two independent instances in one process. The separate process verified only the WikiText packet above. We did not test the official hidden set or an RTX 5090.

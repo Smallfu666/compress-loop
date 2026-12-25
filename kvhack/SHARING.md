@@ -1,6 +1,6 @@
 # Sharing experiments
 
-The contest and post-contest research have concluded. This page records the workflow used during the project. See the [results and archive](../README.md) for the final status.
+The contest ended on 13 December 2026. This page records the team's workflow for public research. See the [project overview](../README.md) for results and archived work.
 
 Nobody is assigned a direction. Do not repeat a finished experiment, write down why a failure failed, and build on the
 best result. GitHub issues hold who is trying what and what came out. Code, notes and tables stay on your branch.

@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 460" width="960" height="460" role="img" aria-labelledby="title desc">
+  <title id="title">How aligned_pair compresses the Qwen3-8B cache</title>
+  <desc id="desc">Read the upper row from left to right. The encoder uses only the prefix, aligns repeated spans, codes keys and predicts values from reconstructed keys. The packet carries the compressed streams, position metadata and corrections. Follow the lower row from right to left. The decoder uses the packet and fixed assets to rebuild every position before the model sees the question.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0L7 4 0 8Z" fill="#aec1de"/>
+    </marker>
+    <pattern id="keys" width="17" height="23" patternUnits="userSpaceOnUse">
+      <rect width="12" height="23" rx="2" fill="#53dbc5"/>
+    </pattern>
+    <pattern id="values" width="17" height="23" y="8" patternUnits="userSpaceOnUse">
+      <rect width="12" height="23" rx="2" fill="#b5abff"/>
+    </pattern>
+  </defs>
+  <rect width="960" height="460" rx="14" fill="#101c30"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#f5f8ff">
+    <g font-size="16" font-weight="bold" letter-spacing="1.4" fill="#b3c4dd">
+      <text x="32" y="38">01   PREFIX ONLY</text>
+      <text x="310" y="38">02   ENCODER</text>
+      <text x="674" y="38">03   PACKET</text>
+    </g>
+    <path d="M32 56H928" stroke="#35465f"/>
+    <g font-size="21" font-weight="bold">
+      <text x="32" y="96">Full BF16 cache</text>
+      <text x="310" y="96">Align repeated spans</text>
+      <text x="674" y="96">Serialized bytes</text>
+    </g>
+    <g font-size="18" font-weight="bold">
+      <text x="32" y="132" fill="#53dbc5">K</text>
+      <text x="32" y="163" fill="#b5abff">V</text>
+    </g>
+    <rect x="68" y="116" width="148" height="19" fill="url(#keys)"/>
+    <rect x="68" y="147" width="148" height="19" fill="url(#values)"/>
+    <g font-size="18" fill="#d5e2f6">
+      <text x="32" y="200">36 layers · 144 KiB/token</text>
+      <text x="310" y="130">Predict from token history.</text>
+      <text x="310" y="160">Quantize <tspan fill="#53dbc5" font-weight="bold">K</tspan> differences.</text>
+      <text x="310" y="190">Predict <tspan fill="#b5abff" font-weight="bold">V</tspan> from decoded <tspan fill="#53dbc5" font-weight="bold">K</tspan>.</text>
+    </g>
+    <rect x="674" y="114" width="254" height="28" rx="4" fill="#53dbc5"/>
+    <rect x="812" y="114" width="116" height="28" rx="3" fill="#b5abff"/>
+    <rect x="866" y="114" width="62" height="28" rx="3" fill="#ffce83"/>
+    <path d="M812 114V142M866 114V142" stroke="#101c30" stroke-width="4"/>
+    <g font-size="18">
+      <text x="674" y="172"><tspan fill="#53dbc5">Keys</tspan> · <tspan fill="#b5abff">Value residuals</tspan></text>
+      <text x="674" y="200" fill="#ffce83">Layout and corrections</text>
+    </g>
+    <g fill="none" stroke="#aec1de" stroke-width="2.5" marker-end="url(#arrow)">
+      <path d="M240 141H283"/>
+      <path d="M607 141H650"/>
+      <path d="M802 217V291H646"/>
+      <path d="M309 318H261"/>
+    </g>
+    <path d="M32 232H626" stroke="#35465f"/>
+    <g font-size="16" font-weight="bold" letter-spacing="1.4" fill="#b3c4dd">
+      <text x="32" y="267">05   GENERATION</text>
+      <text x="330" y="267">04   DECODER</text>
+    </g>
+    <g font-size="21" font-weight="bold">
+      <text x="32" y="307">Restored cache</text>
+      <text x="330" y="307">Rebuild every position</text>
+    </g>
+    <g font-size="18" fill="#d5e2f6">
+      <text x="32" y="338">Add the question now.</text>
+      <text x="32" y="365">Generate the answer.</text>
+      <text x="330" y="338">Reverse the transforms.</text>
+      <text x="330" y="365">Apply residual corrections.</text>
+    </g>
+    <rect x="674" y="320" width="254" height="56" rx="8" stroke="#627da1" stroke-dasharray="6 4" fill="#1c2e47"/>
+    <text x="801" y="355" text-anchor="middle" font-weight="bold" font-size="19">Fixed decoder assets</text>
+    <path d="M674 348H646" stroke="#aec1de" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M32 399H928" stroke="#35465f"/>
+    <text x="32" y="436" font-size="18" font-weight="bold" fill="#8eedd9">aligned_pair</text>
+    <text x="928" y="436" font-size="17" text-anchor="end" fill="#b3c4dd">39 public pairs · 667.77× packet ratio · P93.61</text>
+  </g>
+</svg>

@@ -1,42 +1,91 @@
-# 比賽結果與交叉驗證
+# Results and evaluation
 
-台灣時間 2026 年 12 月 13 日。團隊官方紀錄的榜上版本為 **#1434，120.2740×，P97.5163**。最後兩筆都低於 95。以下區分官方回傳、公開樣本實驗和仍待查證的推論。
+[Overview](README.md) · [C7 architecture](kvhack/notes/final-method.md) · [Evaluation setup](kvhack/README.md) · [Contest rules](kvhack/notes/official_rules.md)
 
-## 最後三筆官方紀錄
+## Official leaderboard
 
-| 編號 | 建立時間 | 倍率 | P | 平均保留比例 | 平均壓縮秒數 |
+The team qualified with **#1434**. The contest ranked entries by packet compression ratio once performance reached 95. Times below are local to Taipei on 13 December 2026.
+
+| Entry | Time | Packet ratio | P | Positions kept | Mean encoding time |
 |---|---|---:|---:|---:|---:|
-| #1434 | 21:38:07 | 120.2740× | 97.5163 | 1.0000 | 1.042 |
-| #1490 | 23:36:46 | 286.8305× | 71.5848 | 1.0000 | 1.887 |
-| #1491 | 23:36:52 | 286.8305× | 71.5848 | 1.0000 | 1.945 |
+| **#1434** | 21:38:07 | **120.2740×** | **97.5163** | 100% | 1.042 s |
+| #1490 | 23:36:46 | 286.8305× | 71.5848 | 100% | 1.887 s |
+| #1491 | 23:36:52 | 286.8305× | 71.5848 | 100% | 1.945 s |
 
-#1490 和 #1491 相隔 6 秒，各計一次額度，回傳的倍率和 P 完全一致。官方隊伍查詢只提供評分紀錄，沒有提交者或檔案雜湊。相同結果無法確認是否為同一份檔案，也無法辨識提交者。#1434 的版本資訊依[團隊交接紀錄](https://github.com/Smallfu666/compress-loop/issues/16#issuecomment-7675273510)與 [C7 文件](out/p1_pca145_c7/README.md)。
+The [team handoff](https://github.com/Smallfu666/compress-loop/issues/16#issuecomment-7675273510) and [C7 record](out/p1_pca145_c7/README.md) identify #1434 as C7. The score service returned neither uploader identities nor file hashes. The final two entries each consumed a slot, six seconds apart. Their identical scores cannot establish who submitted them or whether the files matched.
 
-分享給兩組的三套凍結檔在 96 題分別為 205.4134×、308.8794×、308.8794×。另做 16 種前綴壓力測試時，後兩版最低皆為 304.1468×。同樣的平均保留比例不足以認定是哪個編碼器。[S4 的 286.6×](kvhack/notes/r4s4-tier-fullrank-lowstep.md) 只量過 13 題 16K。它的倍率接近，但公開樣本與官方輸入不同。這些證據無法把 #1490 或 #1491 歸給特定版本。
+The three shared candidates measured 205.4134×, 308.8794× and 308.8794× over 96 public items. The latter two stayed at or above 304.1468× across 16 prefix stress tests. [S4](kvhack/notes/r4s4-tier-fullrank-lowstep.md) measured 286.6× on only 13 public 16K examples. The similar ratio cannot identify either official entry.
 
-## 固定輸出，只改多輪對話的計分方式
+## Public research results
 
-叢集作業 528734 重新核對四套凍結版本、完整模型與相同的 96 個輸入。主分沿用 harness 的子字串規則。對照分只改 MRCR，先檢查前綴，再移除前綴並以 difflib 比較內容。兩欄均保留完整模型零分的題目。P 等於候選分數總和除以配對的完整模型分數總和，再乘 100。
+We compared each codec against [identity](kvhack/solutions/identity.py) on the same 39 public RULER examples. There were 13 tasks at each nominal length, one example per task, with seed `kvh` and `skip=13`. Each run compressed only the prefix. The model saw the question after reconstruction. The public panel was reused throughout development and cannot establish performance on unseen inputs.
 
-| 凍結版本 | 96 題倍率 | 原主分 | 原 P | 對照分 | 對照 P |
+| Codec | Score / full cache | P | Serialized bytes | Packet ratio | Fixed bytes | Ratio with assets once |
+|---|---:|---:|---:|---:|---:|---:|
+| [p82tree](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872883435) | 35.8 / 36 | **99.44** | 180,410,372 | 307.31× | 86,716,109 | 207.55× |
+| [aligned_pair](https://github.com/Smallfu666/compress-loop/issues/351#issuecomment-8024632287) | 33.7 / 36 | **93.61** | 83,026,332 | 667.77× | 103,114,362 | 297.85× |
+
+Both panels contain 55,442,276,352 bytes of raw BF16 KV. Divide that total by the sum of `torch.save` packet sizes to obtain the packet ratio. The last column charges one copy of the fixed parameters across the whole panel. P is 100 times the sum of candidate scores divided by the sum of full-cache scores. All pairs count, including those where the reference scored zero.
+
+### Where the high-ratio codec lost quality
+
+| aligned_pair panel | Pairs | Score / full cache | P | Packet ratio |
+|---|---:|---:|---:|---:|
+| 4K | 13 | 11.8 / 12 | 98.33 | 645.21× |
+| 8K | 13 | 10.9 / 13 | 83.85 | 666.68× |
+| 16K | 13 | 11.0 / 11 | 100.00 | 673.65× |
+| All nominal lengths | 39 | 33.7 / 36 | 93.61 | 667.77× |
+| Actual prefix length 4,096–16,384 | 24 | 20.7 / 23 | 90.00 | 668.93× |
+
+The last row is a subset. On those same 24 pairs, `p82tree` reached P99.13 at 306.49×. The only gain from aligning differences over [the previous codec](https://github.com/Smallfu666/compress-loop/issues/320) occurred at 19,757 positions, outside this range. Five sampled confirmation packets reproduced the exact BF16 cache hashes in a separate decoder process without the model. This check covered the first accepted and fallback calibration case per length where present.
+
+The research goal requires **both >600× and P >95** on the complete 39 pairs. The 13-pair 4K development screen uses `skip=8`. Its P100 at 650.20× for `aligned_pair` did not carry over. Conversely, `p82tree` scored P92.31 at 320.16× on that screen. Neither screen substitutes for confirmation.
+
+<details>
+<summary>What we learned from predicting layers and repairing residuals</summary>
+
+| Experiment | Public evaluation | Packet ratio | P |
+|---|---|---:|---:|
+| [Two-layer prediction with SVD residuals](kvhack/notes/palu_ar2/README.md) | 26 pairs, 4K | 492.92× | 22.84 |
+| [Shared KV anchors](kvhack/notes/context_ar2/README.md) | 39 pairs, 4K–16K | 530.32× | 35.23 |
+| [Closed-loop prediction](kvhack/notes/closed_loop/README.md) | 39 pairs, 4K–16K | 461.59× | 5.83 |
+| [Two earlier value layers predict key residuals](https://github.com/Smallfu666/compress-loop/issues/399#issuecomment-8072016471) | 13 development pairs, 4K | 646.96× | 90.38 |
+
+At the same 492.92× rate, direct SVD, one-layer and two-layer predictors scored P18.79, P20.91 and P22.84. Later experiments kept the entire `aligned_pair` packet and sent optional corrections. In #399, the corrections recovered 52 additional distant attention winners on diagnostic probes. Both examples that lost points gained three such hits each. A better top position was a poor predictor of the generated answer.
+
+</details>
+
+## Cross-team checks
+
+<details>
+<summary>How changing only the conversation scorer affected 96 paired examples</summary>
+
+Job 528734 reused the same outputs from four frozen codecs and the full model. The primary score uses the harness substring check. The alternate score changes only MRCR, checking and removing the required prefix before comparing text with `difflib`.
+
+| Frozen codec | Ratio | Primary score | Primary P | Alternate score | Alternate P |
 |---|---:|---:|---:|---:|---:|
-| P82 標準 | 205.4134× | 48/51 | 94.1176 | 53.4212/54.8892 | 97.3256 |
-| P82 高倍率 | 308.8794× | 42/51 | 82.3529 | 47.0185/54.8892 | 85.6608 |
+| P82 standard | 205.4134× | 48/51 | 94.1176 | 53.4212/54.8892 | 97.3256 |
+| P82 high ratio | 308.8794× | 42/51 | 82.3529 | 47.0185/54.8892 | 85.6608 |
 | P101 | 308.8794× | 42/51 | 82.3529 | 46.5477/54.8892 | 84.8031 |
 | P102 | 303.6441× | 42/51 | 82.3529 | 47.2329/54.8892 | 86.0513 |
 
-P82 的 MRCR 子字串分為 3/4，前綴與相似度分為 8.4212/7.8892。改計分後跨過 95 的現象反映評分方式帶來的差異。原始主分保持 P94.1176，沒有確認 P82 的官方結果。另一組回報完整模型相似度和 11.57，差異尚未釐清。歷史版本 #758 和 #1335 在本地 96 題逐題同分，官方卻一過一未過，不能從單一對照點推算官方成績。
+P82 standard's MRCR score changed from 3/4 to 8.4212/7.8892. It crossed 95 only under the alternate scorer. Its primary P remains 94.1176. Another team's reference similarity sum of 11.57 remains unexplained. Historical entries #758 and #1335 tied on every local item, yet only one cleared the official threshold.
 
-## 跨組檢索對照
+</details>
 
-使用 RULER，seed kvh，skip 8，每類 2 題，不按實際長度剔除。各組分母都是在相同題目跑出的完整模型分數。
+<details>
+<summary>RULER retrieval panels and the incomplete 79-item comparison</summary>
 
-| 名義長度 | 題數 | P82 / 完整模型 | 倍率 | P |
+Each panel used seed `kvh`, skip 8 and two examples per task, with no actual-length filter. Each denominator comes from the full model on those same examples.
+
+| Nominal length | Pairs | P82 / full cache | Packet ratio | P |
 |---|---:|---:|---:|---:|
 | 4K | 26 | 24.8000/25.9000 | 210.77× | 95.75 |
-| 8K 補測 | 26 | 24.2333/24.5667 | 205.45× | 98.64 |
+| 8K, separate follow-up | 26 | 24.2333/24.5667 | 205.45× | 98.64 |
 | 16K | 26 | 24.6000/25.0000 | 206.53× | 98.40 |
 
-原定 79 題中，已驗證 4K 和 16K 合計 52 題，49.4/50.9，207.3073×、P97.0530。8K 補測為 叢集作業 528732，實際長度 6011 至 11072，26 題都完成。8K 不屬於該 79 題。尚缺 27 篇長文的確切選樣，對方 129 題所用的 MRCR 分割也未經有序指紋確認。舊紀錄的 dev 標記以[互審更正](https://github.com/Smallfu666/compress-loop/issues/232#issuecomment-7675169096)為準。請勿把 52 題、8K 補測、另一套 96 題合成官方估計。
+The 4K and 16K panels account for 52 of the planned 79 items, totaling 49.4/50.9, 207.3073× and P97.0530. The separate 8K run (job 528732) covered 6,011–11,072 positions. The other 27 long texts remain unidentified. We also lack ordered fingerprints for the MRCR split of the other team's 129-item evaluation. See the [split correction](https://github.com/Smallfu666/compress-loop/issues/232#issuecomment-7675169096). These panels cannot be pooled into an official estimate.
 
-更多細節見[原始 96 題報告](kvhack/notes/p108/README.md)、[壓縮組交接](https://github.com/Smallfu666/compress-loop/issues/224)與[評測互審](https://github.com/Smallfu666/compress-loop/issues/232)。
+</details>
+
+[96-item report](kvhack/notes/p108/README.md) · [Compression handoff](https://github.com/Smallfu666/compress-loop/issues/224) · [Evaluation review](https://github.com/Smallfu666/compress-loop/issues/232)

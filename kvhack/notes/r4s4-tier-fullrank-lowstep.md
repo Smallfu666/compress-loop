@@ -43,7 +43,7 @@ KVH_PCA_ASSETS=<C4 basis with the KVzap scorer merged in>.pt
 
 Assets as rebuilt inside job 1032287: 90,565,885 B, sha256
 `c7738a298d7b25b41c050927ead27cbb104563dac041c1d468f6668c34109a16` (C4 basis from
-`assets_v1024.pt`（`kvhack/tools/p1_fit.py` 的輸出） plus `kvhack/tools/make_kvzap_assets.py`, the same merge `p1_h.sh` does).
+`assets_v1024.pt`, produced by `kvhack/tools/p1_fit.py`, plus `kvhack/tools/make_kvzap_assets.py`, the same merge used by `p1_h.sh`).
 
 ## Why a coarse step beats a rank cut (measured, not argued)
 

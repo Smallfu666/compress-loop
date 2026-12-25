@@ -1,63 +1,45 @@
-# kvhack — Qwen3-8B KV cache contest (TA site)
+# Running the Qwen3-8B evaluation
 
-Development ended on 20 December 2026. The [official leaderboard entry](../RESULTS.md) was #1434 at 120.2740× and P97.5163. The root `./x` loop belongs to the earlier practice task.
+[Project overview](../README.md) · [Measured results](../RESULTS.md) · [Contest rules](notes/official_rules.md) · [Research workflow](SHARING.md)
 
-[Post-contest context residuals](notes/latent_residual/README.md) reached 307.31× at P99.44 on 39 previously used public RULER pairs and 306.49× at P99.13 on the 24 in-range pairs. The separate 13-pair development set scored P92.31. Including the fixed asset once reduces the 39-pair ratio to 207.55×. The team did not submit this experiment. Reproduction needs the external P82 309× files described in the linked notes.
+The [harness](harness.py) prefills the context, compresses the cache, measures the serialized packet and reconstructs the cache. It then supplies the question and generates an answer with greedy decoding. Compare each candidate with [identity](solutions/identity.py) on the same items.
 
-- `harness.py`: local stand-in for the judge (prefill → compress → torch.save → decompress → greedy decode).
-  Question-agnostic mode is now the default (based on the team's calibration; `KVH_AGNOSTIC=0` is legacy diagnostics): only the context is compressed, and the question is fed afterwards.
-- `solutions/`: [final leaderboard method](notes/final-method.md) (`v17_pca_allpos.py`), [post-contest SVD experiment](notes/palu_ar2/README.md), [shared KV and two-layer prediction](notes/context_ar2/README.md), [closed-loop KV prediction](notes/closed_loop/README.md) and earlier codecs. The v5 example below is a historical baseline.
-- `tools/bake.py src dst KVH_X=...`: freezes the env vars into a submittable `compress.py`.
-- `tools/compare.py base.jsonl run.jsonl ...`: requires complete matching item sets and protocol by default; `--partial` explicitly labels diagnostics. Old logs lack identity metadata; regenerate the identity baseline and candidate before comparison.
-- `out/sub*/compress.py`: files already submitted. `notes/submissions.md` lists their scores, and `notes/log.md`
-  is the research log.
+| Goal | Start here |
+|---|---|
+| Inspect the official codec | [C7](notes/final-method.md) and its [implementation](solutions/v17_pca_allpos.py) |
+| Reproduce the 307.31× public result | [p82tree and the external P82 files](notes/latent_residual/README.md#reproduce-p82tree) |
+| Explore the 667.77× research codec | [Architecture and replay](notes/lag_pq/README.md) |
+| Trace earlier experiments | [Research log](notes/log.md), [early submissions](notes/submissions.md) and [team archive](notes/team-archive/README.md) |
 
-Run (GPU node): `python harness.py solutions/v5.py --per-task 2 --out results/x.jsonl`.
+## GPU setup
 
-CPU-only contract tests from repo root: `python -m unittest discover -s kvhack/tests`.
-Local quality estimates are not official leaderboard scores. Keep model/runtime versions fixed between baseline and candidate.
-
-## Reproduce on your own GPU
-
-Use a CUDA-enabled PyTorch environment, **not** the root CPU lockfile. The harness imports `torch`, `transformers`,
-`pyarrow` and uses Hugging Face model downloads. Start with the original author's working GPU environment versions
-(`python -m pip freeze`); exact package versions have not been checked into this repo yet. Do not blindly upgrade
-Transformers: the harness depends on its attention/cache APIs.
-
-```bash
-cd kvhack
-# Use your existing compatible GPU environment, or create one after agreeing on its package versions.
-export KVH_PYTHON=/path/to/your/gpu-venv/bin/python
-"$KVH_PYTHON" -c 'import torch, transformers, pyarrow; print(torch.__version__, transformers.__version__, pyarrow.__version__); assert torch.cuda.is_available()'
-export KVH_DATA=/path/to/ruler-data
-export HF_HOME=/path/to/your/huggingface-cache
-mkdir -p results logs
-```
-
-The research log names `simonjegou/ruler` as the public dev source. Agree on a dataset commit and file SHA256s with
-the original author; the repo does not contain the data or a verified download manifest yet. Expected layout:
+Use a CUDA environment for the contest code. The root lockfile targets the separate CPU practice task. The [pinned research environment](notes/context_ar2/README.md#reproduction) lists model and data revisions alongside the tested packages. Cache the model and tokenizer before running offline. The repository excludes weights, datasets and fitted parameter files.
 
 ```text
 $KVH_DATA/
   4096/test-00000-of-00001.parquet
   8192/test-00000-of-00001.parquet
   16384/test-00000-of-00001.parquet
-  lb/items.jsonl                     # optional public LongBench subset
+  wikitext-2-raw-v1/train-00000-of-00001.parquet   # research codecs
+  lb/items.jsonl                                  # optional LongBench subset
 ```
 
-Use the same immutable model commit for both runs. Replace MODEL_REV with the agreed commit, not a literal placeholder.
-Download/cache the model before entering an offline allocation. Smoke first on the same items; then repeat on the full dev
-split (default 78 items), and reserve the disjoint test split for confirmation.
+## Paired smoke test
+
+From the repository root, set `KVH_DATA` to the data directory and `HF_HOME` to your model cache. Activate the GPU environment. The historical [v5 codec](solutions/v5.py) provides a quick check without an extra PCA file.
 
 ```bash
-MODEL_REV='REPLACE_WITH_AGREED_QWEN3_8B_COMMIT'
-"$KVH_PYTHON" harness.py solutions/identity.py --revision "$MODEL_REV" --lengths 4096 --per-task 1 --out results/base-smoke.jsonl
-"$KVH_PYTHON" harness.py solutions/v5.py --revision "$MODEL_REV" --lengths 4096 --per-task 1 --baseline results/base-smoke.jsonl --out results/v5-smoke.jsonl
-"$KVH_PYTHON" tools/compare.py results/base-smoke.jsonl results/v5-smoke.jsonl
+cd kvhack
+export KVH_AGNOSTIC=1 KVH_MASKMODE=normal
+unset KVH_SDPA
+MODEL_REV=b968826d9c46dd6066d109eabc6255188de91218
+mkdir -p results
+run_dir=$(mktemp -d results/smoke.XXXXXX)
+python harness.py solutions/identity.py --revision "$MODEL_REV" --lengths 4096 --per-task 1 --out "$run_dir/base.jsonl"
+python harness.py solutions/v5.py --revision "$MODEL_REV" --lengths 4096 --per-task 1 --baseline "$run_dir/base.jsonl" --out "$run_dir/v5.jsonl"
+python tools/compare.py "$run_dir/base.jsonl" "$run_dir/v5.jsonl"
 ```
 
-Use a unique output name per run. Save candidate commit/config, model/dataset revision, dependency versions, GPU,
-item count, ratio, performance and worst latency in the experiment issue ([SHARING.md](SHARING.md)); do not commit raw data or output logs.
-`tools/run.sh` uses the script's repo directory (override with `KVH_ROOT`), `KVH_PYTHON` or `venv/bin/python`,
-and defaults to offline model access. `tools/bg.sh` only runs inside an existing approved allocation; it does not
-authorize new GPU jobs. No real GPU or official 5090 validation has been performed for this setup change.
+For C7, set `KVH_PCA_ASSETS` to the [C4 basis](notes/final-method.md#assets-and-verification) and use `solutions/v17_pca_allpos.py` in a fresh run. Keep model, protocol and example order fixed. The [comparison tool](tools/compare.py) checks item identities and rejects incomplete comparisons by default. Use `--partial` only for diagnostics.
+
+Run CPU contract tests from the repository root with `python -m unittest discover -s kvhack/tests`. For team experiments, follow the [GPU workflow](../.agents/skills/nano4/SKILL.md) and keep logs and raw data outside Git.

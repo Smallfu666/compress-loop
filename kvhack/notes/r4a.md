@@ -56,7 +56,7 @@ Bringing every unit to the median coverage is *more* expensive than the fixed ke
 concave: oracle per-item keep mean **.143 vs .120 fixed (+19 % keep)** on span 512, max .30. To do the same with a
 fixed keep you would need .30 (2.50× of .12) — so adaptivity buys **2.50/1.19 = 2.1× ratio** *relative to the fixed
 keep that achieves the same floor*. That is issue #22's 1.9× reproduced at a different granularity, and it is a
-consistency check, not support: the premise "多數 item 只要 .05，少數 .25，平均 .10 就守住 P95" is false on this
+consistency check. The premise "most items need .05, a few need .25, and a .10 average preserves P95" fails on this
 proxy — the mean goes **up**, never down.
 
 ## 4. Where the variance actually is: (layer, head), not the item

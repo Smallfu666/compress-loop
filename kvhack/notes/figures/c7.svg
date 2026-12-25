@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 274" width="960" height="274" role="img" aria-labelledby="title desc">
-  <title id="title">C7 全位置 PCA 的封包流程</title>
-  <desc id="desc">每個 token 的 BF16 快取為 144 KiB。分成兩組 18 層，每組 K 和 V 各從 18,432 維降至 1,280 和 1,024 維。首位以外每個位置共有 4,608 個係數。依官方倍率估算，封包平均每個位置約 1.20 KiB。</desc>
+  <title id="title">C7 projects every position across layers</title>
+  <desc id="desc">Each of two 18-layer blocks maps 18,432 input coordinates to 1,280 key and 1,024 value components. After quantization and rANS coding, the official ratio implies about 1.20 KiB per token, down from 144 KiB.</desc>
   <defs>
     <pattern id="keys" width="10" height="40" patternUnits="userSpaceOnUse">
       <rect width="7" height="40" fill="#53dbc5"/>
@@ -18,11 +18,11 @@
     </linearGradient>
   </defs>
   <rect width="960" height="274" rx="14" fill="#101c30"/>
-  <g font-family="Arial, 'PingFang TC', 'Microsoft JhengHei', sans-serif" fill="#f5f8ff">
+  <g font-family="Arial, Helvetica, sans-serif" fill="#f5f8ff">
     <g font-size="20" font-weight="600">
-      <text x="34" y="44"><tspan fill="#88a4c4">01</tspan><tspan x="73">每組 18 層</tspan></text>
-      <text x="369" y="44"><tspan fill="#88a4c4">02</tspan><tspan x="408">跨層 PCA</tspan></text>
-      <text x="696" y="44"><tspan fill="#88a4c4">03</tspan><tspan x="735">量化與 rANS 編碼</tspan></text>
+      <text x="34" y="44"><tspan fill="#88a4c4">01</tspan><tspan x="73">Two 18-layer blocks</tspan></text>
+      <text x="369" y="44"><tspan fill="#88a4c4">02</tspan><tspan x="408">Cross-layer PCA</tspan></text>
+      <text x="696" y="44"><tspan fill="#88a4c4">03</tspan><tspan x="735">Quantize and code</tspan></text>
     </g>
     <path d="M34 63H926 M34 206H926" stroke="#35465f"/>
     <path d="M257 84H371L463 98V110L371 124H257Z" fill="url(#k)"/>
@@ -48,9 +48,9 @@
     <path d="M757 113V155M767 113V155M775 113V155M800 113V155M818 113V155M826 113V155M850 113V155M861 113V155M879 113V155M902 113V155" stroke="#8eedd9" stroke-width="4"/>
     <path d="M787 113V155M810 113V155M838 113V155M870 113V155M891 113V155" stroke="#b5abff" stroke-width="8"/>
     <g font-size="22" font-weight="600">
-      <text x="34" y="247">144 KiB <tspan fill="#b3c4dd" font-size="17">／token</tspan></text>
-      <text x="369" y="247">4,608 <tspan fill="#b3c4dd" font-size="17">個係數（兩組合計）</tspan></text>
-      <text x="696" y="247" fill="#8eedd9">≈ 1.20 KiB <tspan fill="#b3c4dd" font-size="17">／token</tspan></text>
+      <text x="34" y="247">144 KiB <tspan fill="#b3c4dd" font-size="17">/ token</tspan></text>
+      <text x="369" y="247">4,608 <tspan fill="#b3c4dd" font-size="17">coefficients in total</tspan></text>
+      <text x="696" y="247" fill="#8eedd9">≈ 1.20 KiB <tspan fill="#b3c4dd" font-size="17">/ token</tspan></text>
     </g>
   </g>
 </svg>

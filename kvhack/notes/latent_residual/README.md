@@ -1,24 +1,28 @@
-# 同一個 token 在不同位置的 KV 差異
+# How KV changes across occurrences of the same token
 
-## 公開配對結果
+## Matched results on public data
 
-[實驗 #257](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872883435) 的 `p82tree` 保留全部位置。它把同一 token 的不同上下文做配對差分，用已量化的 K 預測 V，再針對實際解碼後的 KV 補殘差。全部題目用同一設定，壓縮時尚未輸入問題。
+In [experiment #257](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872883435), `p82tree` kept every position. It paired occurrences of the same token in different contexts, encoded their differences, predicted V from quantized K and corrected the residual error in the decoded KV. We used the same settings for every item and compressed the context before supplying the question.
 
-| 名義長度 | 題數 | 候選 / 原始分數 | P | 封包倍率 |
+| Nominal length | Items | Candidate / uncompressed score | P | Packet ratio |
 |---|---:|---:|---:|---:|
 | 4K | 13 | 11.9 / 12 | 99.17 | 319.31× |
 | 8K | 13 | 12.9 / 13 | 99.23 | 308.05× |
 | 16K | 13 | 11 / 11 | 100.00 | 304.36× |
-| **全部** | **39** | **35.8 / 36** | **99.44** | **307.31×** |
-| 其中實際長度 4,096–16,384 | 24 | 22.8 / 23 | 99.13 | 306.49× |
+| **All** | **39** | **35.8 / 36** | **99.44** | **307.31×** |
+| Subset with actual length 4,096–16,384 | 24 | 22.8 / 23 | 99.13 | 306.49× |
 
-整批原始 BF16 快取 55,442,276,352 bytes，完整序列化封包 180,410,372 bytes。按賽規不計固定參數。若另計一次 86,716,109 bytes 的固定檔，整批為 207.55×。這次在 H100 80GB 測得最慢單題 8.827 秒。
+The original BF16 caches totaled 55,442,276,352 bytes and the complete serialized packets totaled 180,410,372 bytes. Contest rules exclude fixed parameters. Counting the 86,716,109-byte asset once gives 207.55× for the batch. The slowest item took 8.827 seconds on an H100 80GB.
 
-同題的團隊 P82 原版得 32.8 / 36。改用單一 token 分組有 4 勝、34 平、1 負，合計多 3 分，多傳 2,279,166 bytes。[另一組 13 題開發集](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872701786) 只得 12 / 13，P92.31、320.16×。兩組都是用過的公開題目。未做隱藏測試或正式送件。
+The team’s original P82 scored 32.8 / 36 on the same items. Grouping by a single token yielded 4 wins, 34 ties and 1 loss, gaining 3 points at a cost of 2,279,166 extra bytes.
 
-### 重現通過門檻的設定
+![Public scores and packet ratios for P82, p82pair and p82tree on 39 matched pairs](../figures/p82.svg)
 
-使用[實測程式版本](https://github.com/Smallfu666/compress-loop/tree/9f595ae936a1508a9a2bcfca744211c8540783e4)、[模型及資料版本](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872703651)與團隊 [P82 309× 原始檔案組](https://github.com/Smallfu666/compress-loop/issues/224)。另備同一目錄下的 `compress.py` 和 `assets.pt`，[驅動程式](conditional.py) 會檢查兩個檔案的 SHA-256。這兩份檔案未納入 Git 版控。設定 `AR_MODEL`、`KVH_DATA`、`AR_P82` 後從 repo 根目錄執行。
+On a [separate 13-item development set](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872701786), `p82tree` scored only 12 / 13 (P92.31) at 320.16×. Both sets contained previously used public items. We ran no hidden tests and made no official submission.
+
+### Reproduce p82tree
+
+Use the [tested code revision](https://github.com/Smallfu666/compress-loop/tree/9f595ae936a1508a9a2bcfca744211c8540783e4), [model and data revisions](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872703651) and the team’s [original P82 309× files](https://github.com/Smallfu666/compress-loop/issues/224). Put `compress.py` and `assets.pt` in the same directory. Both files are outside Git. The [driver](conditional.py) checks their SHA-256 hashes. Set `AR_MODEL`, `KVH_DATA` and `AR_P82` (the directory containing both files), then run these commands from the repository root.
 
 ```sh
 export PYTHONPATH=kvhack KVH_AGNOSTIC=1 KVH_MASKMODE=normal HF_HUB_OFFLINE=1
@@ -29,73 +33,75 @@ python -u "$run" --arms p82pair,p82tree,p82 --lengths 4096,8192,16384 --skip 13
 env -u AR_MODEL -u KVH_DATA python "$run" --decode
 ```
 
-每題用不同的編碼、解碼實例。額外的獨立程序會重播第一個設定的 4,096 位置合成封包，須與 `diagnostic.expected` 相符。完整比較重播的是 `p82pair`。同版開發集把 `p82tree` 排第一，獨立解碼摘要也吻合。要單獨重現後者，改用新目錄及 `--arms p82tree,p82pair,p82 --lengths 4096 --skip 8`。
+Each item uses separate encoder and decoder instances. A separate process replays a synthetic 4,096-position packet for the first configuration. Compare its printed SHA-256 digest with the `expected` field in the first process's `diagnostic` record. The full comparison above replayed `p82pair`. The development run at the same revision put `p82tree` first and its independent decode hash also matched. To repeat that check, use a fresh output directory and `--arms p82tree,p82pair,p82 --lengths 4096 --skip 8`.
 
-## 早期字典實驗
+## Early dictionary experiments
 
-[實驗 #247 與逐輪結果](https://github.com/Smallfu666/compress-loop/issues/247) · [壓縮程式](../../solutions/latent_residual.py)
+[Experiment #247 and results by round](https://github.com/Smallfu666/compress-loop/issues/247) · [Compressor](../../solutions/latent_residual.py)
 
-沿用 v17 的兩個跨層區塊，對移除 RoPE 的 K 和原始 V 各自作標準化與 PCA 投影。第一個 token 精確保存 BF16。其餘位置依本次前綴的 token ID 分組，將各組平均向量以步長 2.45 量化成字典。每個位置傳組索引，單次出現的 token 也有自己的字典列。解碼時不需要原文、模型或問題。
+Using the two cross-layer blocks from v17, we standardized and projected K after removing RoPE and V in its original form, applying PCA separately to each. We preserved the first token exactly in BF16. For the remaining positions, we grouped token IDs within the current prefix and quantized each group’s mean vector at step 2.45 to form a dictionary. Each position carries a group index. Even a token that occurs once gets its own row. Decoding requires no source text, model or question.
 
-同一 token 的各次出現有不同上下文。實驗比較只傳字典與另傳每次出現的殘差。殘差是原始投影減去**量化後還原的字典列**。兩個整數矩陣分開用 rANS 編碼，鄰近八維共用一張頻率表。索引、頻率表、精度標記、首位與所有殘差都算進封包大小。沒有丟棄位置。
+Different occurrences of a token have different contexts. We compared sending the dictionary alone with also sending a residual for each occurrence. The residual is the original projection minus the **reconstructed quantized dictionary row**. We encoded the two integer matrices separately with rANS, sharing a frequency table across each block of eight adjacent dimensions. Packet sizes include indices, frequency tables, precision flags, the first position and all residuals. We kept every position.
 
-## 配對殘差
+## Paired residuals
 
-[#249](https://github.com/Smallfu666/compress-loop/issues/249) 在同一 ID 內按前面最多七個 token 由近到遠排序。兩個大小分別為 p、q 的子群，將其向量 x、y 變成 (ax + by, bx − ay)，其中 a = √(p/(p+q))，b = √(q/(p+q))。單獨剩下的子群直接移到下一層。每組 m 個位置最後只存一列總和除以 √m，以及 m−1 列差分。根的量化步長仍是 2.45，差分可以分別設定 K 和 V 步長。解碼按相反層序做同一變換。封包連同排列和各組大小一起計費。
+[#249](https://github.com/Smallfu666/compress-loop/issues/249) sorted occurrences of each token ID by up to seven preceding tokens, nearest first. For subgroups of sizes p and q, the transform maps vectors x and y to (ax + by, bx − ay), where a = √(p/(p+q)) and b = √(q/(p+q)). An unpaired subgroup advances unchanged. Each group of m positions ends up with one root row equal to the sum divided by √m and m−1 difference rows. The root step stays at 2.45. K and V can use separate steps for the differences. Decoding applies the same transform in reverse level order. The packet size includes the permutation and group sizes.
 
-## [依位置分配精度](https://github.com/Smallfu666/compress-loop/issues/251)
+## [Precision by position](https://github.com/Smallfu666/compress-loop/issues/251)
 
-加權模式先用前綴 KVzap 分數跨層、跨頭取最大值，選出指定比例的位置，加上首位之後的四個位置。這些位置的向量乘上 s = 粗步長 / 2.45，其他位置取 s = 1。配對時計算的 p、q 改為子群的 s² 總和。群組的根變成 Σ(s²x) / √Σs²。相同向量的差分仍是零。根與差分都用粗步長，還原時在逆變換後除回每列的 s。每個位置的優先標記也計入大小。當比例為零，全部位置使用同一粗步長。
+Weighted mode takes the maximum prefix KVzap score across layers and heads for each position. It selects the requested top fraction and adds the four positions after the first. Selected vectors get a scale factor s = coarse step / 2.45. Other vectors use s = 1. When pairing, p and q become the sums of s² within each subgroup. The root becomes Σ(s²x) / √Σs². Identical vectors still give zero differences. Both roots and differences use the coarse step. After the inverse transform, the decoder divides each row by its s. Packet sizes include each position’s priority flag. With a priority fraction of zero, all positions use the same coarse step.
 
-另設 `fp32` 對照，只傳未量化的原始 PCA 投影係數和首位。它可以檢查固定投影本身對生成的影響，生成分數仍可能因量化而升高。
+The `fp32` control sends only the original unquantized PCA coefficients and the first position. It isolates the effect of the fixed projection on generation. Quantization can still raise the generation score.
 
-## [依前綴查詢方向修正投影](https://github.com/Smallfu666/compress-loop/issues/253)
+## [Adjusting the projection with prefix queries](https://github.com/Smallfu666/compress-loop/issues/253)
 
-只在編碼端調整 K。對每個 KV 頭，把前綴末端最多 64 個位置的四個查詢頭，依 RoPE 旋轉的兩個座標合併計算平均平方值。成對同權使量測不受該對的旋轉角度影響。乘回標準化尺度的平方，再縮放至指定的平均權重，得到對角矩陣 W。此時尚未輸入使用者問題。
+Only the encoder adjusts K. For each KV head, it takes the four query heads over the last 64 prefix positions or fewer and computes a joint mean square for the two coordinates in each RoPE pair. Equal weights within a pair make the measurement independent of its rotation angle. Multiplying by the squared standardization scales and rescaling to the requested mean weight gives a diagonal matrix W. The user’s question is still unavailable at this point.
 
-標準化後一列為 x，固定基底為 U，原始投影 z = xU。以 d 修正係數，使 ‖d‖² + ‖(x − (z+d)Uᵀ)√W‖² 最小。令 G = UᵀWU，則 d(I+G) = x(WU − UG)。每個區塊解一次線性系統，與原投影合成同一矩陣。這會改變要量化的係數，實際封包長度也可能改變。解碼端仍只套用原有的 U。
+For a standardized row x and fixed basis U, the original projection is z = xU. Choose a correction d to minimize ‖d‖² + ‖(x − (z+d)Uᵀ)√W‖². With G = UᵀWU, the solution satisfies d(I+G) = x(WU − UG). We solve one linear system per block and combine the correction and original projection into one matrix. This changes the coefficients to quantize and can change the packet length. The decoder still applies only the original U.
 
-在 h 或 w 的三欄後附加正數作為平均權重，例如 `5.5:1:h:1`。省略第四欄就保留原投影。檢查包含旋轉座標對調、零權重與最佳解梯度。這個近似量測沒有包含不同座標間的共變異，也無法保證符合未來問題的查詢方向。
+Append a positive mean weight to the three fields of an `h` or `w` configuration, as in `5.5:1:h:1`. Omitting the fourth field preserves the original projection. Checks cover swapping paired coordinates, zero weight and the gradient at the optimum. This approximation ignores covariance between coordinates and may miss the query directions of future questions.
 
-## [殘差的熵編碼與碼率](https://github.com/Smallfu666/compress-loop/issues/255)
+## [Residual entropy coding and rate control](https://github.com/Smallfu666/compress-loop/issues/255)
 
-把加權變換後的每一列依平均絕對值排序，補零至四的倍數，分成四等份。每份各為相鄰的八個係數估計一張 rANS 表。四份合在同一條串流裡，封包另存排列，解碼時把列放回原位。固定步長 6.3 可直接與同樣優先比例的 w 模式比較，兩者的量化係數應相同。
+Sort the weighted transform rows by mean absolute value, pad with zero rows to a multiple of four and split into four equal groups. Within each group, estimate one rANS table per eight adjacent coefficients. Encode all four groups in a single stream and store the permutation in the packet so the decoder can restore row order. At a fixed step of 6.3, the quantized coefficients should match those of `w` mode with the same priority fraction.
 
-若指定每個 token 的位元組預算，從四等份的對應列等距取樣，每份至多 384 列。用樣本頻數估計每張表的熵，超過 ±127 的值共用一個符號，每次另計 16 bits。將總位元數除以四組的樣本總列數和 8，估算每列的位元組數。搜尋前為首位及封包預留 125,000 bytes，再為每個位置預留 22 bytes。用七次二分搜尋在 3 到 9 之間選擇步長，維持保護列和其餘位置的相對倍率 6.3 / 2.45。預算只用來選步長，測量一律使用完整的序列化長度。
+For a per-token byte budget, sample corresponding evenly spaced rows from the four groups, up to 384 rows per group. Estimate each table’s entropy from sample frequencies. Values outside ±127 share one symbol and cost an extra 16 bits each. Divide the total bits by the total sampled rows across all four groups and by 8 to estimate bytes per row.
 
-## [K 預測 V 與獨立殘差](https://github.com/Smallfu666/compress-loop/issues/257)
+Before searching, reserve 125,000 bytes for the first position and packet overhead, plus 22 bytes per position. Use seven binary search steps between 3 and 9 to choose the quantization step, keeping the relative precision factor at 6.3 / 2.45 for protected rows versus other positions. The budget only guides step selection. All reported sizes use the full serialized length.
 
-這組研究使用團隊的 [P82 309× 凍結版](https://github.com/Smallfu666/compress-loop/issues/202)。程式與參數另行提供，執行前會比對兩個 SHA-256。原版先量化 K，用解碼可見的 K 預測 V，另傳相對於重建快取的校正。此處保留該步驟，改變量化前 K 和 V 的座標。
+## [Predicting V from K with a separate residual](https://github.com/Smallfu666/compress-loop/issues/257)
 
-`p82tree` 按當前 token 分組，`p82pair` 按當前和上一個 token 分組。組內依相同規則做配對差分。K、V 左乘相同的正交變換，與 K 到 V 的右乘線性映射可以交換。整數預測和還原都在變換後的座標執行。解開整數符號後先逆變換，再重建原位置 KV、計算及補入校正。排列和群組長度也要付費。既有整數預測器依賴相鄰列，變換可能降低它的效率。
+These experiments used the team’s [frozen P82 309× build](https://github.com/Smallfu666/compress-loop/issues/202). The code and parameters come separately, and the driver verifies both SHA-256 hashes before running. Original P82 quantizes K first, predicts V from the K available to the decoder and sends a separate correction relative to the reconstructed cache. We retained those steps and changed the coordinates of K and V before quantization.
 
-使用獨立目錄，設定 `AR_P82` 指向持有原始檔案的目錄，取消 `KVH_PCA_ASSETS`，並在下方流程中使用 `--arms p82tree,p82pair,p82`。獨立重播第一個設定的 4096 位置合成封包，另以 17 個不同位置檢查無配對時和原版逐位相同。其他實驗須取消 `AR_P82`。此驅動程式只供離線比較，並非可直接提交的單檔。
+`p82tree` groups positions by the current token. `p82pair` groups by the current and previous tokens. Both use the same pairing and differencing rule within each group. Left-multiplying K and V by the same orthogonal transform commutes with right-multiplication by the linear map from K to V. Integer prediction and reconstruction operate in the transformed coordinates. After decoding the integer symbols, we invert the transform, reconstruct KV at the original positions, then compute and apply the correction. Packet sizes include the permutation and group lengths. Transforming the rows can reduce the efficiency of the existing integer predictor because it relies on neighboring rows.
 
-## 同題比較
+Use a separate output directory, point `AR_P82` at the original files, unset `KVH_PCA_ASSETS` and use `--arms p82tree,p82pair,p82` in the procedure below. Independently replay the first configuration’s synthetic 4096-position packet. A separate test with 17 distinct positions checks bitwise agreement with the original when no pairs form. Unset `AR_P82` for other experiments. This offline comparison driver cannot serve as a standalone submission.
 
-13 題開發集的字典模式從無殘差的 P24.62 提高到有殘差的 P75.00，封包倍率由 632.45× 降至 303.24×。[字典結果](https://github.com/Smallfu666/compress-loop/issues/247#issuecomment-7871508387)與[配對差分結果](https://github.com/Smallfu666/compress-loop/issues/249#issuecomment-7871745221)都不能替代下列 39 題比較。這些是公開回歸測試，未送件。
+## Matched comparisons
 
-| 39 題設定 | 得分 / 36 | P | 封包倍率 | 含一次固定檔 | 實際長度子集 24 題 P |
+On the 13-item development set, adding residuals to the dictionary raised P from P24.62 to P75.00 and reduced the packet ratio from 632.45× to 303.24×. Neither the [dictionary results](https://github.com/Smallfu666/compress-loop/issues/247#issuecomment-7871508387) nor the [paired differences](https://github.com/Smallfu666/compress-loop/issues/249#issuecomment-7871745221) can replace the 39-item comparison below. These were public regression tests. We made no submission.
+
+| Configuration on 39 items | Score / 36 | P | Packet ratio | Ratio with asset counted once | P on 24 in-range items |
 |---|---:|---:|---:|---:|---:|
-| [字典 6](https://github.com/Smallfu666/compress-loop/issues/247#issuecomment-7871645670) | 25.6167 | 71.16 | 352.44× | 223.67× | 75.29 |
-| 字典 5.25 | 26.8167 | 74.49 | 302.81× | 202.60× | 79.20 |
-| [配對 5](https://github.com/Smallfu666/compress-loop/issues/249#issuecomment-7871890371) | 26.1167 | 72.55 | 301.02× | 201.80× | 79.20 |
-| 配對 5.5 | 27.8167 | 77.27 | 326.92× | 213.11× | 78.77 |
-| [加權 6.3、15%](https://github.com/Smallfu666/compress-loop/issues/251#issuecomment-7872192740) | 29.4167 | 81.71 | 337.00× | 217.35× | 84.86 |
-| 僅 PCA、FP32 | 32.6 | 90.56 | 8.00× | 7.89× | 90.00 |
-| [加權 6.3、15% 及查詢修正 0.25](https://github.com/Smallfu666/compress-loop/issues/253#issuecomment-7872414608) | 28.7667 | 79.91 | 335.73× | 216.82× | 82.03 |
-| [分組熵編碼 475、25%](https://github.com/Smallfu666/compress-loop/issues/255#issuecomment-7872634939) | 29.6000 | 82.22 | 323.83× | 211.80× | 86.09 |
-| 分組熵編碼 475、15% | 28.0167 | 77.82 | 326.23× | 212.82× | 79.20 |
+| [Dictionary 6](https://github.com/Smallfu666/compress-loop/issues/247#issuecomment-7871645670) | 25.6167 | 71.16 | 352.44× | 223.67× | 75.29 |
+| Dictionary 5.25 | 26.8167 | 74.49 | 302.81× | 202.60× | 79.20 |
+| [Paired 5](https://github.com/Smallfu666/compress-loop/issues/249#issuecomment-7871890371) | 26.1167 | 72.55 | 301.02× | 201.80× | 79.20 |
+| Paired 5.5 | 27.8167 | 77.27 | 326.92× | 213.11× | 78.77 |
+| [Weighted 6.3, 15%](https://github.com/Smallfu666/compress-loop/issues/251#issuecomment-7872192740) | 29.4167 | 81.71 | 337.00× | 217.35× | 84.86 |
+| PCA only, FP32 | 32.6 | 90.56 | 8.00× | 7.89× | 90.00 |
+| [Weighted 6.3, 15% with query correction 0.25](https://github.com/Smallfu666/compress-loop/issues/253#issuecomment-7872414608) | 28.7667 | 79.91 | 335.73× | 216.82× | 82.03 |
+| [Grouped entropy coding 475, 25%](https://github.com/Smallfu666/compress-loop/issues/255#issuecomment-7872634939) | 29.6000 | 82.22 | 323.83× | 211.80× | 86.09 |
+| Grouped entropy coding 475, 15% | 28.0167 | 77.82 | 326.23× | 212.82× | 79.20 |
 
-配對 5.5 跟字典 5.25 逐題比較有 4 勝、32 平、3 負，少傳 13,500,700 bytes。實際長度子集卻少得 0.10 分。兩組都未通過品質門檻。
+Against dictionary 5.25, paired 5.5 had 4 wins, 32 ties and 3 losses and saved 13,500,700 bytes. It scored 0.10 points lower on the in-range subset. Both missed the quality threshold.
 
-加權 6.3、15% 與配對 5.5 相比有 4 勝、33 平、2 負，少傳 5,076,572 bytes。未量化的 PCA 也沒有達到 P95，影響可能來自投影與重建。這個對照無法推論單一位置或單層對總分的貢獻。
+Against paired 5.5, weighted 6.3 at 15% had 4 wins, 33 ties and 2 losses and saved 5,076,572 bytes. Even unquantized PCA fell short of P95, possibly because of projection and reconstruction. This control cannot isolate the contribution of any position or layer to the total score.
 
-加入查詢修正 0.25 後有 3 勝、33 平、3 負，總分少 0.65，還多傳 625,088 bytes，故分組熵編碼實驗保留原投影。
+Adding query correction at 0.25 yielded 3 wins, 33 ties and 3 losses. It cost 0.65 points and 625,088 extra bytes, so the grouped entropy coding experiment retained the original projection.
 
-## 重現
+## Reproduction
 
-依 [#239 的固定版本與資料配置](../context_ar2/README.md#重現) 設定 `AR_MODEL`、`KVH_DATA`、`KVH_PCA_ASSETS`。每次使用新的 `AR_OUT` 目錄。下列三個數字依序為殘差量化步長、優先位置的精度倍數、是否傳輸殘差。倍數大於一時，按前綴隱藏狀態的預測分數挑出重複位置中最高的 20%，將其步長除以該倍數。所有題目共用同一規則。
+Set `AR_MODEL`, `KVH_DATA` and `KVH_PCA_ASSETS` using the [pinned revisions and data setup from #239](../context_ar2/README.md#reproduction). Use a fresh `AR_OUT` directory for every run. The three fields below specify the residual quantization step, priority precision multiplier and whether to send residuals. When the multiplier exceeds one, rank repeated positions by the score predicted from prefix hidden states and divide the step for the top 20% by that multiplier. The same rule applies to every item.
 
 ```sh
 export PYTHONPATH=kvhack KVH_AGNOSTIC=1 KVH_MASKMODE=normal HF_HUB_OFFLINE=1
@@ -106,12 +112,14 @@ python -u "$run" --arms 6:1:0,6:1:1,7:2.5:1,9:3.5:1 --lengths 4096 --skip 8
 env -u AR_MODEL -u KVH_DATA python "$run" --decode
 ```
 
-測試配對殘差時另設新的 `AR_OUT`，將 `--arms` 換成 `5:1:h,4:1.5:h,6:0.75:h,3.6:1:h`。格式為 K 步長、V 與 K 步長的比值、模式 h。
+For paired residuals, set a fresh `AR_OUT` and replace the `--arms` value with `5:1:h,4:1.5:h,6:0.75:h,3.6:1:h`. The fields are the K step, the V-to-K step ratio and mode `h`.
 
-加權模式使用粗步長、優先比例、模式 w。以新目錄執行 `--arms 6.3:0.15:w,7.2:0.22:w,6.3:0:w,fp32` 可同時比較兩種優先比例、同粗步長無優先位置及未量化投影。未選入的單次出現位置也會改用粗步長，沒有額外的差分可補回。
+Weighted mode takes the coarse step, priority fraction and mode `w`. In a fresh directory, run `--arms 6.3:0.15:w,7.2:0.22:w,6.3:0:w,fp32` to compare two priority fractions, the same coarse step without priority positions and the unquantized projection. Unselected singletons also use the coarse step and have no difference row to recover lost precision.
 
-查詢加權測試用新目錄執行 `--arms 6.3:0.15:w:0.25,6.3:0.15:w:1,6.3:0.15:w:4,5:1:h:1`。前三組的對照為 `6.3:0.15:w`，第四組的對照為 `5:1:h`。
+For query weighting, use a fresh directory and run `--arms 6.3:0.15:w:0.25,6.3:0.15:w:1,6.3:0.15:w:4,5:1:h:1`. Compare the first three configurations with `6.3:0.15:w` and the fourth with `5:1:h`.
 
-熵編碼測試使用 `--arms 0:0.15:a,475:0.15:a,475:0.25:a,475:0.05:a`。第一欄為每個 token 的位元組預算，0 表示固定步長。第二欄為優先比例，第三欄 a 表示以列的大小分組。
+For entropy coding, use `--arms 0:0.15:a,475:0.15:a,475:0.25:a,475:0.05:a`. The first field gives the byte budget per token, with 0 selecting a fixed step. The second gives the priority fraction. Mode `a` groups rows by magnitude.
 
-核對解碼程序印出的 SHA-256 和第一個程序的 `diagnostic.expected`。開發集用 13 題，完整比較用 `--lengths 4096,8192,16384 --skip 13`，兩者都是曾用過的公開 RULER 題。每輪重跑同題的原始模型。P 是兩邊總分之比乘 100，壓縮倍率用 BF16 原始位元組總和除以實測序列化位元組總和。另列實際前綴在 4,096–16,384 之間的子集，以及整批計入一次固定參數的倍率。目標是兩組 P 均大於 95，快取倍率至少 300×。
+Check the decoder’s SHA-256 against `diagnostic.expected` from the first process. The development set has 13 items. For the full comparison, use `--lengths 4096,8192,16384 --skip 13`. Both sets use previously evaluated public RULER items. Rerun the uncompressed model on the same items each round.
+
+P is 100 times the candidate’s total score divided by the uncompressed model’s total. The packet ratio is total raw BF16 bytes divided by total measured serialized bytes. Report the subset with actual prefix lengths of 4,096–16,384 separately, along with the full-batch ratio counting the fixed parameters once. The targets are P above 95 on both sets and a cache compression ratio of at least 300×.

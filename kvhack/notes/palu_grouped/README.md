@@ -1,24 +1,24 @@
-# 四頭分組的 KV 低秩壓縮
+# Low-rank KV compression in groups of four heads
 
-[實驗進度與結果 #245](https://github.com/Smallfu666/compress-loop/issues/245) · [編解碼器](../../solutions/palu_grouped.py) · [評測](run.py)
+[Experiment and results #245](https://github.com/Smallfu666/compress-loop/issues/245) · [Codec](../../solutions/palu_grouped.py) · [Evaluation](run.py)
 
-[Palu](https://arxiv.org/abs/2407.21118) 分解模型的投影權重。這裡借用四頭分組和旋轉量化的做法，從 WikiText-2 的 KV 學習基底。每層分開處理移除 RoPE 的 K 和原始 V，按累積能量選秩，向上取到 32 的倍數。首位保留 BF16，其餘位置每 32 維一起旋轉、量化。解碼只需固定參數和封包。
+[Palu](https://arxiv.org/abs/2407.21118) factorizes model projection weights. We use its four-head grouping and rotation before quantization, learning bases from WikiText-2 KV. Each layer handles pre-RoPE K and unmodified V separately. We choose ranks by cumulative energy and round up to multiples of 32. We keep the first position in BF16 and rotate and quantize the rest in blocks of 32 dimensions. Decoding needs only the fixed assets and packet.
 
-沿用[原評測程式](../../harness.py)，只壓縮聊天前綴和上下文，再輸入問題並貪婪解碼。公開 RULER 的 4K、8K、16K 各取 13 個任務各 1 題（種子 `kvh`、skip 13），每題重跑完整模型。這批題目在先前研究已使用過。
+The [original harness](../../harness.py) compresses only the chat prefix and context, then adds the question and decodes greedily. For each public RULER length (4K, 8K, 16K), we took 1 item from each of 13 tasks (seed `kvh`, skip 13) and reran the full model on each item. Earlier studies used these items.
 
-分別統計全部 39 題和實際前綴長度介於 4,096 至 16,384（含兩端）的題目，保留完整模型零分題。P ＝ 100 × 候選總分 ÷ 完整模型總分。倍率 ＝ 原始 BF16 KV 總位元組 ÷ `torch.save` 封包總位元組。目標是兩組未四捨五入的 P 都大於 95、封包小於原始 KV、固定參數不超過 100 MiB，且獨立解碼一致。
+We report all 39 items and the subset with actual prefix lengths of 4,096 to 16,384 tokens inclusive. Both include items where the full model scored zero. P = 100 × total candidate score / total full-model score. The ratio divides total raw BF16 KV bytes by total `torch.save` packet bytes. Targets were unrounded P above 95 on both sets, packets smaller than raw KV, fixed assets at most 100 MiB and identical independent decoding.
 
-## 重現
+## Reproduction
 
-沿用 [#239 的 GPU 環境與資料目錄](../context_ar2/README.md#重現)，無須下載 v17 固定參數。PyTorch 種子為 245。WikiText-2 訓練集開頭 8 段各 2,048 個 token，前 7 段扣除首位後擬合，最後一段的 2,047 列加上合成首位供獨立解碼檢查。
+Use [#239's GPU environment and data layout](../context_ar2/README.md#reproduction). Skip the v17 assets. With PyTorch seed 245, take the first 8 blocks of 2,048 tokens from WikiText-2 training data. Fit on the first 7 after dropping each first position. For independent decoding, use the final block's 2,047 remaining rows with a synthetic first position.
 
-| 公開來源 | 固定版本 |
+| Public source | Pinned revision |
 |---|---|
 | Qwen/Qwen3-8B | `b968826d9c46dd6066d109eabc6255188de91218` |
 | simonjegou/ruler | `24adceac8a0e6532936e8d721cd9e9084d2e4686` |
 | Salesforce/wikitext | `b08601e04326c79dfdd32d625aee71d232d685c3` |
 
-從儲存庫根目錄執行，每輪指定新的 `AR_OUT`。
+Run from the repository root with a fresh `AR_OUT` for each run.
 
 ```sh
 export AR_MODEL="$PWD/../model" KVH_DATA="$PWD/../data" AR_OUT="$PWD/../palu245"
@@ -29,4 +29,4 @@ python -u "$run" --bits 4 --energy 0.999
 env -u AR_MODEL -u KVH_DATA python "$run" --decode --bits 4
 ```
 
-主評測應有 78 筆 `item` 和最後的 `complete`。第二個程序從 `AR_OUT` 讀取 `assets.pt`，將 `wire.pt` 載入 CPU 後解碼。核對全部重建 BF16 KV 的 SHA-256 是否與第一個程序 `diagnostic` 的 `expected` 相同。
+Expect 78 `item` records and a final `complete`. The second process reads `assets.pt` from `AR_OUT` and loads `wire.pt` onto the CPU before decoding. Check the SHA-256 of all reconstructed BF16 KV against `expected` in the first process's `diagnostic` record.
