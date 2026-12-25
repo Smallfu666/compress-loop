@@ -5,7 +5,7 @@ import math
 import torch
 
 from notes.lag_pq import (channel, codec, distant, distill, joint, pairing, radial, rates, response, side, signs,
-                          subspace, support, value_key)
+                          subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
 
@@ -22,7 +22,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
-        "four_detail", "cue_fit", "key_swap")
+        "four_detail", "cue_fit", "key_swap", "ternary_v")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -284,7 +284,7 @@ def factory(parent, name, cap, model=None):
         four_detail = name == "four_detail"
         aligned_mode = name if name in pairing.ALIGNED else None
         if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                    "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap"):
+                    "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget):
@@ -364,6 +364,8 @@ def factory(parent, name, cap, model=None):
                 code = _fit(model, decoded, fit, kinds)
             if response._size((body, code)) > cap * n:
                 self.last_stats.update(over_budget=True)
+                if name == "ternary_v":
+                    return ternary.repair(kv, decoded, queries, (body, None), cap * n, self.last_stats)
                 return body, None
             trial = channel.apply(decoded, code, kinds, rotary)
             held = [(ids, read(kv, ids)) for _, ids in spans]
@@ -415,9 +417,11 @@ def factory(parent, name, cap, model=None):
                     code = proposal
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
-            if name in ("support_k", "value_key"):
+            if name in ("support_k", "value_key", "ternary_v"):
                 packet = body, code if accept else None
                 current = channel.apply(decoded, packet[1], kinds)
+                if name == "ternary_v":
+                    return ternary.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name == "value_key":
                     return value_key.repair(self.frozen_ops, kv, current, queries, packet, cap * n, self.last_stats)
                 return support.repair(kv, current, queries, packet, cap * n, self.last_stats)
@@ -450,9 +454,11 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
-            if name in ("support_k", "value_key") and len(packet) == 3:
+            if name in ("support_k", "value_key", "ternary_v") and len(packet) == 3:
                 body, code, patch = packet
                 cache = channel.apply(super().decompress(body), code, kinds)
+                if name == "ternary_v":
+                    return ternary.apply(cache, patch)
                 if name == "value_key":
                     return value_key.apply(self.frozen_ops, cache, patch)
                 return support.apply(cache, patch)
