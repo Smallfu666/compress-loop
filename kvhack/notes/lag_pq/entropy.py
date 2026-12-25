@@ -193,9 +193,38 @@ def _encode(x, budget, levels, deadzone):
         delta = min(2.01 * peak, delta * max(1.06, paid / budget))
 
 
-def decode(packed, delta, rows, *, width=2048):
+def _rotate_v(x, mask):
+    a, b = x.reshape(len(x), 512, 2).unbind(-1)
+    rotated = torch.stack((a + b, a - b), -1) * math.sqrt(.5)
+    return torch.where(mask[:, None], rotated, x.reshape_as(rotated)).flatten(1)
+
+
+def pair_values(x, stats):
+    a, b = x.abs().reshape(len(x), 512, 2).unbind(-1)
+    high = torch.maximum(a, b).sum(0, dtype=torch.float64)
+    low = torch.minimum(a, b).sum(0, dtype=torch.float64)
+    # |a+b| + |a-b| = 2 max(|a|, |b|).
+    mask = low > (math.sqrt(2) - 1) * high
+    count = int(mask.sum())
+    stats.update(v_pairs=count, v_l1_before=float((high + low).sum()),
+                 v_l1_after=float(torch.where(mask, math.sqrt(2) * high, high + low).sum()))
+    if not count:
+        return x, None
+    return _rotate_v(x, mask), pack_bits(mask.byte(), 1).cpu()
+
+
+def decode(packed, delta, rows, *, width=2048, v_pair=False):
     if not isinstance(width, int) or width not in (1024, 2048) or not 1 <= rows <= 32767:
         raise ValueError("invalid stream dimensions")
+    mask = None
+    if v_pair and isinstance(delta, tuple):
+        if width != 1024 or len(delta) != 2 or "plane" in packed:
+            raise ValueError("invalid V pair stream")
+        delta, bits = delta
+        if (not isinstance(delta, float) or not isinstance(bits, torch.Tensor) or bits.device.type != "cpu"
+                or bits.dtype != torch.uint8 or bits.shape != (1, 64) or not bits.is_contiguous() or not bits.any()):
+            raise ValueError("invalid V pair mask")
+        mask = unpack_bits(bits.cuda(), 1, 512).bool()
     order = None
     if "bands" in packed:
         if isinstance(delta, tuple):
@@ -218,11 +247,45 @@ def decode(packed, delta, rows, *, width=2048):
         raise ValueError("nonfinite decoded coefficients")
     if order is not None:
         x = _unband(x, order)
+    if mask is not None:
+        x = _rotate_v(x, mask)
+        if not torch.isfinite(x).all():
+            raise ValueError("nonfinite V pair reconstruction")
     if "plane" in packed:
         if order is None:
             raise ValueError("key bit plane requires banded keys")
         return _apply_plane(x, delta, packed["plane"])
     return x
+
+
+def check_v_pair():
+    x = torch.zeros(5, 1024, device="cuda")
+    x[:4, :2] = x.new_tensor([[1, 1], [1, -1], [-1, 1], [-1, -1]])
+    x[:, 510:514] = x.new_tensor([3, 0, 2, -2])
+    x[-1, -2:] = -4.
+    stats = {}
+    y, bits = pair_values(x, stats)
+    assert stats["v_pairs"] == 3 and stats["v_l1_after"] < stats["v_l1_before"]
+    assert bits.shape == (1, 64) and bits[0, [0, 32, 63]].tolist() == [128, 128, 1]
+    assert torch.equal(x[:, 2:512], y[:, 2:512]) and not y[:, 512].any() and not y[:, -1].any()
+    mask = unpack_bits(bits.cuda(), 1, 512).bool()
+    torch.testing.assert_close(y.square().sum(1), x.square().sum(1))
+    torch.testing.assert_close(_rotate_v(y, mask), x)
+    # Integer sign pairs have lower transformed L1 but worse unit-step distortion.
+    assert not torch.equal(_rotate_v(y.round(), mask)[:, :2], x[:, :2])
+    zero = torch.zeros_like(x)
+    assert pair_values(zero, {})[1] is None
+    for banded in (False, True):
+        packet, step, received = encode(y, 32768, banded=banded)
+        assert torch.equal(decode(packet, step, 5, width=1024, v_pair=True), received)
+        assert torch.equal(decode(packet, (step, bits), 5, width=1024, v_pair=True), _rotate_v(received, mask))
+        for width, enabled, bad in ((2048, True, bits), (1024, False, bits), (1024, True, bits.float()),
+                                    (1024, True, bits.flatten()), (1024, True, bits * 0), (1024, True, None)):
+            try:
+                decode(packet, (step, bad), 5, width=width, v_pair=enabled)
+            except ValueError:
+                continue
+            raise AssertionError("accepted invalid V pair stream")
 
 
 def check_plane():

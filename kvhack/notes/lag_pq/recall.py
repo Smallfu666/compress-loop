@@ -22,7 +22,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
-        "four_detail", "cue_fit", "key_swap", "ternary_v")
+        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -278,13 +278,14 @@ def factory(parent, name, cap, model=None):
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
         deadzone_v = name == "deadzone_v"
+        v_pair = name == "v_pair"
         prefix_split = name == "prefix_split"
         key_swap = name == "key_swap"
         suffix_pair = name == "suffix_pair"
         four_detail = name == "four_detail"
         aligned_mode = name if name in pairing.ALIGNED else None
         if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                    "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v"):
+                    "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget):
@@ -307,6 +308,10 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(stats)
             else:
                 body = super().compress(kv, queries, info)
+            if name in ("aligned_pair", "v_pair"):
+                stream = io.BytesIO()
+                torch.save(body[0][3][4][1:], stream)
+                self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
             if name in ("aligned_pair", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap"):
                 buf = io.BytesIO()
                 torch.save(body, buf)

@@ -112,6 +112,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         far_kind = None
         key_plane = False
         deadzone_v = False
+        v_pair = False
         prefix_split = False
         key_swap = False
         suffix_pair = False
@@ -135,7 +136,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 flags = _priority(keys, self.information)
             (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
             if rate:
-                z = rates.decode(ids, scales, self.books, n - 1, weighted_values=self.far_kind == 1)
+                z = rates.decode(ids, scales, self.books, n - 1, weighted_values=self.far_kind == 1, v_pair=self.v_pair)
             elif fp32:
                 if ids.shape != (n - 1, 3072) or ids.dtype != torch.float32 or scales is not None:
                     raise ValueError("invalid FP32 control")
@@ -243,7 +244,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 if self.far_kind is not None:
                     gain = rates.far_weights(kv, queries, self.blocks, self.far_kind, self.last_stats)
                 data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
-                                            innovation=innovation, deadzone=self.deadzone_v,
+                                            innovation=innovation, deadzone=self.deadzone_v, v_pair=self.v_pair,
                                             prefix_split=self.prefix_split, key_swap=self.key_swap,
                                             key_gain=gain if self.far_kind == 0 and not self.key_plane else key_gain,
                                             plane_gain=gain if self.key_plane else None,
