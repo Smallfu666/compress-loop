@@ -2,7 +2,7 @@
 
 ds-N4b, 2026-12-13. CPU only, 2 threads, 0 GPU, **0 SU**, ~13 min of compute.
 Worktree `$HOME/compress-loop-worktrees/ds-latent` (branch `research/ds-latent`).
-Deliverable: `reports/n4b.json`（未併入此樹）。
+The original report, `reports/n4b.json`, is absent from this snapshot.
 
 ## Verdict: **DEAD**
 

@@ -1,4 +1,45 @@
-# 240 bytes per token pilot · [#262](https://github.com/Smallfu666/compress-loop/issues/262)
+# Context prediction and KV residuals
+
+[Overview](../../../README.md) · [Full results](../../../RESULTS.md#where-the-high-ratio-codec-lost-quality) · [Experiment log](https://github.com/Smallfu666/compress-loop/issues?q=is%3Aissue+label%3Aexperiment)
+
+## Research codec
+
+[Experiment #351](https://github.com/Smallfu666/compress-loop/issues/351#issuecomment-8024632287) measured **667.77× at P93.61** on 39 public RULER pairs. The same `aligned_pair` configuration scored P100 on the separate 13-pair development screen. The main loss was at 8K. The full comparison missed the research target of P >95.
+
+![The encoder predicts from token history and sends keys, value residuals, layout and corrections. The decoder restores the full cache from the packet and fixed assets before the model sees the question.](../figures/architecture.svg)
+
+1. [Predict the context](codec.py). Project two blocks of 18 layers. Estimate their coordinates from the current token class and the classes one, two, four and eight positions back. Save position zero [exactly](anchor.py).
+2. [Align residuals](pairing.py). Group equal token IDs, take pairwise sums and differences, then rotate the first-level differences of adjacent matching spans once. Both sides derive this extra rotation from the same permutation and group sizes.
+3. [Encode the packet](rates.py). Quantize keys first, predict values from reconstructed keys, then encode the remaining value error. Fit [side corrections](side.py) and [channel calibration](recall.py) within 244 serialized bytes per position. The encoder compares calibration steps on two sets of prefix excerpts before accepting one.
+4. [Decode independently](confirm.py). Reverse the transforms, restore position order and apply the transmitted corrections. A separate process checks sample cache hashes using just the packet and fixed parameters.
+
+### Reproduce the frozen comparison
+
+Use [the measured revision](https://github.com/Smallfu666/compress-loop/tree/c9448106cb130e68bea0a72b7d26b2b0a23c0851), the [pinned public data and model](../context_ar2/README.md#reproduction) and the [external P82 files](../latent_residual/README.md#reproduce-p82tree). Set `AR_MODEL`, `KVH_DATA` and `AR_P82` to their respective directories. The matching `params.pt` and `predictor.pt` must sit in the parent of `AR_P82`. These files are external and [the driver](confirm.py) checks their hashes. A source checkout alone cannot replay this result.
+
+Run from the repository root with exactly one CUDA GPU visible. Each phase uses a fresh output directory. The second process in each phase has no model or data path. The recorded environment used an H200, CUDA 12.6, PyTorch 2.12.1+cu126 and Transformers 5.12.1.
+
+```bash
+export PYTHONPATH=kvhack KVH_AGNOSTIC=1 KVH_MASKMODE=normal HF_HUB_OFFLINE=1
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+unset KVH_SDPA KVH_PCA_ASSETS
+run_dir=$(mktemp -d)
+for part in short long; do
+    export AR_OUT="$run_dir/$part"
+    python -u -m notes.lag_pq.confirm "$part" --arm aligned_pair
+    env -u AR_MODEL -u KVH_DATA python -u -m notes.lag_pq.confirm replay --arm aligned_pair
+done
+```
+
+The short run covers 4K and 8K, the long run 16K. For each length, the driver captures the first packet with accepted calibration and the first fallback when available. All five captured packets matched in [the frozen run](https://github.com/Smallfu666/compress-loop/issues/351#issuecomment-8024632287).
+
+### Later experiments
+
+[#399](https://github.com/Smallfu666/compress-loop/issues/399) used [two earlier value layers](depth_key.py) to predict key residuals. Its 646.96× and P90.38 on 13 pairs stopped it at development. [#401](https://github.com/Smallfu666/compress-loop/issues/401) explores how attention variance affects value corrections. See each issue for its own evaluation status.
+
+## Original 240-byte pilot · [#262](https://github.com/Smallfu666/compress-loop/issues/262)
+
+The sections below follow the earlier experiments in chronological order. Each section describes its own packet budget and controls.
 
 This offline extension to [#257](../latent_residual/README.md) uses the same frozen P82 pair. It has no access to the question during compression. Every position is retained. The first BF16 KV is exact.
 

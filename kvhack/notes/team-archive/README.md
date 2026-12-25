@@ -1,25 +1,25 @@
-# 全隊研究封存
+# Team research archive
 
-[refs.tsv](refs.tsv) 是 2026 年 12 月 19 日整理分支前的快照，記錄當時全部 156 個分支和 3 個標籤的完整 Git 物件 ID。原本的 `main` 為 [3f39d4c](https://github.com/Smallfu666/compress-loop/commit/3f39d4c0beeeeb2d3f33f803ea28085b23c07923)。
+[refs.tsv](refs.tsv) records the full Git object IDs of all 156 branches and 3 tags just before the branch cleanup on 19 December 2026. At the time, `main` pointed to [3f39d4c](https://github.com/Smallfu666/compress-loop/commit/3f39d4c0beeeeb2d3f33f803ea28085b23c07923).
 
-12 月 20 日研究結案。最後一輪的[實驗程式](https://github.com/Smallfu666/compress-loop/tree/9f595ae936a1508a9a2bcfca744211c8540783e4)與[配對結果](../latent_residual/README.md)已整合至 `main`。12 月 19 日的封存標籤保留原有指向。重現最後一輪需要 Git 以外的 P82 固定檔案。
+The [experiment code](https://github.com/Smallfu666/compress-loop/tree/9f595ae936a1508a9a2bcfca744211c8540783e4) and [matched results](../latent_residual/README.md) from the round completed on 20 December are on `main`. Research continued after that round. The 19 December archive tag still points to the same commit. Reproducing the 20 December results requires fixed P82 files stored outside Git.
 
-| 內容 | 入口 |
+| Topic | Reference |
 |---|---|
-| 正式比賽與交叉驗證 | [RESULTS.md](../../../RESULTS.md) |
-| 最終方法、量化和失敗紀錄 | [final-method.md](../final-method.md) |
-| 研究與壓縮比較 | [#224](https://github.com/Smallfu666/compress-loop/issues/224) |
-| 評測分組與計分差異 | [#232](https://github.com/Smallfu666/compress-loop/issues/232) |
-| 先前兩輪審查與整合範圍 | [#236](https://github.com/Smallfu666/compress-loop/pull/236) |
-| 賽後雙層預測實驗 | [#237](https://github.com/Smallfu666/compress-loop/issues/237) |
-| 共用 KV、逐層回授與四頭分組 | [#239](../context_ar2/README.md) · [#241](../closed_loop/README.md) · [#245](../palu_grouped/README.md) |
-| 上下文殘差與獨立解碼 | [#257](https://github.com/Smallfu666/compress-loop/issues/257) · [實驗紀錄](../latent_residual/README.md) |
+| Official contest results and cross-validation | [RESULTS.md](../../../RESULTS.md) |
+| Final method, quantization and failed experiments | [final-method.md](../final-method.md) |
+| Research and compression comparisons | [#224](https://github.com/Smallfu666/compress-loop/issues/224) |
+| Evaluation sets and scoring differences | [#232](https://github.com/Smallfu666/compress-loop/issues/232) |
+| Review and integration scope for the previous two rounds | [#236](https://github.com/Smallfu666/compress-loop/pull/236) |
+| Post-contest two-layer prediction | [#237](https://github.com/Smallfu666/compress-loop/issues/237) |
+| Shared KV, layer-by-layer feedback and four-head groups | [#239](../context_ar2/README.md) · [#241](../closed_loop/README.md) · [#245](../palu_grouped/README.md) |
+| Context residuals and independent decoding | [#257](https://github.com/Smallfu666/compress-loop/issues/257) · [Experiment notes](../latent_residual/README.md) |
 
-原有分支共可達 728 個提交。原先的 `main` 已包含其中 692 個。其餘 36 個由 `search/ds-lead` 與 `search/ds-r1b` 兩個端點帶入。封存合併只接上這兩條歷史，保留 #236 已審查的工作樹。舊候選、重複的送件目錄和研究工具可以從各自版本讀取。實驗外部權重、已刪除的本機暫存、叢集資料及未提交的檔案不在 Git 備份範圍內。
+The original branches reached 728 commits. The old `main` already included 692 of them. The tips of `search/ds-lead` and `search/ds-r1b` accounted for the remaining 36. The archive merge joined those two histories while preserving the working tree reviewed in #236. Earlier candidates, duplicate submission directories and research tools remain available at their respective revisions. The Git archive excludes external experiment weights, deleted local caches, cluster data and uncommitted files.
 
-## 查閱與還原
+## Inspect and restore branches
 
-在完整 clone 的根目錄執行。此例只讀取舊版本。將分支名稱改成表中任何一個分支即可。
+Run this read-only example from the root of a full clone. Substitute any branch name from the table.
 
 ```sh
 name=search/ds-r1b
@@ -27,7 +27,7 @@ oid=$(awk -F '\t' -v ref="refs/heads/$name" '$1 == ref {print $2}' kvhack/notes/
 test -n "$oid" && git show --stat "$oid"
 ```
 
-如需在本機繼續研究，可用 `git switch -c "restore/$name" "$oid"` 建立新分支。原始三個標籤保留，固定封存標籤為 `archive/team-2026-12-19`。以下檢查所有舊分支是否都可由封存標籤還原。
+To resume work locally, create a branch with `git switch -c "restore/$name" "$oid"`. The three original tags remain intact. To check whether every old branch is recoverable from the fixed archive tag `archive/team-2026-12-19`, run the following command.
 
 ```sh
 awk -F '\t' '$1 ~ /^refs\/heads\// {print $2}' kvhack/notes/team-archive/refs.tsv |

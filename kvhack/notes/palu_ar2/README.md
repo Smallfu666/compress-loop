@@ -1,36 +1,36 @@
-# 兩層預測與低秩殘差
+# Two-layer prediction with low-rank residuals
 
-[實驗 #237](https://github.com/Smallfu666/compress-loop/issues/237) · 賽後研究 · 不送交排行榜
+[Experiment #237](https://github.com/Smallfu666/compress-loop/issues/237) · Post-contest research · No leaderboard submission
 
-## 結論
+## Results
 
-**雙層預測達到快取倍率目標，未達品質門檻。** 26 題全數落在 451.59–510.67×，實際上下文長度 2,250–5,203 tokens。雙層版 P 22.84，距離 P 95 仍有 72.16 分。本次只做這個預先登記的實驗，團隊正式結果仍以 [#1434](../../../RESULTS.md) 為準。
+**Two-layer prediction met the compression target but missed the quality threshold.** Ratios ranged from 451.59× to 510.67× across 26 items with actual contexts of 2,250–5,203 tokens. P was 22.84, or 72.16 points short of 95. We ran only the preregistered experiment. The team's official result remains [#1434](../../../RESULTS.md).
 
-| 方法 | 26 題總分 | P | 快取倍率 | 加計一次固定參數 | 最慢單題秒數 |
+| Method | Total over 26 items | P | Cache ratio | Including assets once | Slowest item (s) |
 |---|---:|---:|---:|---:|---:|
-| 原始模型 | 25.9000 | 100.00 | 1.00× | 1.00× | 4.434 |
-| 直接 SVD | 4.8667 | 18.79 | 492.92× | 214.79× | 5.293 |
-| 單層預測 + 殘差 | 5.4167 | 20.91 | 492.92× | 154.26× | 5.317 |
-| 雙層預測 + 殘差 | 5.9167 | 22.84 | 492.92× | 154.26× | 5.112 |
+| Full model | 25.9000 | 100.00 | 1.00× | 1.00× | 4.434 |
+| Direct SVD | 4.8667 | 18.79 | 492.92× | 214.79× | 5.293 |
+| One-layer prediction + residual | 5.4167 | 20.91 | 492.92× | 154.26× | 5.317 |
+| Two-layer prediction + residual | 5.9167 | 22.84 | 492.92× | 154.26× | 5.112 |
 
-三種壓縮方法逐題的封包大小完全相同。原始總量 14,653,292,544 bytes，序列化後各為 29,727,690 bytes。固定參數各為 38,493,445、65,261,435、65,261,435 bytes。雙層版最慢的編碼加解碼為 0.049 秒。測量的是序列化容量，解碼時還原完整 KV，沒有量得同等倍率的推論顯存節省。
+All three codecs produced identical packet sizes per item. Each serialized 14,653,292,544 raw bytes into 29,727,690 bytes. Fixed assets took 38,493,445, 65,261,435 and 65,261,435 bytes, respectively. Two-layer encoding plus decoding took at most 0.049 seconds. These ratios measure serialized size. Decoding restores the full KV cache, so equivalent inference memory savings remain unproven.
 
-雙層相對單層為 3 勝、19 平、4 負，總分多 0.5，P 多 1.93。相對直接 SVD 為 3 勝、21 平、2 負，P 多 4.05。少數題目的分數變化影響了整體排序，這批樣本無法證明雙層有穩定優勢。
+Against one-layer prediction, two-layer prediction had 3 wins, 19 ties and 4 losses, gaining 0.5 in total score and 1.93 in P. Against direct SVD it had 3 wins, 21 ties and 2 losses, gaining 4.05 in P. A few items determined the ranking. This sample cannot establish a consistent advantage.
 
-### 診斷
+### Diagnostics
 
-| 方法 | K 加殘差前 → 後 | V 加殘差前 → 後 |
+| Method | K before → after residual | V before → after residual |
 |---|---:|---:|
-| 直接 SVD | 1.0000 → 0.3191 | 1.0000 → 0.5907 |
-| 單層 | 0.4049 → 0.3338 | 0.6985 → 0.6166 |
-| 雙層 | 0.4212 → 0.3289 | 0.7245 → 0.6046 |
+| Direct SVD | 1.0000 → 0.3191 | 1.0000 → 0.5907 |
+| One layer | 0.4049 → 0.3338 | 0.6985 → 0.6166 |
+| Two layers | 0.4212 → 0.3289 | 0.7245 → 0.6046 |
 
-上表只量 WikiText 留出段的第 3 至 36 層。誤差為標準化空間中的均方誤差除以原訊號均方值。「前」使用已還原的歷史層預測當前層，「後」再加當前層殘差。直接 SVD 的「前」使用零向量。雙層的殘差補回部分訊號，直接 SVD 的最終誤差反而最低。推測低維二位元表示損失了檢索需要的細節，現有實驗無法將損失歸因於特定步驟。
+We measured layers 3–36 on a held-out WikiText segment. Error is mean squared error divided by mean squared signal in standardized coordinates. Before adding the current residual, prediction uses reconstructed layers or a zero vector for direct SVD. Residuals recovered some signal for two-layer prediction, but direct SVD had the lowest final errors. The low-dimensional two-bit representation may lose retrieval details. We could not isolate the step responsible.
 
 <details>
-<summary>13 個任務各兩題的得分總和</summary>
+<summary>Scores summed over two items per task across 13 tasks</summary>
 
-| 任務 | 完整 | 直接 | 單層 | 雙層 |
+| Task | Full | Direct | One layer | Two layers |
 |---|---:|---:|---:|---:|
 | niah_single_1 | 2 | 2 | 1 | 2 |
 | niah_single_2 | 2 | 1 | 2 | 0 |
@@ -48,35 +48,35 @@
 
 </details>
 
-[實測紀錄](https://github.com/Smallfu666/compress-loop/issues/237#issuecomment-7847666313)使用提交 `ba3b004`。工作 535114 成功完成 104 次生成，耗時 315 秒，PyTorch 峰值配置 28.44 GiB。先前工作 535111 取消時仍在等待，未執行。原始評測程式和既有送件檔案未更動。
+[Run log](https://github.com/Smallfu666/compress-loop/issues/237#issuecomment-7847666313) at commit `ba3b004`. Job 535114 completed 104 generations in 315 seconds with peak PyTorch allocation of 28.44 GiB. Job 535111 was canceled in the queue and never ran. The original harness and submitted files were unchanged.
 
-## 研究問題
+## Research question
 
-在每個位置都保留、傳輸量完全相同的條件下，用前兩層重建值估計下一層，再加上壓縮過的殘差，能否同時達到 400–600×、P ≥ 95，並在同一批題目上超過直接 SVD 和單層預測？
+At equal packet sizes, can we keep every position, predict each layer from the previous two reconstructions and add compressed residuals to achieve 400–600× and P ≥ 95 while beating direct SVD and one-layer prediction on the same items?
 
-[Palu](https://arxiv.org/abs/2407.21118) 對模型的 K、V 投影權重做離線低秩分解。本實驗沿用離線降維與分組量化的想法，把 SVD 用在實際快取的預測殘差上。模型權重維持不變。這是一個可檢驗的設計，沒有第一名的程式或參數可供比對。
+[Palu](https://arxiv.org/abs/2407.21118) factorizes K and V projection weights offline. We adapted its offline dimensionality reduction and grouped quantization, applying SVD to prediction residuals from real caches. Model weights stayed fixed. The winning code and parameters were unavailable for comparison.
 
-## 編碼與解碼
+## Encoding and decoding
 
-1. 第 0 個 token 完整保留 BF16。其餘 K 先逆轉 RoPE，V 維持原座標。分開處理 K、V，依訓練資料的向量均值和每頭 RMS 正規化。
-2. 前兩層不預測。從第三層起，對每一層個別擬合降秩 ridge regression。直接 SVD 的預測為零，AR1 用前一層，AR2 串接前兩層。AR1 的預測秩 96，AR2 的預測秩 64，兩者參數量相同。因此差異同時包含歷史長度與預測秩的影響。
-3. 校準時以原始層算出殘差。將同一 token 的 36 層殘差橫向串接，做隨機化截斷 SVD。K 保留 640 維，V 保留 384 維。每組有 8 個 KV 頭。用完整重建映射正交化，再旋轉至校準係數的主軸。殘差基底採 int8，預測器為 FP16。
-4. 編碼端用實際量化後的解碼基底，對完整快取做最小平方投影。每個 token 分別儲存 K、V 的 FP16 尺度，以及 1,024 個二位元係數。解碼端依序計算 `x̂[l] = predictor(x̂[l−2], x̂[l−1]) + residual[l]`，最後還原均值、尺度和 K 的 RoPE。解碼器看不到原始快取、token ID 或問題。
-5. 原始快取每個 token 有 `36 × 2 × 8 × 128 × 2 = 147,456` bytes。有效負載為 `147,456 + 260 × (n−1)` bytes，另計序列化開銷。三個候選逐題比對實際 `torch.save` 長度，任一不符即中止。模型外的固定資產逐組計算，另列整批只傳一次資產的倍率。
+1. Keep token 0 in BF16. Undo RoPE on the remaining K and leave V in its original coordinates. Normalize K and V separately using training vector means and per-head RMS.
+2. Skip prediction for the first two layers. From the third onward, fit reduced-rank ridge regression per layer. Direct SVD predicts zero. AR1 uses the previous layer at rank 96. AR2 concatenates the previous two layers and uses rank 64. This matches parameter counts but varies both history length and rank.
+3. Compute calibration residuals from original layers. Concatenate each token's residuals across 36 layers and apply randomized truncated SVD. Keep 640 K and 384 V dimensions, with 8 KV heads per group. Orthogonalize using the full reconstruction map and rotate to the principal axes of calibration coefficients. Store residual bases in int8 and predictors in FP16.
+4. Project the full cache by least squares onto the actual quantized decoder basis. Store separate FP16 scales for K and V and 1,024 two-bit coefficients per token. Decode sequentially with `x̂[l] = predictor(x̂[l−2], x̂[l−1]) + residual[l]`, then restore means, scales and K's RoPE. The decoder has no access to the original cache, token IDs or question.
+5. Raw KV takes `36 × 2 × 8 × 128 × 2 = 147,456` bytes per token. Payload size is `147,456 + 260 × (n−1)` bytes plus serialization overhead. The run aborts if actual `torch.save` sizes differ across codecs for any item. We count fixed assets outside the model separately for each codec and report ratios including them once per batch.
 
-三條路徑都是線性低秩解碼再加固定偏移。引入預測器會改變選出的子空間，並未增加傳輸的自由度。即使預測誤差下降，也必須檢查配對的生成表現。
+All three decoders apply a low-rank linear map plus a fixed offset. Prediction changes the selected subspace while preserving the transmitted degrees of freedom. Lower prediction error still requires verification on paired generation results.
 
-## 重現
+## Reproduction
 
-使用 [run.py](run.py) 與 [palu_ar2.py](../../solutions/palu_ar2.py)。程式執行前準備以下公開快照，模型檔案放在 `AR_MODEL`，兩套資料在 `KVH_DATA` 下保留表內相對路徑。
+Use [run.py](run.py) and [palu_ar2.py](../../solutions/palu_ar2.py). Prepare these public snapshots with model files in `AR_MODEL` and both datasets under `KVH_DATA` at the relative paths shown.
 
-| 來源 | revision | 檔案或用途 |
+| Source | Revision | File or purpose |
 |---|---|---|
-| Qwen/Qwen3-8B | `b968826d9c46dd6066d109eabc6255188de91218` | BF16 模型及 tokenizer |
+| Qwen/Qwen3-8B | `b968826d9c46dd6066d109eabc6255188de91218` | BF16 model and tokenizer |
 | Salesforce/wikitext | `b08601e04326c79dfdd32d625aee71d232d685c3` | `wikitext-2-raw-v1/train-00000-of-00001.parquet` |
 | simonjegou/ruler | `24adceac8a0e6532936e8d721cd9e9084d2e4686` | `4096/test-00000-of-00001.parquet` |
 
-從 repo 根目錄執行。下例假設模型與資料分別放在工作目錄外的 `model`、`data`，`AR_OUT` 為尚未建立的輸出目錄。原實驗使用 H100 80 GB、PyTorch 2.12.1+cu126、Transformers 5.12.1、PyArrow 24.0.0。
+Run from the repository root with sibling `model` and `data` directories. The output directory `AR_OUT` must not exist yet. The original run used an H100 80 GB, PyTorch 2.12.1+cu126, Transformers 5.12.1 and PyArrow 24.0.0.
 
 ```sh
 export AR_MODEL="$PWD/../model" KVH_DATA="$PWD/../data" AR_OUT="$PWD/../outputs"
@@ -85,8 +85,8 @@ unset KVH_SDPA
 PYTHONPATH=kvhack python -u kvhack/notes/palu_ar2/run.py
 ```
 
-亂數種子 237。WikiText-2 訓練集前八段各 2,048 tokens，前七段擬合，第八段量測移除首 token、排除前兩層後的標準化誤差。檢查 K 的 RoPE 往返、二位元排列、長度 1 和 17、首 token 完整性、解碼器狀態及殘差相加。
+Use seed 237 and the first eight 2,048-token blocks of WikiText-2 training data. Fit on seven and measure standardized error on the eighth, excluding the first token and the first two layers. Checks cover K's RoPE round trip, two-bit packing order, lengths 1 and 17, first-token integrity, decoder state and residual addition.
 
-校準時一次分詞後切片，分詞器對整串發出長度提示。模型每次只接收 2,048 tokens。移除首 token 後，擬合與診斷分別使用 14,329 和 2,047 個位置。
+Tokenizing the calibration text before splitting it triggers a length warning for the whole sequence. The model sees only 2,048 tokens at a time. Excluding first tokens leaves 14,329 fitting positions and 2,047 diagnostic positions.
 
-生成使用原 [harness](../../harness.py)。公開 RULER 4K 共 13 個任務，`seed=kvh`、`skip=8`、每類 2 題。先壓縮上下文，再加入問題。P 為 100 乘候選分數總和除以同題完整模型總分，包含完整模型零分題。這批題目曾用於團隊研究，只能用來做公開小樣本比較，未覆蓋 8K、16K、長文或多輪對話。
+The original [harness](../../harness.py) used 2 items per task across 13 public RULER 4K tasks (`seed=kvh`, `skip=8`). It compressed context before adding the question. P = 100 × total candidate score / full-model total on the same items, including full-model zeros. The team had used this small public sample before. It covers neither 8K and 16K contexts nor long documents or multi-turn conversations.
