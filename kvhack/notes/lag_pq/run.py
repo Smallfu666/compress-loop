@@ -173,7 +173,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
             if name in ("ternary_v", "support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "key_swap",
-                        "v_pair", "shared_side", "gram_gain"):
+                        "v_pair", "shared_side", "gram_gain", "walsh_v"):
                 parent = "aligned_pair"
             event = "recall"
         elif name in affine.PROFILES:
@@ -235,13 +235,21 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                     record(event, arm=name, identical_layout=True, **encoder.last_stats)
             else:
                 assert not torch.equal(old_weights, weights) and encoder.last_stats["copy_changed"] > 0
-        elif name in ("deadzone_v", "v_pair"):
+        elif name in ("deadzone_v", "v_pair", "walsh_v"):
             (main, _), _ = torch.load(previous, weights_only=True)
             new = packet[0][0]
             torch.testing.assert_close(main[:3], new[:3], atol=0, rtol=0)
             torch.testing.assert_close(main[3][:3], new[3][:3], atol=0, rtol=0)
             torch.testing.assert_close(main[3][4][1:], new[3][4][1:], atol=0, rtol=0)
-            if name == "v_pair":
+            if name == "walsh_v":
+                torch.testing.assert_close(main[3][3], new[3][3], atol=0, rtol=0)
+                step, code = new[3][4][0]
+                assert main[3][4][0] == step and code.nbytes == encoder.last_stats["walsh_bytes"]
+                coarse = entropy.decode(main[3][3], step, len(ids) - 1, width=1024)
+                updated = entropy.decode(new[3][3], (step, code), len(ids) - 1, width=1024, walsh_v=True)
+                assert torch.equal(coarse[coarse != 0], updated[coarse != 0])
+                assert int((coarse != updated).view(-1, 512).any(1).sum()) == encoder.last_stats["walsh_blocks"] > 0
+            elif name == "v_pair":
                 assert encoder.last_stats["v_pairs"] > 0 and isinstance(new[3][4][0], tuple)
                 old_k, new_k = (entropy.decode(p[3][4][2], p[3][4][3], len(ids) - 1) for p in (main, new))
                 assert torch.equal(old_k, new_k)
@@ -354,7 +362,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                             "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "key_swap",
-                            "v_pair", "shared_side", "gram_gain") else
+                            "v_pair", "shared_side", "gram_gain", "walsh_v") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
         before = decoder.decompress(body if patched else (body, None))
@@ -509,6 +517,7 @@ def main():
     variant.add_argument("--deadzone-v", action="store_true")
     variant.add_argument("--shared-side", action="store_true")
     variant.add_argument("--v-pair", action="store_true")
+    variant.add_argument("--walsh-v", action="store_true")
     variant.add_argument("--suffix-pair", action="store_true")
     variant.add_argument("--copy-gradient", action="store_true")
     variant.add_argument("--joint-kl", action="store_true")
@@ -534,7 +543,7 @@ def main():
               or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-              or args.v_pair or args.shared_side or args.gram_gain)
+              or args.v_pair or args.shared_side or args.gram_gain or args.walsh_v)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -652,6 +661,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "shared_side")
     elif args.v_pair:
         profiles = ("band_repack", "aligned_pair", "v_pair")
+    elif args.walsh_v:
+        profiles = ("band_repack", "aligned_pair", "walsh_v")
     elif args.suffix_pair or args.prefix_split:
         profiles = ("band_repack", "aligned_pair", "prefix_split" if args.prefix_split else "suffix_pair")
     elif args.ternary_v:
@@ -783,7 +794,7 @@ def main():
                 if (args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
-                        or args.ternary_v or args.v_pair or args.shared_side or args.gram_gain):
+                        or args.ternary_v or args.v_pair or args.shared_side or args.gram_gain or args.walsh_v):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
@@ -837,6 +848,9 @@ def main():
                 if args.v_pair:
                     entropy.check_v_pair()
                     record("v_pair_checks", passed=True)
+                if args.walsh_v:
+                    entropy.check_walsh()
+                    record("walsh_v_checks", passed=True)
                 if args.value_key:
                     value_key.check(frozen)
                     record("value_key_checks", passed=True)
@@ -989,7 +1003,7 @@ def main():
             or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-            or args.v_pair or args.shared_side or args.gram_gain):
+            or args.v_pair or args.shared_side or args.gram_gain or args.walsh_v):
         del pairs["band_repack"]
     if args.separate:
         separation.check()

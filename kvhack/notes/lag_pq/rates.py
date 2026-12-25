@@ -311,7 +311,7 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
-           key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False, gram_gain=False):
+           key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False, gram_gain=False, walsh_v=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve = key_packet(
@@ -343,6 +343,10 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
             v = residual.flatten(1)
             restored = entropy.decode(symbols, (step, mask), len(v), width=1024, v_pair=True)
         before = (v - restored).square().mean()
+        if walsh_v:
+            code = entropy.walsh_values(v, restored, step, reserve - entropy.size(symbols), stats)
+            if code is not None:
+                restored = entropy.decode(symbols, (step, code), len(v), width=1024, walsh_v=True)
         if innovation == "centroid34":
             q = (v / step).round()
             fitted = float((q * v).sum() / q.square().sum().clamp_min(1))
@@ -358,21 +362,24 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
         if mask is not None:
             step = (step, mask)
             stats["v_paid"] += mask.nbytes
+        if walsh_v and code is not None:
+            step = step, code
+            stats["v_paid"] += code.nbytes
         return (symbols, (step, weights.cpu(), packet, delta)), groups
     refit = innovation in ("row_refit", "matched_refit")
     ids, scale, _ = pq._values(residual, books[2], refit=refit, stats=stats)
     return (ids.contiguous().cpu(), (scale.cpu(), weights.cpu(), packet, delta)), groups
 
 
-def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False):
+def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v=False):
     scale, weights, packet, delta = extra
     if (weights.shape != (3072 if weighted_values else 2048,) or weights.dtype != torch.float16
             or not ((weights >= 0.25) & (weights <= 4)).all()):
         raise ValueError("invalid entropy packet")
-    if (weighted_values or v_pair) and not isinstance(ids, dict):
+    if (weighted_values or v_pair or walsh_v) and not isinstance(ids, dict):
         raise ValueError("expected a V entropy stream")
     if isinstance(ids, dict):
-        v = entropy.decode(ids, scale, m, width=1024, v_pair=v_pair).view(m, 2, 512)
+        v = entropy.decode(ids, scale, m, width=1024, v_pair=v_pair, walsh_v=walsh_v).view(m, 2, 512)
         if weighted_values:
             weights, gain = weights.split((2048, 1024))
             v.div_(gain.cuda().view(2, 512))
