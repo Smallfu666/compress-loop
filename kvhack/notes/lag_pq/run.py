@@ -14,7 +14,7 @@ from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
 from notes.lag_pq import (affine, anchor, attention, channel, codec, distant, distill, entropy, feedback, joint, moments, neighbors,
                           pairing, pq, predictor, probe, projected, radial, rates, recall, repairs, reread, response, separation,
-                          mass, side, subspace, support, value, value_key)
+                          mass, side, subspace, support, ternary, value, value_key)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -171,7 +171,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     if name in response.PROFILES or tail_preserved:
         if name in recall.PROFILES:
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
-            if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
+            if name in ("ternary_v", "support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap"):
                 parent = "aligned_pair"
             event = "recall"
@@ -262,11 +262,13 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             changed = original.getvalue() != base.getvalue()
             assert changed or encoder.last_stats.get("protected") == 0 or encoder.last_stats.get("aligned_rotations") == 0
             record(event, arm=name, identical_layout=True, changed_main=changed, **encoder.last_stats)
-        elif name in ("support_k", "value_key", "joint_kl", "mass_k"):
+        elif name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v"):
             torch.save(packet[:2], base)
             assert base.getvalue() == previous.read_bytes()
             assert len(packet) == 3
-            if name == "mass_k":
+            if name == "ternary_v":
+                assert len(packet[2][0]) == encoder.last_stats["ternary_heads"] > 0
+            elif name == "mass_k":
                 assert len(packet[2][0]) == encoder.last_stats["mass_heads"] > 0
             elif name == "joint_kl":
                 assert len(packet[2][0]) == encoder.last_stats["distant_rows"] > 0
@@ -334,14 +336,14 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                             "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
-        patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k")
+        patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
         before = decoder.decompress(body if patched else (body, None))
         if patched:
-            stream = 1 if name == "shared_v" else 0
+            stream = 1 if name in ("shared_v", "ternary_v") else 0
             assert any(not torch.equal(a[stream], b[stream]) for a, b in zip(before, restored, strict=True))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
             assert torch.equal(k[:, :, -64:], new_k[:, :, -64:]) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
-            if name in distill.PROFILES or name in ("exact_v", "copy_v"):
+            if name in distill.PROFILES or name in ("exact_v", "copy_v", "ternary_v"):
                 assert torch.equal(k, new_k)
             elif name in ("exact_k", "copy_k", "value_key"):
                 assert torch.equal(v, new_v)
@@ -488,6 +490,7 @@ def main():
     variant.add_argument("--copy-gradient", action="store_true")
     variant.add_argument("--joint-kl", action="store_true")
     variant.add_argument("--mass-k", action="store_true")
+    variant.add_argument("--ternary-v", action="store_true")
     variant.add_argument("--prefix-split", action="store_true")
     variant.add_argument("--span-huber", action="store_true")
     variant.add_argument("--round-fit", action="store_true")
@@ -504,7 +507,7 @@ def main():
               or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
               or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-              or args.round_fit or args.four_detail or args.cue_fit or args.key_swap)
+              or args.round_fit or args.four_detail or args.cue_fit or args.key_swap or args.ternary_v)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -614,6 +617,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "deadzone_v")
     elif args.suffix_pair or args.prefix_split:
         profiles = ("band_repack", "aligned_pair", "prefix_split" if args.prefix_split else "suffix_pair")
+    elif args.ternary_v:
+        profiles = ("band_repack", "aligned_pair", "ternary_v")
     elif args.joint_kl or args.mass_k:
         profiles = ("band_repack", "aligned_pair", "mass_k" if args.mass_k else "joint_kl")
     elif args.span_huber or args.round_fit:
@@ -740,12 +745,15 @@ def main():
                 recall.check()
                 if (args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-                        or args.round_fit or args.four_detail or args.cue_fit or args.key_swap):
+                        or args.round_fit or args.four_detail or args.cue_fit or args.key_swap or args.ternary_v):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
                     joint.check()
                     record("joint_kl_checks", passed=True)
+                if args.ternary_v:
+                    ternary.check()
+                    record("ternary_v_checks", passed=True)
                 if args.mass_k:
                     mass.check()
                     record("mass_k_checks", passed=True)
@@ -892,7 +900,7 @@ def main():
             encode = affine.factory(arms["band_repack"], name, packet_cap(name), model)
         elif name in recall.PROFILES:
             encode = recall.factory(arms["band_repack"], name, packet_cap(name), model)
-            if (args.joint_kl or args.mass_k) and name == "aligned_pair":
+            if (args.joint_kl or args.mass_k or args.ternary_v) and name == "aligned_pair":
                 encode = joint.factory(encode, packet_cap(name), control=True)
         elif name in reread.PROFILES:
             parent = reread.factory(arms["band_repack"], frozen, name, model)
@@ -927,7 +935,7 @@ def main():
             or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
             or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
-            or args.round_fit or args.four_detail or args.cue_fit or args.key_swap):
+            or args.round_fit or args.four_detail or args.cue_fit or args.key_swap or args.ternary_v):
         del pairs["band_repack"]
     if args.separate:
         separation.check()
