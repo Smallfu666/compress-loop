@@ -118,6 +118,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         suffix_pair = False
         aligned_mode = None
         four_detail = False
+        shared_side = False
 
         def __init__(self, params):
             super().__init__(None, None)
@@ -164,21 +165,22 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             return (z + h).T
 
         def unpack(self, extra):
-            n, wire = extra
+            n, wire, layout = extra
             if float_side:
                 if wire.shape != (n - 1, 384) or wire.dtype != torch.float32:
                     raise ValueError("invalid floating side coordinates")
                 return wire.cuda()
             if full_side:
                 return super().unpack(wire)
-            return side.unpack(wire, n, super().unpack, independent=rate in rates.INDEPENDENT)
+            return side.unpack(wire, n, super().unpack, independent=rate in rates.INDEPENDENT, layout=layout)
 
         def _restore(self, packet):
             base, wire = packet
             if anchored:
                 n, step, first, data = base
                 base = n, step, anchor.unpack(first, reference), data
-            return super().decompress((base, (base[0], wire)))
+            layout = base[3][1:3] if self.shared_side else None
+            return super().decompress((base, (base[0], wire, layout)))
 
         def decompress(self, packet):
             if rate in predictor.PROFILES:
@@ -194,7 +196,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 return probe.apply(self._restore(body), gains)
             return self._restore(packet)
 
-        def _side_wire(self, base, packed, gain, budget):
+        def _side_wire(self, base, packed, gain, budget, projected, restored):
             return side.marginal(packed, gain, budget)
 
         def compress(self, kv, queries, info, *, key_gain=None):
@@ -286,7 +288,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 if rate in rates.ATTENTION:
                     benefit = attention.scores((kv, approx, queries), self.side, restored, (frozen.rope, cos, sin))
                     gain = attention.blend(gain, benefit, rates.ATTENTION[rate])
-                wire = self._side_wire(base, packed, gain, budget)
+                wire = self._side_wire(base, packed, gain, budget, x, restored)
                 if rate in predictor.PROFILES:
                     del approx
                     return predictor.encode(frozen, self, value_model, rate, kv, (base, wire))

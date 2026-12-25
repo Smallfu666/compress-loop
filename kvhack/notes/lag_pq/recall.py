@@ -22,7 +22,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
-        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit")
+        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -289,13 +289,19 @@ def factory(parent, name, cap, model=None):
         key_swap = name == "key_swap"
         suffix_pair = name == "suffix_pair"
         four_detail = name == "four_detail"
+        shared_side = name == "shared_side"
         aligned_mode = name if name in pairing.ALIGNED else None
-        if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
+        if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit"):
             aligned_mode = "aligned_pair"
 
-        def _side_wire(self, base, packed, gain, budget):
-            wire = super()._side_wire(base, packed, gain, budget)
+        def _side_wire(self, base, packed, gain, budget, projected, restored):
+            wire = super()._side_wire(base, packed, gain, budget, projected, restored)
+            if self.shared_side:
+                buf = io.BytesIO()
+                torch.save((base, wire), buf)
+                self.last_stats["original_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
+                wire = side.share(base, wire, projected, restored, cap * base[0], self.last_stats)
             if name == "refill_step" and base[0] >= 193:
                 self.last_stats.update(initial_groups=len(wire[1]))
                 wire = _refill(base, packed, gain, wire, cap * base[0])
@@ -318,7 +324,11 @@ def factory(parent, name, cap, model=None):
                 stream = io.BytesIO()
                 torch.save(body[0][3][4][1:], stream)
                 self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
-            if name in ("aligned_pair", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "gap_fit"):
+            if name in ("aligned_pair", "shared_side"):
+                buf = io.BytesIO()
+                torch.save((body[0], body[1][0], body[1][2]), buf)
+                self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
+            if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "gap_fit"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -333,6 +343,10 @@ def factory(parent, name, cap, model=None):
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
+            if name in ("aligned_pair", "shared_side"):
+                self.last_stats["synthesis_error"] = float(sum(
+                    (x.float() - y.float()).square().sum() for a, b in zip(kv, decoded, strict=True)
+                    for x, y in zip(a, b, strict=True)))
             factors = None
             if name in subspace.PROFILES:
                 kind = subspace.PROFILES[name]
