@@ -22,7 +22,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
-        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair")
+        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -163,8 +163,14 @@ def _round_fit(offsets, code, gaps):
     return point.requires_grad_()
 
 
+def _gap_positions(n, limit, device):
+    if n < 193 or n + 64 > limit:
+        return None
+    return torch.arange(n, n + 64, device=device)[None]
+
+
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
-         round_gaps=None):
+         round_gaps=None, position_ids=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -178,7 +184,7 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         point = _round_fit(offsets, path[-1], round_gaps) if round_gaps is not None and i else offsets
         with torch.enable_grad():
             trial = channel.transform(decoded, point, kinds, rotary)
-            logits, _ = distill._log_probs(model, trial, ids, track_cache=True)
+            logits, _ = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids)
             student = _read(logits, ids, objective)
             loss = (_loss(teacher, student, objective) if span_errors is None else
                     _span_huber(teacher, student, span_errors))
@@ -285,7 +291,7 @@ def factory(parent, name, cap, model=None):
         four_detail = name == "four_detail"
         aligned_mode = name if name in pairing.ALIGNED else None
         if name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                    "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair"):
+                    "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget):
@@ -312,7 +318,7 @@ def factory(parent, name, cap, model=None):
                 stream = io.BytesIO()
                 torch.save(body[0][3][4][1:], stream)
                 self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
-            if name in ("aligned_pair", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap"):
+            if name in ("aligned_pair", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "gap_fit"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -356,10 +362,21 @@ def factory(parent, name, cap, model=None):
             if stable:
                 self.last_stats.update(views=views)
                 probes = fit if name == "span_cycle" else fit[:1]
+                positions = None
+                if name == "gap_fit":
+                    ids = fit[0][0]
+                    limit = model.config.max_position_embeddings
+                    positions = _gap_positions(n, limit, ids.device)
+                    self.last_stats.update(fit_shift=64 if positions is not None else 0, position_limit=limit)
+                    if positions is not None:
+                        # Only the gradient uses shifted targets. Score every checkpoint on the original views.
+                        teacher, _ = distill._log_probs(model, kv, ids, position_ids=positions)
+                        probes = [(ids, _read(teacher, ids))]
+                        del teacher
                 errors = [] if name == "span_huber" else None
                 gaps = [] if name == "round_fit" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
-                               span_errors=errors, round_gaps=gaps)
+                               span_errors=errors, round_gaps=gaps, position_ids=positions)
                 if gaps is not None:
                     self.last_stats["round_gaps"] = gaps
                 if errors is not None:
@@ -487,6 +504,33 @@ def factory(parent, name, cap, model=None):
             return channel.apply(super().decompress(body), code, kinds, rotary)
 
     return Recall
+
+
+def check_gap_fit(model, kv, ids):
+    n = ids.size(1)
+    assert n == kv[0][0].size(2) == 256
+    assert _gap_positions(192, 256, ids.device) is None
+    assert _gap_positions(193, 256, ids.device) is None
+    assert _gap_positions(193, 257, ids.device).tolist() == [list(range(193, 257))]
+    shifted = _gap_positions(n, model.config.max_position_embeddings, ids.device)
+    assert shifted.tolist() == [list(range(n, n + 64))]
+    original = shifted - 64
+    tokens, _ = _probes(ids)
+    baseline, _ = distill._logits(model, kv, tokens)
+    explicit, _ = distill._logits(model, kv, tokens, position_ids=original)
+    assert torch.equal(baseline, explicit)
+    moved, _ = distill._logits(model, kv, tokens, position_ids=shifted)
+    assert torch.isfinite(moved).all() and not torch.equal(baseline, moved)
+    physical = torch.arange(n, device=ids.device) <= original[..., None]
+    masked, _ = distill._logits(model, kv, tokens, position_ids=shifted, attention_mask=physical[:, None])
+    assert torch.equal(moved, masked)
+    changed = tokens.clone()
+    changed[:, 32:] = (changed[:, 32:] + 1) % model.config.vocab_size
+    for positions, reference in ((original, baseline), (shifted, moved)):
+        actual, _ = distill._logits(model, kv, changed, position_ids=positions)
+        assert torch.equal(reference[:, :32], actual[:, :32])
+        assert not torch.equal(reference[:, 32:], actual[:, 32:])
+    return float((moved.float() - baseline.float()).abs().max())
 
 
 def check_cue_fit():
