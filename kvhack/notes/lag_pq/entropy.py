@@ -4,7 +4,7 @@ import torch
 
 from solutions.latent_residual import _pack, _unpack
 from solutions.v17_pca_allpos import entropy_bits
-from solutions.v5 import pack_bits, unpack_bits
+from solutions.v5 import hadamard, pack_bits, unpack_bits
 
 
 def size(packet):
@@ -213,9 +213,57 @@ def pair_values(x, stats):
     return _rotate_v(x, mask), pack_bits(mask.byte(), 1).cpu()
 
 
-def decode(packed, delta, rows, *, width=2048, v_pair=False):
+def _walsh_values(coarse, step, code):
+    if (not isinstance(code, torch.Tensor) or code.device.type != "cpu" or code.dtype != torch.int16
+            or code.shape != (len(coarse), 2) or not code.is_contiguous() or not code.any()):
+        raise ValueError("invalid Walsh payload")
+    indices = code.flatten().long()
+    gain, row = indices // 512, indices % 512
+    if (gain < -63).any() or ((gain == 0) & (row != 0)).any():
+        raise ValueError("invalid Walsh code")
+    blocks = coarse.reshape(-1, 512)
+    mask = blocks == 0
+    if ((gain.cuda() != 0) & ~mask.any(1)).any():
+        raise ValueError("Walsh correction has empty support")
+    correction = hadamard(512).sign().cuda()[row.cuda()] * (gain.cuda().float()[:, None] * (step / 126))
+    return torch.where(mask, correction, blocks).reshape_as(coarse)
+
+
+def walsh_values(x, coarse, step, budget, stats):
+    stats.update(walsh_bytes=0, walsh_blocks=0)
+    if budget < 4 * len(x) + 512:
+        return None
+    blocks = x.reshape(-1, 512)
+    mask = coarse.reshape_as(blocks) == 0
+    # All masked Walsh rows have the same squared norm, even when no longer orthogonal.
+    corr = (blocks * mask).double() @ hadamard(512).sign().cuda().double()
+    row = corr.abs().argmax(1)
+    best = corr.gather(1, row[:, None]).flatten()
+    gain = (best / mask.sum(1).clamp_min(1) * (126 / step)).round().clamp(-63, 63)
+    if not gain.any():
+        return None
+    code = torch.where(gain != 0, gain.long() * 512 + row, 0).short().view(-1, 2).cpu()
+    received = _walsh_values(coarse, step, code).reshape_as(blocks)
+    before = (blocks * mask).double().square().sum(1)
+    after = ((blocks - received) * mask).double().square().sum(1)
+    code.view(-1)[(after >= before).cpu()] = 0
+    active = int(code.count_nonzero())
+    if not active:
+        return None
+    stats.update(walsh_bytes=code.nbytes, walsh_blocks=active)
+    return code
+
+
+def decode(packed, delta, rows, *, width=2048, v_pair=False, walsh_v=False):
     if not isinstance(width, int) or width not in (1024, 2048) or not 1 <= rows <= 32767:
         raise ValueError("invalid stream dimensions")
+    code = None
+    if walsh_v and isinstance(delta, tuple):
+        if width != 1024 or v_pair or len(delta) != 2 or "plane" in packed:
+            raise ValueError("invalid Walsh stream")
+        delta, code = delta
+        if not isinstance(delta, float) or code is None:
+            raise ValueError("invalid Walsh step or code")
     mask = None
     if v_pair and isinstance(delta, tuple):
         if width != 1024 or len(delta) != 2 or "plane" in packed:
@@ -247,6 +295,10 @@ def decode(packed, delta, rows, *, width=2048, v_pair=False):
         raise ValueError("nonfinite decoded coefficients")
     if order is not None:
         x = _unband(x, order)
+    if code is not None:
+        x = _walsh_values(x, delta, code)
+        if not torch.isfinite(x).all():
+            raise ValueError("nonfinite Walsh reconstruction")
     if mask is not None:
         x = _rotate_v(x, mask)
         if not torch.isfinite(x).all():
@@ -256,6 +308,37 @@ def decode(packed, delta, rows, *, width=2048, v_pair=False):
             raise ValueError("key bit plane requires banded keys")
         return _apply_plane(x, delta, packed["plane"])
     return x
+
+
+def check_walsh():
+    x = torch.zeros(3, 1024, device="cuda")
+    x[0, :512] = .5
+    x[0, 512::2], x[0, 513::2] = -.5, .5
+    x[1, :512] = 1.
+    x[1, 512:] = .25
+    x[1, -1] = 2.
+    x[2, :512] = 1/512
+    x[2, 512:] = 1.
+    x[2, -1] = -.5
+    coarse = x.round()
+    stats = {}
+    assert walsh_values(x, coarse, 1., 523, stats) is None
+    assert walsh_values(coarse, coarse, 1., 524, stats) is None
+    code = walsh_values(x, coarse, 1., 524, stats)
+    assert code.tolist() == [[32256, -32255], [0, 16384], [0, -32256]]
+    assert stats == {"walsh_bytes": 12, "walsh_blocks": 4}
+    expected = x.clone()
+    expected[1, 512:-1] = 32/126
+    expected[2, :512] = 0.
+    for packet in (_pack(coarse.int()), pack_swaps(coarse, {"bands": _bands(x)[1]})):
+        torch.testing.assert_close(decode(packet, (1., code), 3, width=1024, walsh_v=True), expected)
+    for bad in (None, code.float(), code.flatten(), code * 0, code.clone().fill_(-32768),
+                code.clone().fill_(1), code.clone().fill_(512)):
+        try:
+            decode(packet, (1., bad), 3, width=1024, walsh_v=True)
+        except ValueError:
+            continue
+        raise AssertionError("accepted malformed Walsh payload")
 
 
 def check_v_pair():
