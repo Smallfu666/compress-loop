@@ -53,6 +53,50 @@ def importance(blocks, queries):
     return (weights / weights.mean().clamp_min(1e-8)).sqrt().clamp(0.5, 2).half()
 
 
+def _gram_step(x, restored, weights, h):
+    z = restored / weights
+    residual = x - z
+    gradient = residual @ h
+    r = (z * gradient).sum(0)
+    diagonal = h.diagonal() * z.square().sum(0)
+    direction = torch.where(diagonal > 0, r / diagonal.clamp_min(1e-30), 0.).clamp(-1/16, 1/16)
+    change = z * direction
+    slope = (r * direction).sum(dtype=torch.float64)
+    curvature = (change * (change @ h)).sum(dtype=torch.float64)
+    alpha = torch.where(curvature > 0, (slope / curvature.clamp_min(1e-30)).clamp(0, 1), 0.)
+    trial = (weights.float() / (1 + alpha.float() * direction)).half()
+    # Measure the actual decoder division after rounding the transmitted divisors.
+    error = x - restored / trial
+    before = (residual * gradient).sum(dtype=torch.float64)
+    after = (error * (error @ h)).sum(dtype=torch.float64)
+    old, new, step, changed = torch.stack((before, after, alpha, (trial != weights).sum())).tolist()
+    if not all(map(math.isfinite, (old, new, step))) or min(old, new) < 0:
+        raise ValueError("invalid key synthesis error")
+    if new < old and changed:
+        return trial, (old, new, step, int(changed))
+    return weights, (old, old, step, 0)
+
+
+def check_gram_gain():
+    z = torch.tensor([[1., 0.]], device="cuda")
+    w = z.new_ones(2).half()
+    x = z.new_tensor([[1., 1/16]])
+    h = torch.eye(2, device=z.device)
+    assert torch.equal(_gram_step(x, z, w, h)[0], w)
+    h[0, 1] = h[1, 0] = .5
+    fit, (old, new, step, count) = _gram_step(x, z, w, h)
+    assert step == count == 1 and torch.equal(fit, w.new_tensor([32/33, 1.]))
+    u = torch.linalg.cholesky(h)
+    for divisor, loss in ((w, old), (fit, new)):
+        torch.testing.assert_close(((x - z / divisor) @ u).square().sum(), z.new_tensor(loss))
+    z.fill_(1.)
+    assert torch.equal(_gram_step(z + .25, z, w, h)[0], w.new_full((2,), 16/17))
+    h.fill_(1.)
+    assert _gram_step(z + 1/32, z, w, h)[1][2:] == (.5, 2)
+    assert _gram_step(z + 1/65536, z, w, h)[1][-1] == 0
+    assert _gram_step(x, z, w, h.zero_())[1] == (0., 0., 0., 0)
+
+
 def _swap_block(target, q, step, h):
     # Search within entropy groups, but the gradient includes the entire block.
     pairs = torch.triu_indices(8, 8, 1, device=q.device)
@@ -220,7 +264,7 @@ def check_split():
 
 
 def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None, key_gain=None,
-               plane_gain=None, stats=None, prefix_split=False, key_swap=False):
+               plane_gain=None, stats=None, prefix_split=False, key_swap=False, gram_gain=False):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
@@ -239,6 +283,13 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
     groups = max(m, min(4 * m, (room - paid) // 24))
     if bands in ("band_repack", "band_v"):
         packet = entropy.repack(x * weights, packet, delta)
+    if gram_gain:
+        stats["gram_blocks"] = []
+        for i, (_, scale, basis, *_) in enumerate(blocks):
+            cols = slice(i * 1024, (i + 1) * 1024)
+            u = basis * _energy(queries, i, scale).sqrt()
+            weights[cols], report = _gram_step(x[:, cols], restored[:, cols], weights[cols], u @ u.T)
+            stats["gram_blocks"].append(report)
     if key_swap:
         packet = _swap_keys(x * weights, weights, blocks, queries, packet, delta, stats)
         restored = entropy.decode(packet, delta, m)
@@ -260,13 +311,13 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
-           key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False):
+           key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False, gram_gain=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve = key_packet(
         codes, blocks, queries, name, saved=saved, reserve=reserve, levels=innovation in ("levels_k", "levels_both"),
         bands=innovation, key_gain=key_gain, plane_gain=plane_gain, stats=stats, prefix_split=prefix_split,
-        key_swap=key_swap)
+        key_swap=key_swap, gram_gain=gram_gain)
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)

@@ -173,7 +173,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
             if name in ("ternary_v", "support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "key_swap",
-                        "v_pair", "shared_side"):
+                        "v_pair", "shared_side", "gram_gain"):
                 parent = "aligned_pair"
             event = "recall"
         elif name in affine.PROFILES:
@@ -208,14 +208,18 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert torch.equal(keys, old_keys) and torch.equal(sizes, old_sizes)
             assert order.dtype == old_order.dtype and not torch.equal(order, old_order)
             assert torch.equal(ids[1:][order.long()], ids[1:][old_order.long()])
-        elif name in ("copy_gradient", "prefix_split", "four_detail", "key_swap"):
+        elif name in ("copy_gradient", "prefix_split", "four_detail", "key_swap", "gram_gain"):
             (main, _), _ = torch.load(previous, weights_only=True)
             new = packet[0][0]
             torch.testing.assert_close(main[:3], new[:3], atol=0, rtol=0)
             torch.testing.assert_close(main[3][:3], new[3][:3], atol=0, rtol=0)
             old_weights, weights = main[3][4][1], new[3][4][1]
             assert weights.shape == (2048,) and weights.dtype == torch.float16
-            if name in ("prefix_split", "four_detail", "key_swap"):
+            if name == "gram_gain":
+                torch.testing.assert_close(main[3][4][2:], new[3][4][2:], atol=0, rtol=0)
+                assert int((old_weights != weights).sum()) == sum(b[3] for b in encoder.last_stats["gram_blocks"])
+                assert ((old_weights.float() / weights - 1).abs() <= 1/16 + .001).all()
+            elif name in ("prefix_split", "four_detail", "key_swap"):
                 assert torch.equal(old_weights, weights)
                 if name == "key_swap":
                     old, step = main[3][4][2:]
@@ -349,7 +353,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         body = (torch.load(out / "wire.pt", weights_only=True)[0]
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
-                            "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "key_swap", "v_pair", "shared_side") else
+                            "span_huber", "round_fit", "four_detail", "cue_fit", "gap_fit", "block_fit", "key_swap",
+                            "v_pair", "shared_side", "gram_gain") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
         before = decoder.decompress(body if patched else (body, None))
@@ -373,7 +378,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
-    if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit", "block_fit", "key_swap"):
+    if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit",
+                "block_fit", "key_swap", "gram_gain"):
         control = aligned_decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
         assert fingerprint(control) == digest
         record("recall", arm=name, same_groups=True, compatible_decoder=True, **encoder.last_stats)
@@ -516,6 +522,7 @@ def main():
     variant.add_argument("--gap-fit", action="store_true")
     variant.add_argument("--block-fit", action="store_true")
     variant.add_argument("--key-swap", action="store_true")
+    variant.add_argument("--gram-gain", action="store_true")
     parser.add_argument("--diagnostic-only", action="store_true")
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
@@ -527,7 +534,7 @@ def main():
               or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-              or args.v_pair or args.shared_side)
+              or args.v_pair or args.shared_side or args.gram_gain)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -637,6 +644,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "cue_fit")
     elif args.key_swap:
         profiles = ("band_repack", "aligned_pair", "key_swap")
+    elif args.gram_gain:
+        profiles = ("band_repack", "aligned_pair", "gram_gain")
     elif args.deadzone_v:
         profiles = ("band_repack", "aligned_pair", "deadzone_v")
     elif args.shared_side:
@@ -774,7 +783,7 @@ def main():
                 if (args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
-                        or args.ternary_v or args.v_pair or args.shared_side):
+                        or args.ternary_v or args.v_pair or args.shared_side or args.gram_gain):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
@@ -807,6 +816,9 @@ def main():
                 if args.key_swap:
                     rates.check_key_swap()
                     record("key_swap_checks", passed=True)
+                if args.gram_gain:
+                    rates.check_gram_gain()
+                    record("gram_gain_checks", passed=True)
                 if args.prefix_split:
                     rates.check_split()
                     record("split_checks", passed=True)
@@ -963,7 +975,7 @@ def main():
                        compare_repack=args.residual_bands,
                        aligned_decoder=pairs["aligned_pair"][1] if name in (
                            "suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit", "block_fit",
-                           "key_swap") else None)
+                           "key_swap", "gram_gain") else None)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:
@@ -977,7 +989,7 @@ def main():
             or args.aligned_details or args.support_k or args.value_key or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-            or args.v_pair or args.shared_side):
+            or args.v_pair or args.shared_side or args.gram_gain):
         del pairs["band_repack"]
     if args.separate:
         separation.check()
