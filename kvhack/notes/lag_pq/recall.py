@@ -23,7 +23,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain",
-        "walsh_v")
+        "walsh_v", "zero_sum")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -178,8 +178,17 @@ def _block_mask(n, device):
     return mask
 
 
+def _zero_sum(grad):
+    # Pairing extremes minimizes the linearized K loss under a zero-sum box constraint.
+    values, order = grad[:, 0].sort(stable=True)
+    signed = (values - values.flip(-1)).sign()
+    direction = grad.sign()
+    direction[:, 0] = signed.gather(-1, order.argsort())
+    return direction
+
+
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
-         round_gaps=None, position_ids=None, attention_mask=None):
+         round_gaps=None, position_ids=None, attention_mask=None, balance=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -202,7 +211,14 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         del trial, logits, student, loss
         if not torch.isfinite(grad).all():
             raise ValueError("nonfinite channel gradient")
-        offsets.sub_(step * grad.sign())
+        if balance is None:
+            offsets.sub_(step * grad.sign())
+        else:
+            direction = _zero_sum(grad)
+            assert (direction[:, 0].sum(-1) == 0).all()
+            offsets.sub_(step * direction)
+            balance.append((int((direction[:, 0] != grad[:, 0].sign()).sum()),
+                            float(offsets[:, 0].mean(-1).abs().max())))
         if path is not None:
             path.append(channel.pack(offsets))
     return channel.pack(offsets) if path is None else path[-1]
@@ -305,7 +321,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "walsh_v"):
+                    "block_fit", "gram_gain", "walsh_v", "zero_sum"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget, projected, restored):
@@ -350,7 +366,7 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "walsh_v"):
+                        "gap_fit", "block_fit", "gram_gain", "walsh_v", "zero_sum"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -420,8 +436,12 @@ def factory(parent, name, cap, model=None):
                         del teacher
                 errors = [] if name == "span_huber" else None
                 gaps = [] if name == "round_fit" else None
+                balance = [] if name == "zero_sum" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
-                               span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask)
+                               span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
+                               balance=balance)
+                if balance is not None:
+                    self.last_stats["balance"] = balance
                 if gaps is not None:
                     self.last_stats["round_gaps"] = gaps
                 if errors is not None:
@@ -482,6 +502,8 @@ def factory(parent, name, cap, model=None):
                 if take:
                     assert response._size((body, proposal)) == response._size((body, code))
                     code = proposal
+            if accept and name in ("aligned_pair", "zero_sum"):
+                self.last_stats["max_key_mean"] = float(channel.offsets(code[:, 0]).mean(-1).abs().max())
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             if name in ("support_k", "value_key", "ternary_v"):
@@ -616,6 +638,26 @@ def check_cue_fit():
     ids[0, 25] = 5
     assert torch.equal(_cue_fit(ids, stats), _probes(ids)[0])
     assert stats == dict(cue_before=0, cue_after=0, cue_moved=0)
+
+
+def check_zero_sum():
+    g = torch.ones(2, 2, 8, 128, device="cuda")
+    g[0, 0, 0, :4] = g.new_tensor([3., -4., -2., 2.])
+    g[1, 0, 1] = torch.arange(128, device=g.device).flip(0)
+    g[1, 1, 0, :2] = g.new_tensor([0., -1.])
+    d = _zero_sum(g)
+    assert torch.equal(d[:, 1], g[:, 1].sign())
+    assert torch.equal(d[0, 0, 0, :4], g.new_tensor([1., -1., -1., 1.]))
+    assert not d[0, 0, 0, 4:].any() and not d[1, 0, 0].any()
+    k = g[:, 0]
+    assert (d[:, 0].sum(-1) == 0).all()
+    median = k.sort().values[..., 63:64]
+    assert torch.equal((d[:, 0] * k).sum(-1), (k - median).abs().sum(-1))
+    k[0, 0].fill_(1.)
+    k[0, 0, 0] = 2.
+    assert _zero_sum(g)[0, 0, 0, 1] == -1
+    x = g.new_tensor([1/64, -1/128, -1/128, 0.])
+    assert x.sum() == 0 and channel.offsets(channel.pack(x)).sum() > 0
 
 
 @torch.enable_grad()
