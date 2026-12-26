@@ -23,7 +23,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain",
-        "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl")
+        "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -188,7 +188,7 @@ def _zero_sum(grad):
 
 
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
-         round_gaps=None, position_ids=None, attention_mask=None, balance=None):
+         round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -201,7 +201,7 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         # Differentiate at the last transmitted grid point, but accumulate sub-bin updates in FP32.
         point = _round_fit(offsets, path[-1], round_gaps) if round_gaps is not None and i else offsets
         with torch.enable_grad():
-            trial = channel.transform(decoded, point, kinds, rotary)
+            trial = channel.transform(decoded, point, kinds, rotary, centered)
             logits, _ = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
                                            attention_mask=attention_mask)
             student = _read(logits, ids, objective)
@@ -322,7 +322,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                    "block_fit", "gram_gain", "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget, projected, restored):
@@ -367,7 +367,7 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                        "gap_fit", "block_fit", "gram_gain", "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -414,6 +414,9 @@ def factory(parent, name, cap, model=None):
                         decoded, factors = updated, proposal
                         self.last_stats.update(svd_rank=factors[2].numel())
                     del updated
+            centered = None
+            if name == "center_v":
+                centered = channel.centered_values(decoded, *body[0][3][1:3], self.last_stats)
             views = 3 if name in COVERAGE and n - 65 >= 16 * 24 else 1
             spans = [_probes(info["input_ids"], i) for i in range(views)]
             if name == "cue_fit":
@@ -452,7 +455,7 @@ def factory(parent, name, cap, model=None):
                 balance = [] if name == "zero_sum" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
-                               balance=balance)
+                               balance=balance, centered=centered)
                 if balance is not None:
                     self.last_stats["balance"] = balance
                 if gaps is not None:
@@ -467,7 +470,7 @@ def factory(parent, name, cap, model=None):
                 if name == "ternary_v":
                     return ternary.repair(kv, decoded, queries, (body, None), cap * n, self.last_stats)
                 return body, None
-            trial = channel.apply(decoded, code, kinds, rotary)
+            trial = channel.apply(decoded, code, kinds, rotary, centered)
             held = [(ids, read(kv, ids)) for _, ids in spans]
             if objective:
                 counts = [int((scores[1] > 0).sum()) for _, scores in (fit[0], held[0])]
@@ -484,7 +487,7 @@ def factory(parent, name, cap, model=None):
             if not all(map(math.isfinite, (a, b, c, d))):
                 raise ValueError("nonfinite recall loss")
             if path is not None:
-                scores = [losses(channel.apply(decoded, q, kinds, rotary)) for q in path[:-1]] + [(c, d)]
+                scores = [losses(channel.apply(decoded, q, kinds, rotary, centered)) for q in path[:-1]] + [(c, d)]
                 index = _checkpoint(a, b, scores)
                 self.last_stats.update(path_losses=scores, chosen_step=None if index is None else index + 1)
                 if index is not None:
@@ -515,6 +518,10 @@ def factory(parent, name, cap, model=None):
                 if take:
                     assert response._size((body, proposal)) == response._size((body, code))
                     code = proposal
+            if accept and centered is not None:
+                chosen = channel.apply(decoded, code, kinds, centered=centered)
+                changed = [(a != b).any(dim=(0, 1, 3)) for (_, a), (_, b) in zip(decoded, chosen, strict=True)]
+                self.last_stats["changed_v"] = int(torch.stack(changed).any(0).sum())
             if accept and name in ("aligned_pair", "zero_sum"):
                 self.last_stats["max_key_mean"] = float(channel.offsets(code[:, 0]).mean(-1).abs().max())
             if accept and stable:
@@ -599,7 +606,11 @@ def factory(parent, name, cap, model=None):
                 cache = channel.apply(super().decompress(body), code, kinds)
                 return radial.apply(cache, factors, radial.PROFILES[name])
             body, code = packet
-            return channel.apply(super().decompress(body), code, kinds, rotary)
+            decoded = super().decompress(body)
+            centered = None
+            if name == "center_v" and code is not None:
+                centered = channel.centered_values(decoded, *body[0][3][1:3])
+            return channel.apply(decoded, code, kinds, rotary, centered)
 
     return Recall
 
