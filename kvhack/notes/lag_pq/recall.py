@@ -23,7 +23,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl")
+        "walsh_v", "sparse_lift", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -312,6 +312,7 @@ def factory(parent, name, cap, model=None):
         deadzone_v = name == "deadzone_v"
         v_pair = name == "v_pair"
         walsh_v = name == "walsh_v"
+        sparse_lift = name == "sparse_lift"
         prefix_split = name == "prefix_split"
         key_swap = name == "key_swap"
         gram_gain = name == "gram_gain"
@@ -323,7 +324,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget, projected, restored):
@@ -351,11 +352,11 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(stats)
             else:
                 body = super().compress(kv, queries, info)
-            if name in ("aligned_pair", "v_pair", "walsh_v", "angle_pair", "reflect_k"):
+            if name in ("aligned_pair", "v_pair", "walsh_v", "sparse_lift", "angle_pair", "reflect_k"):
                 stream = io.BytesIO()
                 torch.save(body[0][3][4][1:], stream)
                 self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
-            if name in ("aligned_pair", "walsh_v", "angle_pair"):
+            if name in ("aligned_pair", "walsh_v", "sparse_lift", "angle_pair"):
                 stream = io.BytesIO()
                 torch.save(body[0][3][3], stream)
                 self.last_stats["v_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
@@ -368,10 +369,17 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
+                if self.sparse_lift:
+                    self.last_stats["lift_wire"] = 0
+                    if self.last_stats["lift_edges"]:
+                        main, wire = body
+                        scale, *rest = main[3][4]
+                        plain = (*main[:3], (*main[3][:4], (scale[0], *rest)))
+                        self.last_stats["lift_wire"] = buf.tell() - response._size((plain, wire))
             n = body[0][0]
             self.last_stats.update(accepted=False, fit=False, over_budget=False)
             if name in DISTANT:
@@ -395,7 +403,7 @@ def factory(parent, name, cap, model=None):
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
-            if name in ("aligned_pair", "shared_side"):
+            if name in ("aligned_pair", "shared_side", "sparse_lift"):
                 self.last_stats["synthesis_error"] = float(sum(
                     (x.float() - y.float()).square().sum() for a, b in zip(kv, decoded, strict=True)
                     for x, y in zip(a, b, strict=True)))

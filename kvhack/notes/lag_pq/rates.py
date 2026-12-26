@@ -2,7 +2,7 @@ import math
 
 import torch
 
-from notes.lag_pq import entropy, moments, pq, predictor, reflect, value
+from notes.lag_pq import entropy, lift, moments, pq, predictor, reflect, value
 
 
 PROFILES = {
@@ -319,7 +319,7 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
            key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False, gram_gain=False, walsh_v=False,
-           reflect_k=False):
+           reflect_k=False, sparse_lift=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve = key_packet(
@@ -339,6 +339,12 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
         budget = reserve if mask is None else reserve - mask.nbytes - 512
         symbols, step, restored = entropy.encode(v, budget, levels=innovation in ("levels_v", "levels_both"),
                                                  banded=innovation in ("band_v", "band_joint"), deadzone=deadzone)
+        table = None
+        if sparse_lift:
+            original_error = (v - restored).square().mean()
+            v, table = lift.fit(k.flatten(1), v, restored, reserve, stats)
+            if table is not None:
+                symbols, step, restored = entropy.encode(v, reserve - lift.COST)
         if innovation == "band_repack":
             symbols = entropy.repack(v, symbols, step, deadzone=deadzone)
             if stats is not None:
@@ -350,7 +356,10 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
         if mask is not None:
             v = residual.flatten(1)
             restored = entropy.decode(symbols, (step, mask), len(v), width=1024, v_pair=True)
-        before = (v - restored).square().mean()
+        if table is not None:
+            v = residual.flatten(1)
+            restored = restored + lift.predict(k.flatten(1), *table)
+        before = original_error if sparse_lift else (v - restored).square().mean()
         if walsh_v:
             code = entropy.walsh_values(v, restored, step, reserve - entropy.size(symbols), stats)
             if code is not None:
@@ -374,19 +383,27 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
         if walsh_v and code is not None:
             step = step, code
             stats["v_paid"] += code.nbytes
+        if table is not None:
+            step = (step, *table)
+            stats["v_paid"] += lift.TABLE
         return (symbols, (step, weights.cpu(), packet, delta)), groups
     refit = innovation in ("row_refit", "matched_refit")
     ids, scale, _ = pq._values(residual, books[2], refit=refit, stats=stats)
     return (ids.contiguous().cpu(), (scale.cpu(), weights.cpu(), packet, delta)), groups
 
 
-def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v=False, reflect_k=False):
+def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v=False, reflect_k=False, sparse_lift=False):
     scale, weights, packet, delta = extra
     if (weights.shape != (3072 if weighted_values else 2048,) or weights.dtype != torch.float16
             or not ((weights >= 0.25) & (weights <= 4)).all()):
         raise ValueError("invalid entropy packet")
-    if (weighted_values or v_pair or walsh_v or reflect_k) and not isinstance(ids, dict):
+    if (weighted_values or v_pair or walsh_v or reflect_k or sparse_lift) and not isinstance(ids, dict):
         raise ValueError("expected a V entropy stream")
+    table = None
+    if sparse_lift and isinstance(scale, tuple):
+        if len(scale) != 3 or not isinstance(scale[0], float):
+            raise ValueError("invalid sparse lift step")
+        scale, *table = scale
     if isinstance(ids, dict):
         v = entropy.decode(ids, scale, m, width=1024, v_pair=v_pair, walsh_v=walsh_v).view(m, 2, 512)
         if weighted_values:
@@ -399,4 +416,8 @@ def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v
         v = pq._lookup(ids.cuda(), books[2].cuda().float()) * scale.cuda().float()[:, None, None]
     decode_key = reflect.decode if reflect_k else entropy.decode
     k = decode_key(packet, delta, m) / weights.cuda()
+    if table is not None:
+        v.add_(lift.predict(k, *table).view_as(v))
+        if not torch.isfinite(v).all():
+            raise ValueError("nonfinite sparse lift")
     return torch.cat((k.view(m, 2, 1024), v), 2).flatten(1)
