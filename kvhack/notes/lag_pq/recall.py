@@ -23,7 +23,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "sparse_lift", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl")
+        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -187,8 +187,44 @@ def _zero_sum(grad):
     return direction
 
 
+def _minimax(first, second, history):
+    # Accumulate median weights in FP64 on the host, also under deterministic algorithms.
+    g, h = (x.flatten().cpu().double() for x in (first, second))
+    a = g - h
+    active = a != 0
+    if not torch.isfinite(a).all():
+        raise ValueError("nonfinite split gradient")
+    d = h.sign()
+    weight = 0.
+    if active.any():
+        slopes = a[active]
+        roots = -h[active] / slopes
+        ordered, order = roots.sort(stable=True)
+        mass = slopes.abs()[order].cumsum(0)
+        weight = float(ordered[torch.searchsorted(mass, mass[-1] / 2)].clamp(0, 1))
+        if weight == 0:
+            d = torch.where(h == 0, g.sign(), h.sign())
+        elif weight == 1:
+            d = torch.where(g == 0, h.sign(), g.sign())
+        else:
+            # At a median kink the free coordinates must equalize the two gains.
+            free = roots == weight
+            signs = slopes.sign() * (weight - roots).sign()
+            fraction = -(slopes * signs).sum() / slopes[free].abs().sum()
+            signs[free] = slopes[free].sign() * fraction.clamp(-1, 1)
+            d[active] = signs
+    dual = float((h + weight * a).abs().sum())
+    gain = float(torch.minimum(g @ d, h @ d))
+    if not math.isclose(gain, dual, rel_tol=1e-9, abs_tol=1e-10):
+        raise ValueError("split gradient dual gap")
+    pooled = (g + h).sign()
+    history.append(dict(weight=weight, gain=gain, dual=dual, conflict=int((g * h < 0).sum()),
+                        pooled=float(torch.minimum(g @ pooled, h @ pooled))))
+    return d.view_as(first).to(first)
+
+
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
-         round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None):
+         round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -205,13 +241,23 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             logits, _ = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
                                            attention_mask=attention_mask)
             student = _read(logits, ids, objective)
+            if minimax is not None:
+                teacher, student = teacher[i % 2::2], student[i % 2::2]
             loss = (_loss(teacher, student, objective) if span_errors is None else
                     _span_huber(teacher, student, span_errors))
             grad, = torch.autograd.grad(loss, point)
         del trial, logits, student, loss
         if not torch.isfinite(grad).all():
             raise ValueError("nonfinite channel gradient")
-        if balance is None:
+        if minimax is not None:
+            if i % 2 == 0:
+                first = grad
+                continue
+            direction = _minimax(first, grad, minimax)
+            offsets.sub_(steps[i-1] * direction)
+            path.append(channel.pack(offsets))
+            offsets.sub_(step * direction)
+        elif balance is None:
             offsets.sub_(step * grad.sign())
         else:
             direction = _zero_sum(grad)
@@ -324,7 +370,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget, projected, restored):
@@ -369,7 +415,7 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -462,9 +508,12 @@ def factory(parent, name, cap, model=None):
                 errors = [] if name == "span_huber" else None
                 gaps = [] if name == "round_fit" else None
                 balance = [] if name == "zero_sum" else None
+                minimax = [] if name == "minimax_fit" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
-                               balance=balance, centered=centered)
+                               balance=balance, centered=centered, minimax=minimax)
+                if minimax is not None:
+                    self.last_stats["minimax"] = minimax
                 if balance is not None:
                     self.last_stats["balance"] = balance
                 if gaps is not None:
@@ -689,6 +738,32 @@ def check_cue_fit():
     ids[0, 25] = 5
     assert torch.equal(_cue_fit(ids, stats), _probes(ids)[0])
     assert stats == dict(cue_before=0, cue_after=0, cue_moved=0)
+
+
+@torch.enable_grad()
+def check_minimax():
+    for left, right, expected in (
+            ([2, -1], [-1, 1], [2/3, 1]), ([0, 2], [1, 0], [1, 1]), ([1, 0], [0, 2], [1, 1]),
+            ([1, -2], [1, -2], [1, -1]), ([0, 0], [0, 0], [0, 0]),
+            ([2, -4], [-1, 2], [0, 0]), ([0, 0], [1, -2], [1, -1]),
+            ([2, 2, -1], [-1, -1, 1], [1/3, 1/3, 1])):
+        g, h = torch.tensor([left, right], dtype=torch.float32, device="cuda")
+        stats = []
+        d = _minimax(g, h, stats)
+        torch.testing.assert_close(d, g.new_tensor(expected))
+        agree = torch.where(g.sign() == h.sign(), g.sign(), 0.)
+        assert stats[0]["gain"] + 1e-9 >= max(stats[0]["pooled"], float(torch.minimum(g @ agree, h @ agree)))
+    try:
+        _minimax(g * torch.nan, h, [])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted nonfinite split gradient")
+    x = torch.zeros(8, 4, device="cuda", requires_grad=True)
+    target = torch.ones_like(x)
+    for i in range(2):
+        grad, = torch.autograd.grad(_loss(target[i::2], x[i::2]), x)
+        assert (grad[i::2] == -1/8).all() and not grad[1-i::2].any()
 
 
 def check_zero_sum():
