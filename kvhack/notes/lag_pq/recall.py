@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import (channel, codec, depth_key, distant, distill, joint, pairing, radial, rates, response, side, signs,
+from notes.lag_pq import (channel, codec, depth_key, distant, distill, joint, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
@@ -23,7 +23,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain",
-        "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var")
+        "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var", "omitted_side")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -322,7 +322,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var"):
+                    "block_fit", "gram_gain", "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var", "omitted_side"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget, projected, restored):
@@ -367,7 +367,7 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var"):
+                        "gap_fit", "block_fit", "gram_gain", "walsh_v", "zero_sum", "angle_pair", "depth_key", "route_var", "omitted_side"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -383,6 +383,8 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(depth_key.EMPTY_STATS)
             if name == "route_var":
                 self.last_stats.update(route_heads=0, full_before=[0.] * 3, full_after=[0.] * 3, robust_gain=[0.] * 3)
+            if name == "omitted_side":
+                self.last_stats.update(side_rows=0, side_heads=0, side_counts=[0] * 4, side_before=0., side_after=0.)
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
@@ -511,9 +513,11 @@ def factory(parent, name, cap, model=None):
                 self.last_stats["max_key_mean"] = float(channel.offsets(code[:, 0]).mean(-1).abs().max())
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
-            if name in ("support_k", "value_key", "depth_key", "ternary_v", "route_var"):
+            if name in ("support_k", "value_key", "depth_key", "ternary_v", "route_var", "omitted_side"):
                 packet = body, code if accept else None
                 current = channel.apply(decoded, packet[1], kinds)
+                if name == "omitted_side":
+                    return omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n, self.last_stats)
                 if name == "route_var":
                     return route_var.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name == "ternary_v":
@@ -552,11 +556,13 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
-            if name in ("support_k", "value_key", "depth_key", "ternary_v", "route_var") and len(packet) == 3:
+            if name in ("support_k", "value_key", "depth_key", "ternary_v", "route_var", "omitted_side") and len(packet) == 3:
                 body, code, patch = packet
                 cache = channel.apply(super().decompress(body), code, kinds)
                 if name == "ternary_v":
                     return ternary.apply(cache, patch)
+                if name == "omitted_side":
+                    return omitted_side.apply(self.frozen_ops, self.side, cache, body[1][0], patch)
                 if name == "route_var":
                     return route_var.apply(cache, patch)
                 if name == "value_key":
