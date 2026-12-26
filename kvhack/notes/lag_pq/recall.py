@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import (channel, codec, depth_key, distant, distill, joint, omitted_side, pairing, radial, rates, response, side, signs,
+from notes.lag_pq import (channel, codec, depth_key, distant, distill, flank, joint, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
@@ -446,6 +446,8 @@ def factory(parent, name, cap, model=None):
                     self.last_stats["side_zeros"] = 0
                 if name == "paired_side":
                     self.last_stats["side_paired"] = 0
+                if name == "flank_side":
+                    self.last_stats.update(flank_eligible=0, flank_rows=0, flank_gain=0.)
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
@@ -590,8 +592,16 @@ def factory(parent, name, cap, model=None):
                 if name == "row_kl":
                     return row_kl.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name in omitted_side.PROFILES:
-                    return omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
-                                               self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
+                    first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
+                                                self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
+                    if name in ("omitted_side", "flank_side"):
+                        buf = io.BytesIO()
+                        torch.save(first, buf)
+                        self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
+                    if name == "flank_side" and len(first) == 3:
+                        return flank.extend(self.frozen_ops, self.side, kv, current, first, cap * n,
+                                            info["input_ids"][0].tolist(), self.last_stats)
+                    return first
                 if name == "route_var":
                     return route_var.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name == "ternary_v":
@@ -630,6 +640,10 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
+            if name == "flank_side" and len(packet) == 4:
+                cache = self.decompress(packet[:3])
+                return omitted_side.apply(self.frozen_ops, self.side, cache, packet[0][1][0], packet[3],
+                                          previous=packet[2][0])
             if name in ("support_k", "value_key", "depth_key", "ternary_v", "route_var", *omitted_side.PROFILES, "row_kl") and len(packet) == 3:
                 body, code, patch = packet
                 cache = channel.apply(super().decompress(body), code, kinds)
