@@ -14,7 +14,7 @@ from notes.closed_loop.diagnose import fingerprint
 from notes.context_ar2.run import panel, record
 from notes.lag_pq import (affine, anchor, attention, channel, codec, depth_key, distant, distill, entropy, feedback, joint, moments, neighbors,
                           pairing, pq, predictor, probe, projected, radial, rates, recall, repairs, reread, response, separation,
-                          mass, omitted_side, route_var, side, subspace, support, ternary, value, value_key)
+                          mass, omitted_side, route_var, row_kl, side, subspace, support, ternary, value, value_key)
 from notes.latent_residual.conditional import layout, load_frozen
 from solutions import identity
 from solutions.latent_residual import _rotate, _tree
@@ -171,7 +171,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     if name in response.PROFILES or tail_preserved:
         if name in recall.PROFILES:
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
-            if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", "omitted_side", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
+            if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", "omitted_side", "row_kl", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "angle_pair", "four_detail", "cue_fit", "gap_fit", "block_fit", "zero_sum", "key_swap",
                         "v_pair", "shared_side", "gram_gain", "walsh_v"):
                 parent = "aligned_pair"
@@ -293,6 +293,13 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             changed = original.getvalue() != base.getvalue()
             assert changed or encoder.last_stats.get("protected") == 0 or encoder.last_stats.get("aligned_rotations") == 0
             record(event, arm=name, identical_layout=True, changed_main=changed, **encoder.last_stats)
+        elif name == "row_kl":
+            torch.save(packet[:2], base)
+            assert base.getvalue() == previous.read_bytes()
+            count = encoder.last_stats["row_count"]
+            assert len(packet) == (3 if count else 2)
+            selected = sorted(packet[2][0].tolist()) if count else []
+            assert len(selected) == count
         elif name == "omitted_side":
             torch.save(packet[:2], base)
             assert base.getvalue() == previous.read_bytes()
@@ -407,7 +414,17 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                             "v_pair", "shared_side", "gram_gain", "walsh_v") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
-        if name == "omitted_side":
+        if name == "row_kl":
+            before = aligned_decoder.decompress(body)
+            changed = []
+            for (truth, _), (old, _), (new, _) in zip(kv, before, restored, strict=True):
+                delta = new.double() - old.double()
+                gain = (delta * (2 * truth.double() - new.double() - old.double())).sum(-1)
+                mask = (new != old).any(-1)
+                assert (gain[mask] > 0).all()
+                changed.append(mask[:, :, 1:-319].flatten())
+            assert torch.cat(changed).nonzero().flatten().tolist() == selected
+        elif name == "omitted_side":
             before = aligned_decoder.decompress(body)
             changed = torch.zeros(len(ids), dtype=torch.bool, device="cuda")
             gain = torch.zeros(len(ids), dtype=torch.float64, device="cuda")
@@ -441,7 +458,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 assert torch.equal(k, new_k)
             elif name in ("exact_k", "copy_k", "value_key", "depth_key"):
                 assert torch.equal(v, new_v)
-            elif name in ("distant_kl", "axis_k", "support_k", "joint_kl", "mass_k"):
+            elif name in ("distant_kl", "axis_k", "support_k", "joint_kl", "mass_k", "row_kl"):
                 assert torch.equal(v, new_v)
                 assert torch.equal(k[:, :, -319:], new_k[:, :, -319:])
             elif name == "shared_v":
@@ -452,7 +469,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
-    if name in ("depth_key", "route_var", "omitted_side"):
+    if name in ("depth_key", "route_var", "omitted_side", "row_kl"):
         record("recall", arm=name, identical_inner=True, **encoder.last_stats)
     if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit",
                 "block_fit", "zero_sum", "key_swap", "gram_gain"):
@@ -583,6 +600,7 @@ def main():
     variant.add_argument("--support-k", action="store_true")
     variant.add_argument("--value-key", action="store_true")
     variant.add_argument("--depth-key", action="store_true")
+    variant.add_argument("--row-kl", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
     variant.add_argument("--route-var", action="store_true")
     variant.add_argument("--deadzone-v", action="store_true")
@@ -616,7 +634,7 @@ def main():
               or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-              or args.v_pair or args.shared_side or args.omitted_side or args.gram_gain or args.walsh_v or args.zero_sum)
+              or args.v_pair or args.shared_side or args.omitted_side or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -734,6 +752,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "gram_gain")
     elif args.deadzone_v:
         profiles = ("band_repack", "aligned_pair", "deadzone_v")
+    elif args.row_kl:
+        profiles = ("band_repack", "aligned_pair", "row_kl")
     elif args.omitted_side:
         profiles = ("band_repack", "aligned_pair", "omitted_side")
     elif args.shared_side:
@@ -875,7 +895,7 @@ def main():
                 if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
-                        or args.ternary_v or args.v_pair or args.shared_side or args.omitted_side or args.gram_gain or args.walsh_v or args.zero_sum):
+                        or args.ternary_v or args.v_pair or args.shared_side or args.omitted_side or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
@@ -929,6 +949,9 @@ def main():
                 if args.deadzone_v:
                     entropy.check_deadzone()
                     record("deadzone_checks", passed=True)
+                if args.row_kl:
+                    row_kl.check()
+                    record("row_kl_checks", passed=True)
                 if args.omitted_side:
                     omitted_side.check(frozen)
                     record("omitted_side_checks", passed=True)
@@ -1085,7 +1108,7 @@ def main():
                        compare_repack=args.residual_bands,
                        aligned_decoder=pairs["aligned_pair"][1] if name in (
                            "suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit", "block_fit",
-                           "zero_sum", "key_swap", "gram_gain", "depth_key", "route_var", "omitted_side") else None)
+                           "zero_sum", "key_swap", "gram_gain", "depth_key", "route_var", "omitted_side", "row_kl") else None)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:
@@ -1099,7 +1122,7 @@ def main():
             or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-            or args.v_pair or args.shared_side or args.omitted_side or args.gram_gain or args.walsh_v or args.zero_sum):
+            or args.v_pair or args.shared_side or args.omitted_side or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum):
         del pairs["band_repack"]
     if args.separate:
         separation.check()
