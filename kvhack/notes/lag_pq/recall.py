@@ -22,7 +22,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
-        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain",
+        "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
         "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
@@ -315,6 +315,7 @@ def factory(parent, name, cap, model=None):
         prefix_split = name == "prefix_split"
         key_swap = name == "key_swap"
         gram_gain = name == "gram_gain"
+        reflect_k = name == "reflect_k"
         suffix_pair = name == "suffix_pair"
         angle_pair = name == "angle_pair"
         four_detail = name == "four_detail"
@@ -322,7 +323,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget, projected, restored):
@@ -350,7 +351,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(stats)
             else:
                 body = super().compress(kv, queries, info)
-            if name in ("aligned_pair", "v_pair", "walsh_v", "angle_pair"):
+            if name in ("aligned_pair", "v_pair", "walsh_v", "angle_pair", "reflect_k"):
                 stream = io.BytesIO()
                 torch.save(body[0][3][4][1:], stream)
                 self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
@@ -367,7 +368,7 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "zero_sum", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
