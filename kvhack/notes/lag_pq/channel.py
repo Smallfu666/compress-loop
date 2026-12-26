@@ -18,7 +18,34 @@ def _rotary(values, delta, width):
                       imag, y[..., width:] * (1 + b[..., width:])), -1)
 
 
-def transform(decoded, offsets, kinds, rotary=0):
+def centered_values(decoded, order, sizes, stats=None):
+    n = decoded[0][1].size(2) - 1
+    if (any(not isinstance(t, torch.Tensor) or t.device.type != "cpu" or t.dtype != torch.int16
+            or t.ndim != 1 for t in (order, sizes)) or n < 192 or order.numel() != n
+            or not torch.equal(order.long().sort().values, torch.arange(n))
+            or (sizes <= 0).any() or sizes.sum() != n):
+        raise ValueError("invalid centered value layout")
+    # The permutation starts at prefix position one. Tail-only groups disappear here.
+    keep = order < n - 64
+    groups = torch.repeat_interleave(sizes.long())[keep]
+    counts = torch.bincount(groups)
+    counts = counts[counts > 0]
+    if stats is not None:
+        stats.update(singletons=int((counts == 1).sum()), repeated_groups=int((counts > 1).sum()), changed_v=0)
+    device = decoded[0][1].device
+    perm = order[keep].long()
+    index = torch.repeat_interleave(counts)[perm.argsort()].to(device)
+    lengths = counts.to(device)
+    rows = perm.to(device)
+    directions = []
+    for _, v in decoded:
+        x = v[0, :, 1:-64].transpose(0, 1).float()
+        means = torch.segment_reduce(x[rows], "mean", lengths=lengths)
+        directions.append((x - means[index]).transpose(0, 1))
+    return directions
+
+
+def transform(decoded, offsets, kinds, rotary=0, centered=None):
     result = []
     for i, pair in enumerate(decoded):
         layer = list(pair)
@@ -26,7 +53,10 @@ def transform(decoded, offsets, kinds, rotary=0):
             x = pair[kind]
             values = x[:, :, 1:-64].float()
             delta = offsets[i, j, :, None, :]
-            y = _rotary(values, delta, rotary) if kind == 0 and rotary else values * (1 + delta)
+            if kind == 1 and centered is not None:
+                y = values + delta * centered[i]
+            else:
+                y = _rotary(values, delta, rotary) if kind == 0 and rotary else values * (1 + delta)
             layer[kind] = torch.cat((x[:, :, :1], y.to(x.dtype), x[:, :, -64:]), 2)
         result.append(tuple(layer))
     return result
@@ -42,7 +72,7 @@ def offsets(code):
     return q * STEP
 
 
-def apply(decoded, code, kinds, rotary=0):
+def apply(decoded, code, kinds, rotary=0, centered=None):
     if code is None:
         return decoded
     x = decoded[0][0]
@@ -51,7 +81,7 @@ def apply(decoded, code, kinds, rotary=0):
             or code.shape != (len(decoded), len(kinds), 8, 64)
             or ((code & 15) == 15).any() or (code >> 4 == 15).any()):
         raise ValueError("invalid channel calibration")
-    return transform(decoded, offsets(code.to(x.device)), kinds, rotary)
+    return transform(decoded, offsets(code.to(x.device)), kinds, rotary, centered)
 
 
 @torch.enable_grad()
