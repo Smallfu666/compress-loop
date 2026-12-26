@@ -5,7 +5,7 @@ import torch
 from notes.lag_pq import attention, mass, response, side
 
 
-PROFILES = ("omitted_side", "ternary_side")
+PROFILES = ("omitted_side", "ternary_side", "paired_side")
 
 
 def _groups(basis):
@@ -46,7 +46,12 @@ def _ternary(c, energy):
     return c.sign() * torch.zeros_like(keep).scatter_(1, order, keep) * (energy > 0)
 
 
-def _propose(frozen, rot, entries, original, cache, ternary):
+def _paired_signs(right, positive):
+    sign = torch.where(positive, 1., -1.)
+    return torch.stack((sign * ~right, sign * right), 2).flatten(1)
+
+
+def _propose(frozen, rot, entries, original, cache, ternary, paired):
     m = len(rot[0])
     c = torch.empty(m, 96, device="cuda")
     energy = c.new_empty(96)
@@ -58,8 +63,25 @@ def _propose(frozen, rot, entries, original, cache, ternary):
         if ternary:
             energy[cols] = matrix.square().sum(1)
     signs = _ternary(c, energy) if ternary else torch.where(c >= 0, 1., -1.)
-    dot = c.new_zeros(m)
-    norm = c.new_zeros(m)
+    dense = _evaluate(frozen, rot, entries, original, cache, signs, ternary)
+    if not paired:
+        return (*dense, None)
+    left, right = c[:, ::2], c[:, 1::2]
+    pick = right.abs() > left.abs()
+    positive = torch.where(pick, right, left) >= 0
+    sparse = _paired_signs(pick, positive)
+    codes = torch.stack((pick, positive), 2).flatten(1)
+    a, x, old = dense
+    b, y, new = _evaluate(frozen, rot, entries, original, cache, sparse, False, codes)
+    use = b > a
+    changed = {key: torch.where(use, new[key], old[key]) for key in old}
+    return torch.where(use, b, a), torch.where(use[:, None], y, x), changed, use
+
+
+def _evaluate(frozen, rot, entries, original, cache, signs, ternary, codes=None):
+    m = len(signs)
+    dot = signs.new_zeros(m)
+    norm = signs.new_zeros(m)
     updates = []
     for entry in entries:
         key = entry[0]
@@ -82,7 +104,9 @@ def _propose(frozen, rot, entries, original, cache, ternary):
         bits = mass._pack((signs > 0).byte() + 2 * (signs < 0).byte())
     else:
         shifts = torch.arange(8, device="cuda", dtype=torch.uint8)
-        bits = ((signs > 0).byte().view(m, 12, 8) << shifts).sum(2).byte()
+        if codes is None:
+            codes = signs > 0
+        bits = (codes.byte().view(m, 12, 8) << shifts).sum(2).byte()
     return gain, torch.cat((scale.view(torch.uint8).view(m, 2), bits), 1), changed
 
 
@@ -99,12 +123,12 @@ def _allocate(packet, ids, data, limit):
     return result
 
 
-def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=False):
+def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=False, paired=False):
     n = cache[0][0].size(2)
     keep = side._mask(packet[0][1][0], n - 1)[:-64]
     rot = _rotation(frozen, n)
-    proposals = [_propose(frozen, rot, group, original, cache, ternary) for group in _groups(basis)]
-    gains, payloads, changes = zip(*proposals, strict=True)
+    proposals = [_propose(frozen, rot, group, original, cache, ternary, paired) for group in _groups(basis)]
+    gains, payloads, changes, modes = zip(*proposals, strict=True)
     gains = torch.stack(gains, 1).cpu()
     if not torch.isfinite(gains).all():
         raise ValueError("nonfinite side gains")
@@ -112,10 +136,14 @@ def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=Fals
     rows = best.argsort(descending=True, stable=True)
     rows = rows[best[rows] > 0]
     ids = (4 * rows + group[rows]).int()
+    if paired:
+        ids = 2 * ids + torch.stack(modes, 1).cpu()[rows, group[rows]].int()
     data = torch.stack(payloads, 1).cpu()[rows, group[rows]]
     result = _allocate(packet, ids, data, limit)
     count = len(result[2][0]) if result is not packet else 0
     sent = rows[:count]
+    if paired:
+        stats["side_paired"] = int((ids[:count] % 2).sum())
     if ternary:
         stats["side_zeros"] = int((mass._unpack(data[:count, 2:], 96) == 0).sum())
     touched = {}
@@ -131,13 +159,17 @@ def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=Fals
     return result
 
 
-def apply(frozen, basis, cache, mask, patch, *, ternary=False):
+def apply(frozen, basis, cache, mask, patch, *, ternary=False, paired=False):
     n = cache[0][0].size(2)
     if (n < 193 or not isinstance(patch, tuple) or len(patch) != 2
             or any(not isinstance(t, torch.Tensor) or t.device.type != "cpu" for t in patch)
             or mask.dtype != torch.uint8 or mask.shape != (n // 2,) or mask.device.type != "cpu"):
         raise ValueError("invalid omitted side packet")
     ids, data = patch
+    if paired:
+        if ids.dtype != torch.int32 or ids.ndim != 1:
+            raise ValueError("invalid paired side indices")
+        modes, ids = ids % 2, ids // 2
     if (ids.dtype != torch.int32 or ids.ndim != 1 or not 0 < len(ids) <= n - 65
             or (ids < 0).any() or (ids >= 4 * (n - 65)).any() or len((ids // 4).unique()) != len(ids)
             or side._mask(mask, n - 1).flatten()[ids.long()].any()
@@ -154,7 +186,11 @@ def apply(frozen, basis, cache, mask, patch, *, ternary=False):
     else:
         shifts = torch.arange(8, dtype=torch.uint8)
         bits = ((data[:, 2:, None] >> shifts) & 1).flatten(1)
-        signs = torch.where(bits.bool(), 1., -1.).cuda()
+        signs = torch.where(bits.bool(), 1., -1.)
+        if paired:
+            sparse = _paired_signs(bits[:, ::2].bool(), bits[:, 1::2].bool())
+            signs = torch.where(modes[:, None].bool(), sparse, signs)
+        signs = signs.cuda()
     rot = _rotation(frozen, n)
     # Match encoder matmul shapes even when very few rows fit.
     for g, entries in enumerate(_groups(basis)):
@@ -170,7 +206,7 @@ def apply(frozen, basis, cache, mask, patch, *, ternary=False):
     return cache
 
 
-def check(frozen, *, ternary=False):
+def check(frozen, *, ternary=False, paired=False):
     n = 196
     k = torch.zeros(1, 8, n, 128, dtype=torch.bfloat16, device="cuda")
     v = torch.zeros_like(k)
@@ -191,7 +227,7 @@ def check(frozen, *, ternary=False):
     stats = {}
 
     def trial(source, limit=8192):
-        return repair(frozen, basis, source, [(k, v)], packet, limit, stats, ternary=ternary)
+        return repair(frozen, basis, source, [(k, v)], packet, limit, stats, ternary=ternary, paired=paired)
 
     assert trial([(k, v)]) is packet and trial(original, 1) is packet
     mask.fill_(255)
@@ -201,9 +237,9 @@ def check(frozen, *, ternary=False):
     assert len(trial(original)[2][0]) == 4
     mask[0], mask[1] = 32, 16
     ids, data = trial(original)[2]
-    assert sorted(ids.tolist()) == [0, 6, 9] and stats["side_heads"] == 2
+    assert sorted(ids.tolist()) == ([0, 12, 18] if paired else [0, 6, 9]) and stats["side_heads"] == 2
     assert data[ids == 0, :2].contiguous().view(torch.float16).item() == torch.tensor(105 / 101).half().item()
-    (key, value), = apply(frozen, basis, [(k.clone(), v.clone())], mask, (ids, data), ternary=ternary)
+    (key, value), = apply(frozen, basis, [(k.clone(), v.clone())], mask, (ids, data), ternary=ternary, paired=paired)
     torch.testing.assert_close(key, original[0][0], rtol=0, atol=.008)
     assert torch.equal(value[:, :, 2:], v[:, :, 2:]) and torch.equal(value[:, :, 0], v[:, :, 0])
     error = sum((a.double() - b.double()).square().sum() for a, b in zip(original[0], (key, value), strict=True))
@@ -211,16 +247,27 @@ def check(frozen, *, ternary=False):
     invalid_mask = mask.clone()
     invalid_mask[-1] = 16
     try:
-        apply(frozen, basis, [(k, v)], invalid_mask, (ids, data), ternary=ternary)
+        apply(frozen, basis, [(k, v)], invalid_mask, (ids, data), ternary=ternary, paired=paired)
     except ValueError:
         pass
     else:
         raise AssertionError("accepted nonzero mask padding")
     bad_scale = data.clone()
     bad_scale[0, :2] = 0
-    invalid = [(ids.long(), data), (ids - 1, data), (ids + 4 * n, data), (ids * 0, data),
+    invalid = [(ids.long(), data), (ids - 1, data), (ids + 8 * n, data), (ids * 0, data),
                (torch.tensor([0, 1, 6], dtype=torch.int32), data), (ids, data[:, 1:]),
-               (ids, bad_scale), (torch.tensor([0, 5, 9], dtype=torch.int32), data)]
+               (ids, bad_scale), (torch.tensor([0, 5, 9], dtype=torch.int32) * (2 if paired else 1), data)]
+    if paired:
+        assert stats["side_paired"] == 0
+        skew[:8, :8] = torch.eye(8, device="cuda")
+        original[0][1][0, 0, 1, :8] = v.new_tensor([-3, 1, 1, -3, 3, 1, 1, 3])
+        mixed = trial(original)[2]
+        assert sorted(mixed[0].tolist()) == [1, 12, 18] and stats["side_paired"] == 1
+        assert mixed[1][mixed[0] == 1, 2].item() == 0b11100100
+        (key, value), = apply(frozen, basis, [(k.clone(), v.clone())], mask, mixed, paired=True)
+        assert torch.equal(value[0, 0, 1, :8], v.new_tensor([-3, 0, 0, -3, 3, 0, 0, 3]))
+        torch.testing.assert_close(key, original[0][0], rtol=0, atol=.008)
+        invalid.append((torch.tensor([0, 1, 18], dtype=torch.int32), data))
     if ternary:
         assert stats["side_zeros"] == 3 * 96 - 4
         for col, symbol in ((2, 243), (-1, 3), (slice(2, None), 0)):
@@ -237,7 +284,7 @@ def check(frozen, *, ternary=False):
             torch.testing.assert_close(gain(_ternary(corr[None], weight))[0], gain(directions).max())
     for bad in invalid:
         try:
-            apply(frozen, basis, [(k, v)], mask, bad, ternary=ternary)
+            apply(frozen, basis, [(k, v)], mask, bad, ternary=ternary, paired=paired)
         except ValueError:
             continue
         raise AssertionError("accepted invalid omitted side packet")

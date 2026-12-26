@@ -305,7 +305,10 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert base.getvalue() == previous.read_bytes()
             count = encoder.last_stats["side_rows"]
             assert len(packet) == (3 if count else 2)
-            selected = sorted((packet[2][0] // 4 + 1).tolist()) if count else []
+            stride = 8 if name == "paired_side" else 4
+            selected = sorted((packet[2][0] // stride + 1).tolist()) if count else []
+            if count and name == "paired_side":
+                assert int((packet[2][0] % 2).sum()) == encoder.last_stats["side_paired"]
             assert len(selected) == count
         elif name == "route_var":
             torch.save(packet[:2], base)
@@ -603,6 +606,7 @@ def main():
     variant.add_argument("--row-kl", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
     variant.add_argument("--ternary-side", action="store_true")
+    variant.add_argument("--paired-side", action="store_true")
     variant.add_argument("--route-var", action="store_true")
     variant.add_argument("--deadzone-v", action="store_true")
     variant.add_argument("--shared-side", action="store_true")
@@ -628,6 +632,7 @@ def main():
     parser.add_argument("--defer-reference", action="store_true")
     parser.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
+    side_profile = next((name for name in omitted_side.PROFILES if getattr(args, name)), None)
     stable = (args.stable_recall or args.span_coverage or args.recall_path or args.residual_refill
               or args.haar_precision or args.radial_residual or args.local_information or args.second_view
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
@@ -635,7 +640,7 @@ def main():
               or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-              or args.v_pair or args.shared_side or args.omitted_side or args.ternary_side or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum)
+              or args.v_pair or args.shared_side or side_profile or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -755,8 +760,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "deadzone_v")
     elif args.row_kl:
         profiles = ("band_repack", "aligned_pair", "row_kl")
-    elif args.omitted_side or args.ternary_side:
-        profiles = ("band_repack", "aligned_pair", "ternary_side" if args.ternary_side else "omitted_side")
+    elif side_profile:
+        profiles = ("band_repack", "aligned_pair", side_profile)
     elif args.shared_side:
         profiles = ("band_repack", "aligned_pair", "shared_side")
     elif args.v_pair:
@@ -896,7 +901,7 @@ def main():
                 if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
-                        or args.ternary_v or args.v_pair or args.shared_side or args.omitted_side or args.ternary_side or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum):
+                        or args.ternary_v or args.v_pair or args.shared_side or side_profile or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
@@ -953,9 +958,12 @@ def main():
                 if args.row_kl:
                     row_kl.check()
                     record("row_kl_checks", passed=True)
-                if args.omitted_side or args.ternary_side:
+                if side_profile:
                     omitted_side.check(frozen)
                     record("omitted_side_checks", passed=True)
+                if args.paired_side:
+                    omitted_side.check(frozen, paired=True)
+                    record("paired_side_checks", passed=True)
                 if args.ternary_side:
                     omitted_side.check(frozen, ternary=True)
                     record("ternary_side_checks", passed=True)
@@ -1126,7 +1134,7 @@ def main():
             or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-            or args.v_pair or args.shared_side or args.omitted_side or args.ternary_side or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum):
+            or args.v_pair or args.shared_side or side_profile or args.row_kl or args.gram_gain or args.walsh_v or args.zero_sum):
         del pairs["band_repack"]
     if args.separate:
         separation.check()
