@@ -389,6 +389,8 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(side_rows=0, side_heads=0, side_counts=[0] * 4, side_before=0., side_after=0.)
                 if name == "ternary_side":
                     self.last_stats["side_zeros"] = 0
+                if name == "paired_side":
+                    self.last_stats["side_paired"] = 0
             if n < 193:
                 return body, None
             decoded = super().decompress(body)
@@ -524,7 +526,7 @@ def factory(parent, name, cap, model=None):
                     return row_kl.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name in omitted_side.PROFILES:
                     return omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
-                                               self.last_stats, ternary=name == "ternary_side")
+                                               self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
                 if name == "route_var":
                     return route_var.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name == "ternary_v":
@@ -572,7 +574,7 @@ def factory(parent, name, cap, model=None):
                     return signs.apply(cache, patch, distant_keys=True)
                 if name in omitted_side.PROFILES:
                     return omitted_side.apply(self.frozen_ops, self.side, cache, body[1][0], patch,
-                                              ternary=name == "ternary_side")
+                                              ternary=name == "ternary_side", paired=name == "paired_side")
                 if name == "route_var":
                     return route_var.apply(cache, patch)
                 if name == "value_key":
