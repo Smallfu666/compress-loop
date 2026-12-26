@@ -5,7 +5,7 @@ import torch
 from notes.lag_pq import attention, mass, response, side
 
 
-PROFILES = ("omitted_side", "ternary_side", "paired_side")
+PROFILES = ("omitted_side", "ternary_side", "paired_side", "flank_side")
 
 
 def _groups(basis):
@@ -159,7 +159,7 @@ def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=Fals
     return result
 
 
-def apply(frozen, basis, cache, mask, patch, *, ternary=False, paired=False):
+def apply(frozen, basis, cache, mask, patch, *, ternary=False, paired=False, previous=None):
     n = cache[0][0].size(2)
     if (n < 193 or not isinstance(patch, tuple) or len(patch) != 2
             or any(not isinstance(t, torch.Tensor) or t.device.type != "cpu" for t in patch)
@@ -175,6 +175,12 @@ def apply(frozen, basis, cache, mask, patch, *, ternary=False, paired=False):
             or side._mask(mask, n - 1).flatten()[ids.long()].any()
             or data.dtype != torch.uint8 or data.shape != (len(ids), 22 if ternary else 14) or not data.is_contiguous()):
         raise ValueError("invalid omitted side indices or payload")
+    if previous is not None:
+        first = torch.full((n - 65,), -1, dtype=torch.int32)
+        first[previous.long() // 4] = previous
+        prior = first[ids.long() // 4]
+        if (prior < 0).any() or (prior == ids).any():
+            raise ValueError("invalid second omitted group")
     scale = data[:, :2].contiguous().view(torch.float16)
     if not (torch.isfinite(scale) & (scale > 0)).all():
         raise ValueError("invalid omitted side scale")
