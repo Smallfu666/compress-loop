@@ -202,6 +202,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     buf = io.BytesIO()
     queries = [harness.ST["queries"][i] for i in range(len(kv))]
     packet = encoder.compress(kv, queries, {"input_ids": ids[None]})
+    rescued = name == "consensus_fit" and encoder.last_stats["rescued"]
     tail_preserved = name in (*distill.PROFILES, *repairs.PROFILES, *affine.PROFILES, *recall.PROFILES)
     if name in response.PROFILES or tail_preserved:
         if name in recall.PROFILES:
@@ -370,8 +371,14 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             selected = sorted((packet[3][0] // 4 + 1).tolist()) if count else []
             assert len(selected) == count
         elif name in omitted_side.PROFILES:
-            torch.save(packet[:2], base)
-            assert base.getvalue() == previous.read_bytes()
+            if rescued:
+                original, code = torch.load(previous, weights_only=True)
+                assert code is None
+                torch.save(original, base)
+                assert hashlib.sha256(base.getbuffer()).hexdigest() == encoder.last_stats["body_sha256"]
+            else:
+                torch.save(packet[:2], base)
+                assert base.getvalue() == previous.read_bytes()
             count = encoder.last_stats["side_rows"]
             assert len(packet) == (3 if count else 2)
             stride = 8 if name == "paired_side" else 4
@@ -497,6 +504,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 changed.append(mask[:, :, 1:-319].flatten())
             assert torch.cat(changed).nonzero().flatten().tolist() == selected
         elif name in omitted_side.PROFILES:
+            if rescued:
+                body = torch.load(out / "wire.pt", weights_only=True)[:2]
             before = (decoder if name == "flank_side" else aligned_decoder).decompress(body)
             changed = torch.zeros(len(ids), dtype=torch.bool, device="cuda")
             gain = torch.zeros(len(ids), dtype=torch.float64, device="cuda")
@@ -545,7 +554,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
     if name in ("depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
-        record("recall", arm=name, identical_inner=True, **encoder.last_stats)
+        record("recall", arm=name, identical_inner=not rescued, **encoder.last_stats)
     if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit",
                 "block_fit", "zero_sum", "minimax_fit", "key_swap", "gram_gain"):
         control = aligned_decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
@@ -685,6 +694,7 @@ def main():
     variant.add_argument("--ternary-side", action="store_true")
     variant.add_argument("--paired-side", action="store_true")
     variant.add_argument("--flank-side", action="store_true")
+    variant.add_argument("--consensus-fit", action="store_true")
     variant.add_argument("--route-var", action="store_true")
     variant.add_argument("--deadzone-v", action="store_true")
     variant.add_argument("--shared-side", action="store_true")
@@ -848,8 +858,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "deadzone_v")
     elif args.row_kl:
         profiles = ("band_repack", "aligned_pair", "row_kl")
-    elif args.flank_side:
-        profiles = ("band_repack", "aligned_pair", "omitted_side", "flank_side")
+    elif args.flank_side or args.consensus_fit:
+        profiles = ("band_repack", "aligned_pair", "omitted_side", side_profile)
     elif side_profile:
         profiles = ("band_repack", "aligned_pair", side_profile)
     elif args.shared_side:
@@ -1065,6 +1075,9 @@ def main():
                 if args.paired_side:
                     omitted_side.check(frozen, paired=True)
                     record("paired_side_checks", passed=True)
+                if args.consensus_fit:
+                    recall.check_consensus()
+                    record("consensus_fit_checks", passed=True)
                 if args.flank_side:
                     recall.flank.check(frozen)
                     record("flank_side_checks", passed=True)
@@ -1243,7 +1256,7 @@ def main():
             or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
             or args.v_pair or args.shared_side or side_profile or args.row_kl or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
         del pairs["band_repack"]
-        if args.flank_side:
+        if args.flank_side or args.consensus_fit:
             del pairs["aligned_pair"]
     if args.separate:
         separation.check()

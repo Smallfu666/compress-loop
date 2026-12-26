@@ -223,8 +223,28 @@ def _minimax(first, second, history):
     return d.view_as(first).to(first)
 
 
+def _vote(votes, sign):
+    if not votes:
+        votes["anchor"] = sign.to(torch.int8)
+        votes["count"] = torch.zeros_like(votes["anchor"])
+    votes["count"].add_((sign != 0) & (sign == votes["anchor"]))
+
+
+def _consensus(votes, path, stats):
+    assert len(path) == 6
+    direction = -votes["anchor"] * (votes["count"] >= 5)
+    count = int(direction.count_nonzero())
+    step = channel.STEP * direction
+    code = channel.pack(step)
+    assert torch.equal(channel.offsets(code), step.cpu())
+    duplicate = any(torch.equal(code, prior) for prior in path)
+    stats.update(vote_count=count, vote_duplicate=duplicate)
+    if count and not duplicate:
+        return code
+
+
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
-         round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None):
+         round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -258,7 +278,10 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             path.append(channel.pack(offsets))
             offsets.sub_(step * direction)
         elif balance is None:
-            offsets.sub_(step * grad.sign())
+            sign = grad.sign()
+            if votes is not None:
+                _vote(votes, sign)
+            offsets.sub_(step * sign)
         else:
             direction = _zero_sum(grad)
             assert (direction[:, 0].sum(-1) == 0).all()
@@ -442,6 +465,8 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(row_kl.EMPTY)
             if name in omitted_side.PROFILES:
                 self.last_stats.update(side_rows=0, side_heads=0, side_counts=[0] * 4, side_before=0., side_after=0.)
+                if name == "consensus_fit":
+                    self.last_stats["rescued"] = False
                 if name == "ternary_side":
                     self.last_stats["side_zeros"] = 0
                 if name == "paired_side":
@@ -511,9 +536,10 @@ def factory(parent, name, cap, model=None):
                 gaps = [] if name == "round_fit" else None
                 balance = [] if name == "zero_sum" else None
                 minimax = [] if name == "minimax_fit" else None
+                votes = {} if name == "consensus_fit" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
-                               balance=balance, centered=centered, minimax=minimax)
+                               balance=balance, centered=centered, minimax=minimax, votes=votes)
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
                 if balance is not None:
@@ -553,6 +579,15 @@ def factory(parent, name, cap, model=None):
                 if index is not None:
                     code, (c, d) = path[index], scores[index]
                     assert response._size((body, code)) <= cap * n
+                elif name == "consensus_fit":
+                    proposal = _consensus(votes, path, self.last_stats)
+                    if proposal is not None:
+                        assert response._size((body, proposal)) <= cap * n
+                        pair = losses(channel.apply(decoded, proposal, kinds))
+                        self.last_stats["vote_losses"] = pair
+                        if _checkpoint(a, b, [pair]) is not None:
+                            code, (c, d) = proposal, pair
+                            self.last_stats["rescued"] = True
             accept = c < a and d < b
             if accept and policy in SHRINK:
                 self.last_stats.update(full_fit=c, full_check=d)
@@ -594,7 +629,7 @@ def factory(parent, name, cap, model=None):
                 if name in omitted_side.PROFILES:
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "flank_side"):
+                    if name in ("omitted_side", "flank_side", "consensus_fit"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
@@ -752,6 +787,22 @@ def check_cue_fit():
     ids[0, 25] = 5
     assert torch.equal(_cue_fit(ids, stats), _probes(ids)[0])
     assert stats == dict(cue_before=0, cue_after=0, cue_moved=0)
+
+
+def check_consensus():
+    votes = {}
+    for step in range(6):
+        sign = torch.tensor([1, -1, 0, 1, -1, 1, -1, 0] if step == 0 else
+                            [1, -1, 1, -1, 1, int(step > 1), -int(step > 2), 0], device="cuda")
+        _vote(votes, sign.float())
+    path = [channel.pack(torch.zeros(8))] * 6
+    stats = {}
+    code = _consensus(votes, path, stats)
+    expected = channel.STEP * torch.tensor([-1, 1, 0, 0, 0, -1, 0, 0])
+    assert torch.equal(channel.offsets(code), expected) and stats["vote_count"] == 3
+    assert _consensus(votes, [code, *path[1:]], stats) is None and stats["vote_duplicate"]
+    votes["count"].zero_()
+    assert _consensus(votes, path, stats) is None and stats["vote_count"] == 0
 
 
 @torch.enable_grad()
