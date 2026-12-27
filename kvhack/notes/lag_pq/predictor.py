@@ -29,9 +29,11 @@ def _gain(x, y, dims):
     return gain.clamp_(0, 2).half()
 
 
-def _predict(model, x):
+def _predict(model, x, capture=None):
     mean, scale, a, b, _ = model
     z = ((x - mean) / scale) @ a[:-1] + a[-1]
+    if capture is not None:
+        capture.append((z, b, model[-1]))
     return (z @ b).view(len(x), 288, 128)
 
 
@@ -80,7 +82,7 @@ def encode(frozen, codec, model, name, source, body):
 def decode(codec, model, name, packet):
     body, gains = packet if name in ADAPTIVE else (packet, ())
     decoded = codec._restore(body)
-    x = _predict(model, features(codec, decoded))
+    x = _predict(model, features(codec, decoded), getattr(codec, "predictor_capture", None))
     if name == "calibrated":
         x.mul_(model[-1])
     if name in ADAPTIVE:

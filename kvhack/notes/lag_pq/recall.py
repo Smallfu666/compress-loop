@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
+from notes.lag_pq import shared_adapter, continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -22,7 +22,7 @@ FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
-        "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
+        "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
         "walsh_v", "sparse_lift", "zero_sum", "write_distill", "decision_projection", "gate_contrast", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "zero_jacobian", "projected_value", "trellis_side", "v_factor", "novelty_contrast")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
@@ -406,14 +406,14 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "continuation_mass"):
+    if name in ("v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.binary_v = name == "v_factor"
         aligned.novelty_v = name == "novelty_contrast"
         aligned.quartet_match = name == "quartet_match"
         aligned.conditional_grid = name == "conditional_grid"
         aligned.key_pulses = name == "key_pulses"
-        aligned.post_repair = {"continuation_mass": continuation_mass, "key_procrustes": key_procrustes, "zero_jacobian": zero_jacobian}.get(name)
+        aligned.post_repair = {"shared_adapter": shared_adapter, "continuation_mass": continuation_mass, "key_procrustes": key_procrustes, "zero_jacobian": zero_jacobian}.get(name)
         return aligned
     if name == "cue_contrast":
         return cue_contrast.factory(factory(parent, "aligned_pair", cap, model), cap)
@@ -567,7 +567,10 @@ def factory(parent, name, cap, model=None):
                     self.last_stats.update(flank_eligible=0, flank_rows=0, flank_gain=0.)
             if n < 193:
                 return body, None
-            if name == "zero_innovation":
+            context = None
+            if self.post_repair is shared_adapter:
+                decoded, context = shared_adapter.read(self, parent.decompress, body)
+            elif name == "zero_innovation":
                 decoded, received = zero_innovation.read(self, parent.decompress, body)
             else:
                 decoded = super().decompress(body)
@@ -684,7 +687,7 @@ def factory(parent, name, cap, model=None):
             if response._size(candidate) > cap * n:
                 self.last_stats.update(over_budget=True)
                 if self.post_repair is not None:
-                    return self._repair(kv, decoded, queries, self._inner(body, None), cap * n)
+                    return self._repair(kv, decoded, queries, self._inner(body, None), cap * n, context)
                 if name == "disjoint_side":
                     packet = self._inner(body, None)
                     digest = self.last_stats["inner_sha256"]
@@ -781,7 +784,7 @@ def factory(parent, name, cap, model=None):
                 packet = self._inner(body, code if accept else None)
                 if self.post_repair is not None:
                     current = channel.apply(decoded, packet[1], kinds)
-                    return self._repair(kv, current, queries, packet, cap * n)
+                    return self._repair(kv, current, queries, packet, cap * n, context)
                 if sources is None:
                     return packet
                 current = channel.apply(decoded, packet[1], kinds)
@@ -851,7 +854,9 @@ def factory(parent, name, cap, model=None):
                         return body, code, factors
             return body, code if accept else None
 
-        def _repair(self, kv, current, queries, packet, limit):
+        def _repair(self, kv, current, queries, packet, limit, context):
+            if self.post_repair is shared_adapter:
+                return shared_adapter.repair(kv, current, queries, packet, limit, self.last_stats, context)
             if self.post_repair is continuation_mass:
                 return continuation_mass.repair(kv, current, queries, packet, limit, self.last_stats)
             return self.post_repair.repair(kv, current, packet, limit, self.last_stats)
@@ -876,6 +881,13 @@ def factory(parent, name, cap, model=None):
                 result = channel.apply(decoded, code, kinds, gate=gate)
                 gate.validate(decoded, code)
                 return result
+            if self.post_repair is shared_adapter:
+                if len(packet) not in (2, 3):
+                    raise ValueError("invalid shared adapter packet")
+                cache, context = shared_adapter.read(self, parent.decompress, packet[0])
+                self.feature_sha256 = context[2]
+                cache = channel.apply(cache, packet[1], kinds)
+                return shared_adapter.apply(cache, packet[2], context) if len(packet) == 3 else cache
             if self.post_repair is not None and len(packet) == 3:
                 return self.post_repair.apply(self.decompress(packet[:2]), packet[2])
             if name == "gradient_response" and len(packet) == 3:
