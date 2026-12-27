@@ -161,6 +161,7 @@ def check():
     k = torch.zeros(1, 8, 193, 128, dtype=torch.bfloat16, device="cuda")
     truth, v = k.clone(), k.clone()
     truth[0, 0, 1:-64, 0] = .5
+    truth[0, 0, 1:-64, 1] = -.5
     v[:, :, -64:, 0] = 1
     q = k.new_zeros((1, 32, 64, 128))
     q[..., 0] = 128 ** .5
@@ -177,11 +178,11 @@ def check():
     actual = apply([(k.clone(), v)], full[2])
     verify(src, base, actual, stats)
     assert (actual[0][0][0, 0, 1:-64, 0] > 0).all()
-    q[:, :, -16:] *= -1
+    q[:, :, -16:, 1] = q[:, :, -16:, 0]
     v[:, :, -16:, 0] = 4
     other = repair(src, base, [q], packet, 8192, stats)
     assert all(torch.equal(a, b) for a, b in zip(full[2], other[2], strict=True))
-    assert stats["shift_held_residual"] > stats["shift_held_gap"]
+    assert stats["shift_held_residual"] > .1 and stats["shift_held_gap"] < 1e-6
     for bad in (None, (ids + 8, code, scale), (ids, code[:, :63], scale),
                 (ids.repeat(2), code.repeat(2, 1), scale.repeat(2, 1)),
                 (ids, code.new_full(code.shape, 255), scale), (ids, code.new_full(code.shape, 119), scale),
