@@ -23,7 +23,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
-        "four_detail", "root_pair", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
+        "four_detail", "root_pair", "quartet_match", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
         "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "projected_value", "trellis_side", "v_factor")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
@@ -395,9 +395,10 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name == "v_factor":
+    if name in ("v_factor", "quartet_match"):
         aligned = factory(parent, "aligned_pair", cap, model)
-        aligned.binary_v = True
+        aligned.binary_v = name == "v_factor"
+        aligned.quartet_match = name == "quartet_match"
         return aligned
     if name == "projected_value":
         return projected_value.factory(factory(parent, "aligned_pair", cap, model), cap, model)

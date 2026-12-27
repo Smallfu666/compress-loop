@@ -126,6 +126,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         angle_pair = False
         four_detail = False
         root_pair = False
+        quartet_match = False
         shared_side = False
 
         def __init__(self, params):
@@ -295,6 +296,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
                                             innovation=innovation, deadzone=self.deadzone_v, v_pair=self.v_pair,
                                             prefix_split=self.prefix_split, key_swap=self.key_swap,
+                                            quartets=(order, sizes) if self.quartet_match else None,
                                             gram_gain=self.gram_gain, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift, reflect_k=self.reflect_k,
                                             key_gain=gain if self.far_kind == 0 and not self.key_plane else key_gain,
                                             plane_gain=gain if self.key_plane else None,
