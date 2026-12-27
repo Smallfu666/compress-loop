@@ -362,11 +362,12 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert len(packet) == (3 if count else 2)
             selected = sorted(packet[2][0].tolist()) if count else []
             assert len(selected) == count
-        elif name == "energy_key":
+        elif name in ("energy_key", "joint_output"):
             parent = "omitted_side"
             torch.save(packet[:3], base)
             assert base.getvalue() == (out.parent / parent / "wire.pt").read_bytes()
-            assert (len(packet) == 4) == bool(encoder.last_stats["energy_heads"])
+            field = "output_layers" if name == "joint_output" else "energy_heads"
+            assert (len(packet) == 4) == bool(encoder.last_stats[field])
         elif name == "flank_side":
             parent = "omitted_side"
             torch.save(packet[:3], base)
@@ -508,6 +509,16 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 assert (gain[mask] > 0).all()
                 changed.append(mask[:, :, 1:-319].flatten())
             assert torch.cat(changed).nonzero().flatten().tolist() == selected
+        elif name == "joint_output":
+            before = decoder.decompress(body)
+            changes = []
+            for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
+                assert torch.equal(k, new_k)
+                changes.append((new_v != v).any(-1).sum())
+            counts = torch.stack(changes)
+            assert int(counts.sum()) == encoder.last_stats["output_rows"]
+            assert int((counts > 0).sum()) == encoder.last_stats["output_layers"]
+            record("output_comparison", **recall.joint_output.compare(kv, before, queries, model))
         elif name == "energy_key":
             before = decoder.decompress(body)
             gains = []
@@ -708,6 +719,7 @@ def main():
     variant.add_argument("--omitted-side", action="store_true")
     variant.add_argument("--ternary-side", action="store_true")
     variant.add_argument("--paired-side", action="store_true")
+    variant.add_argument("--joint-output", action="store_true")
     variant.add_argument("--energy-key", action="store_true")
     variant.add_argument("--flank-side", action="store_true")
     variant.add_argument("--consensus-fit", action="store_true")
@@ -874,7 +886,7 @@ def main():
         profiles = ("band_repack", "aligned_pair", "deadzone_v")
     elif args.row_kl:
         profiles = ("band_repack", "aligned_pair", "row_kl")
-    elif args.flank_side or args.consensus_fit or args.energy_key:
+    elif args.flank_side or args.consensus_fit or args.energy_key or args.joint_output:
         profiles = ("band_repack", "aligned_pair", "omitted_side", side_profile)
     elif side_profile:
         profiles = ("band_repack", "aligned_pair", side_profile)
@@ -1094,6 +1106,9 @@ def main():
                 if args.consensus_fit:
                     recall.check_consensus()
                     record("consensus_fit_checks", passed=True)
+                if args.joint_output:
+                    recall.joint_output.check()
+                    record("joint_output_checks", passed=True)
                 if args.energy_key:
                     recall.energy_key.check()
                     record("energy_key_checks", passed=True)
@@ -1275,7 +1290,7 @@ def main():
             or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
             or args.v_pair or args.shared_side or side_profile or args.row_kl or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
         del pairs["band_repack"]
-        if args.flank_side or args.consensus_fit or args.energy_key:
+        if args.flank_side or args.consensus_fit or args.energy_key or args.joint_output:
             del pairs["aligned_pair"]
     if args.separate:
         separation.check()
