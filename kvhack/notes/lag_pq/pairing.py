@@ -1,4 +1,5 @@
 from collections import Counter
+from fractions import Fraction
 from itertools import groupby
 
 import torch
@@ -113,6 +114,82 @@ def aligned(plan, mode):
     s = left.new_tensor(signs)[:, None]
     # Conjugating each rotation by the signs keeps the original detail orientation.
     return [(idx[i], idx[j], a, b * s[i] * s[j]) for i, j, a, b in levels]
+
+
+def root_matches(order, sizes):
+    # Group indices come from the validated permutation, never the lossy predictor labels.
+    group = [None] * len(order)
+    offset = 0
+    for g, n in enumerate(sizes):
+        for row in order[offset:offset + n]:
+            group[row] = g
+        offset += n
+    edges = {}
+    for pos, (g, h) in enumerate(zip(group, group[1:])):
+        if g == h:
+            continue
+        key = (min(g, h), max(g, h))
+        first, last, count = edges.get(key, (pos, -2, 0))
+        if pos > last + 1:
+            edges[key] = first, pos, count + 1
+    ranked = []
+    for (g, h), (first, _, count) in edges.items():
+        total = sizes[g] * sizes[h]
+        if count >= 2 and 4 * count**2 >= total:
+            ranked.append((Fraction(-count**2, total), first))
+    used, matches = set(), []
+    for _, first in sorted(ranked):
+        g, h = group[first:first + 2]
+        if g not in used and h not in used:
+            matches.append((g, h))
+            used.update((g, h))
+    return matches
+
+
+def root_level(order, sizes, roots):
+    matches = root_matches(order.tolist(), sizes.tolist())
+    if not matches:
+        return []
+    i, j = roots[roots.new_tensor(matches)].T
+    scale = torch.full((len(matches), 1), 2 ** -.5, device=roots.device)
+    return [(i, j, scale, scale)]
+
+
+def check_root_pair():
+    for tokens, expected in (([0, 1, 0], []), ([0] * 7 + [1], []), (([0] * 7 + [1]) * 4, []),
+                             (([0] * 4 + [1]) * 2, [(0, 1)]), ([0, 1, 2] * 3, [(0, 1)]),
+                             ([1, 65537] * 3, [(0, 1)]), ([2, 1, 0, 1, 0, 1, 0, 2], [(1, 0)]),
+                             ([3, 2, 1, 0] * 3, [(3, 2), (1, 0)])):
+        order, sizes = layout(torch.tensor(tokens), 1)
+        roots, plan = _tree(order.tolist(), sizes.tolist(), "cuda")
+        assert root_matches(order.tolist(), sizes.tolist()) == expected
+        extra = root_level(order, sizes, roots)
+        assert bool(extra) == bool(expected)
+        old = plan + aligned(plan, "aligned_pair")
+        x = torch.eye(len(tokens), device="cuda")
+        z = x.clone()
+        _rotate(z, old)
+        before = z.clone()
+        _rotate(z, extra)
+        for g, h in expected:
+            i, j = roots[g], roots[h]
+            torch.testing.assert_close(z[i], (before[i] + before[j]) * 2 ** -.5)
+            torch.testing.assert_close(z[j], (before[i] - before[j]) * 2 ** -.5)
+            before[i], before[j] = z[i], z[j]
+        assert torch.equal(z, before)
+        torch.testing.assert_close(z @ z.T, x)
+        matrix = x[:, :2] + 0.25
+        projected = matrix.clone()
+        _rotate(projected, old + extra)
+        torch.testing.assert_close(z @ matrix, projected)
+        _rotate(z, reversed(old + extra))
+        torch.testing.assert_close(z, x)
+    for order, sizes in (([0, 0], [2]), ([0, 1], [1])):
+        try:
+            _tree(order, sizes, "cuda")
+        except ValueError:
+            continue
+        raise AssertionError("invalid root layout accepted")
 
 
 def angle_plan(extra, wire):

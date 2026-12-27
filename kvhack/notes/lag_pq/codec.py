@@ -124,6 +124,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         aligned_mode = None
         angle_pair = False
         four_detail = False
+        root_pair = False
         shared_side = False
 
         def __init__(self, params):
@@ -168,6 +169,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     extra = pairing.angle_plan(extra, angles)
                 if self.four_detail:
                     extra.extend(pairing.four_details(plan))
+                if self.root_pair:
+                    extra.extend(pairing.root_level(order, sizes, roots))
                 plan.extend(extra)
             if self.received is not None:
                 self.received.append((z.clone(), plan))
@@ -236,6 +239,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 order = torch.where(flags, ~order, order)
             extra = pairing.aligned(plan, self.aligned_mode) if self.aligned_mode else []
             fours = pairing.four_details(plan) if self.four_detail else []
+            paired = pairing.root_level(order, sizes, roots) if self.root_pair else []
             if self.angle_pair:
                 codes = center(original, h, plan, weights)
                 parts = [part for k, v, _ in codes for part in (k, v)]
@@ -245,7 +249,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     _rotate(part, rotation)
                 order = order, angles
             else:
-                codes = center(original, h, plan + extra + fours, weights)
+                codes = center(original, h, plan + extra + fours + paired, weights)
             del original
             sink = torch.stack([t[0, :, 0] for pair in kv for t in pair]).cpu()
             first = anchor.pack(sink, reference) if anchored else sink
@@ -261,6 +265,14 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 self.last_stats.update(angle_bytes=angles.nbytes, **angle_stats)
             if self.four_detail:
                 self.last_stats.update(four_rotations=sum(len(level[0]) for level in fours))
+            if self.root_pair:
+                self.last_stats.update(root_count=len(roots), root_pairs=0, root_sum=0., root_diff=0.)
+                if paired:
+                    i, j, _, _ = paired[0]
+                    indices = torch.stack((i, j))
+                    energy = sum(z[indices].square().sum((1, 2))
+                                 for k, v, _ in codes for z in (k, v))
+                    self.last_stats.update(root_pairs=len(i), root_sum=float(energy[0]), root_diff=float(energy[1]))
             if flags is not None:
                 self.last_stats.update(protected=int(flags.sum()))
             if self.root_weight != 1.:
