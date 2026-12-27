@@ -210,7 +210,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
             if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "zero_jacobian", "projected_value", "deadzone_v", "suffix_pair", "quartet_match", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "angle_pair", "four_detail", "root_pair", "cue_fit", "gap_fit", "block_fit", "zero_sum", "decision_projection", "minimax_fit", "center_v", "key_swap",
-                        "v_pair", "shared_side", "trellis_side", "v_factor", "gram_gain", "reflect_k", "walsh_v", "sparse_lift"):
+                        "v_pair", "shared_side", "trellis_side", "v_factor", "gram_gain", "reflect_k", "conditional_grid", "walsh_v", "sparse_lift"):
                 parent = "aligned_pair"
             event = "recall"
         elif name in affine.PROFILES:
@@ -277,7 +277,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             else:
                 assert not torch.equal(order, old_order)
             assert torch.equal(ids[1:][order.long()], ids[1:][old_order.long()])
-        elif name in ("copy_gradient", "prefix_split", "angle_pair", "four_detail", "root_pair", "key_swap", "gram_gain", "reflect_k"):
+        elif name in ("copy_gradient", "prefix_split", "angle_pair", "four_detail", "root_pair", "key_swap", "gram_gain", "reflect_k", "conditional_grid"):
             (main, _), _ = torch.load(previous, weights_only=True)
             new = packet[0][0]
             torch.testing.assert_close(main[:3], new[:3], atol=0, rtol=0)
@@ -288,7 +288,22 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             torch.testing.assert_close(main[3][:3], (keys, order, sizes), atol=0, rtol=0)
             old_weights, weights = main[3][4][1], new[3][4][1]
             assert weights.shape == (2048,) and weights.dtype == torch.float16
-            if name == "reflect_k":
+            if name == "conditional_grid":
+                assert torch.equal(old_weights, weights)
+                old, step = main[3][4][2:]
+                stream, delta = new[3][4][2:]
+                assert step == encoder.last_stats["k_step"]
+                if encoder.last_stats["grid_changes"]:
+                    assert delta[0] == step
+                    a = entropy.decode(old, 1., len(ids) - 1)
+                    b = entropy.decode(stream, 1., len(ids) - 1)
+                    assert torch.equal(a[:, :1024], b[:, :1024])
+                    assert ((b == a) | (b == a - a.sign())).all()
+                    assert int((b != a).sum()) == encoder.last_stats["grid_changes"]
+                else:
+                    torch.testing.assert_close(main, new, atol=0, rtol=0)
+                record(event, arm=name, identical_layout=True, **encoder.last_stats)
+            elif name == "reflect_k":
                 assert torch.equal(old_weights, weights)
                 delta = new[3][4][3]
                 active = encoder.last_stats["reflect_blocks"]
@@ -543,7 +558,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "quartet_match", "copy_gradient", "prefix_split",
                             "span_huber", "round_fit", "angle_pair", "four_detail", "root_pair", "cue_fit", "gap_fit", "block_fit", "zero_sum", "decision_projection", "minimax_fit", "center_v", "key_swap",
-                            "v_pair", "shared_side", "trellis_side", "v_factor", "gram_gain", "reflect_k", "walsh_v", "sparse_lift") else
+                            "v_pair", "shared_side", "trellis_side", "v_factor", "gram_gain", "reflect_k", "conditional_grid", "walsh_v", "sparse_lift") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
         if name == "row_kl":
@@ -800,6 +815,7 @@ def main():
     variant.add_argument("--sparse-lift", action="store_true")
     variant.add_argument("--suffix-pair", action="store_true")
     variant.add_argument("--quartet-match", action="store_true")
+    variant.add_argument("--conditional-grid", action="store_true")
     variant.add_argument("--copy-gradient", action="store_true")
     variant.add_argument("--joint-kl", action="store_true")
     variant.add_argument("--mass-k", action="store_true")
@@ -829,7 +845,7 @@ def main():
               or args.haar_precision or args.radial_residual or args.local_information or args.second_view
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
               or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
-              or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match
+              or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.angle_pair or args.four_detail or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
               or args.v_pair or args.shared_side or args.trellis_side or args.v_factor or side_profile or args.row_kl or args.suffix_residual or args.temporal_dct or args.key_procrustes or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.decision_projection or args.minimax_fit or args.center_v)
@@ -990,6 +1006,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "sparse_lift")
     elif args.walsh_v:
         profiles = ("band_repack", "aligned_pair", "walsh_v")
+    elif args.conditional_grid:
+        profiles = ("band_repack", "aligned_pair", "conditional_grid")
     elif args.quartet_match:
         profiles = ("band_repack", "aligned_pair", "quartet_match")
     elif args.suffix_pair or args.prefix_split:
@@ -1122,7 +1140,7 @@ def main():
                 record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or stable:
                 recall.check()
-                if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match
+                if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.angle_pair or args.four_detail or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
                         or args.ternary_v or args.v_pair or args.shared_side or args.trellis_side or args.v_factor or side_profile or args.row_kl or args.suffix_residual or args.temporal_dct or args.key_procrustes or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.decision_projection or args.minimax_fit or args.center_v):
@@ -1188,6 +1206,9 @@ def main():
                 if args.four_detail:
                     pairing.check_four_details()
                     record("four_detail_checks", passed=True)
+                if args.conditional_grid:
+                    rates.grid.check()
+                    record("conditional_grid_checks", passed=True)
                 if args.quartet_match:
                     rates.quartet.check()
                     record("quartet_match_checks", passed=True)
@@ -1418,7 +1439,7 @@ def main():
     if (args.haar_precision or args.radial_residual or args.local_information or args.second_view
             or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
             or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
-            or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match
+            or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.angle_pair or args.four_detail or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
             or args.v_pair or args.shared_side or args.trellis_side or args.v_factor or side_profile or args.row_kl or args.suffix_residual or args.temporal_dct or args.key_procrustes or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.decision_projection or args.minimax_fit or args.center_v):

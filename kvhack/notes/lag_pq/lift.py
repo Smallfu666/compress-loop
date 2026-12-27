@@ -11,22 +11,27 @@ def predict(x, index, slope):
             or index.dtype != torch.int16 or slope.dtype != torch.float16
             or index.shape != (1024,) or slope.shape != (1024,)
             or not index.is_contiguous() or not slope.is_contiguous()
-            or not ((index >= 0) & (index < 2048)).all()
+            or not ((index >= 0) & (index < x.size(1))).all()
             or not torch.isfinite(slope).all() or not slope.any()
             or (index[slope == 0] != 0).any()):
         raise ValueError("invalid sparse lift table")
     return x.index_select(1, index.to(x.device, torch.long)) * slope.to(x)
 
 
-def fit(x, z, coarse, budget, stats):
-    # Select in full precision, then measure the residual with the transmitted slope.
-    keys, values = x.double(), z.double()
+def select(keys, values):
     norm = keys.square().sum(0)
     cross = keys.T @ values
     norm.masked_fill_(norm == 0, float("inf"))
     index = (cross.square() / norm[:, None]).argmax(0)
     slope = (cross.gather(0, index[None])[0] / norm[index]).half()
     slope.masked_fill_(~torch.isfinite(slope), 0)
+    return index, slope
+
+
+def fit(x, z, coarse, budget, stats):
+    # Select in full precision, then measure the residual with the transmitted slope.
+    values = z.double()
+    index, slope = select(x.double(), values)
     residual = z - x.index_select(1, index) * slope.float()
     energy = values.square().sum(0)
     error = residual.double().square().sum(0)

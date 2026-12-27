@@ -2,7 +2,7 @@ import math
 
 import torch
 
-from notes.lag_pq import entropy, lift, moments, pq, predictor, quartet, reflect, v_factor, value
+from notes.lag_pq import entropy, grid, lift, moments, pq, predictor, quartet, reflect, v_factor, value
 
 
 PROFILES = {
@@ -265,7 +265,7 @@ def check_split():
 
 def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None, key_gain=None,
                plane_gain=None, stats=None, prefix_split=False, key_swap=False, gram_gain=False, reflect_k=False,
-               quartets=None):
+               quartets=None, conditional_grid=False):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
@@ -285,7 +285,9 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
         target = x * weights
     paid = entropy.size(packet) + overhead
     groups = max(m, min(4 * m, (room - paid) // 24))
-    if bands in ("band_repack", "band_v"):
+    if conditional_grid:
+        packet, delta, restored = grid.repack(target, packet, delta, restored, stats)
+    elif bands in ("band_repack", "band_v"):
         packet = entropy.repack(target, packet, delta)
     if quartets is not None:
         stats["original_plain"] = paid
@@ -325,13 +327,13 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
            key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False, gram_gain=False, walsh_v=False,
-           reflect_k=False, sparse_lift=False, factor_header=None, quartets=None):
+           reflect_k=False, sparse_lift=False, factor_header=None, quartets=None, conditional_grid=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve = key_packet(
         codes, blocks, queries, name, saved=saved, reserve=reserve, levels=innovation in ("levels_k", "levels_both"),
         bands=innovation, key_gain=key_gain, plane_gain=plane_gain, stats=stats, prefix_split=prefix_split,
-        key_swap=key_swap, gram_gain=gram_gain, reflect_k=reflect_k, quartets=quartets)
+        key_swap=key_swap, gram_gain=gram_gain, reflect_k=reflect_k, quartets=quartets, conditional_grid=conditional_grid)
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)
@@ -379,9 +381,9 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
             if innovation in BANDS:
                 stats.update(k_banded="bands" in packet, v_banded="bands" in symbols,
                              band_bytes=sum(p["bands"].nbytes for p in (packet, symbols) if "bands" in p))
-            stats["level_bytes"] = 0 if reflect_k else sum(s[1].nbytes for s in (step, delta) if isinstance(s, tuple))
+            stats["level_bytes"] = 0 if reflect_k or conditional_grid else sum(s[1].nbytes for s in (step, delta) if isinstance(s, tuple))
             stats.update(v_reserved=reserve, v_paid=entropy.size(symbols), k_groups=groups,
-                         k_paid=entropy.size(packet) + stats.get("reflect_bytes", 0),
+                         k_paid=entropy.size(packet) + stats.get("reflect_bytes", 0) + stats.get("grid_bytes", 0),
                          v_error_before=float(before), v_error_after=float((v - restored).square().mean()))
         if mask is not None:
             step = (step, mask)
@@ -401,12 +403,13 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
     return (ids.contiguous().cpu(), (scale.cpu(), weights.cpu(), packet, delta)), groups
 
 
-def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v=False, reflect_k=False, sparse_lift=False):
+def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v=False, reflect_k=False, sparse_lift=False,
+           conditional_grid=False):
     scale, weights, packet, delta = extra
     if (weights.shape != (3072 if weighted_values else 2048,) or weights.dtype != torch.float16
             or not ((weights >= 0.25) & (weights <= 4)).all()):
         raise ValueError("invalid entropy packet")
-    if (weighted_values or v_pair or walsh_v or reflect_k or sparse_lift) and not isinstance(ids, dict):
+    if (weighted_values or v_pair or walsh_v or reflect_k or sparse_lift or conditional_grid) and not isinstance(ids, dict):
         raise ValueError("expected a V entropy stream")
     table = None
     if sparse_lift and isinstance(scale, tuple):
@@ -424,6 +427,8 @@ def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v
             raise ValueError("invalid V product codes")
         v = pq._lookup(ids.cuda(), books[2].cuda().float()) * scale.cuda().float()[:, None, None]
     decode_key = reflect.decode if reflect_k else entropy.decode
+    if conditional_grid:
+        decode_key = grid.decode
     k = decode_key(packet, delta, m) / weights.cuda()
     if table is not None:
         v.add_(lift.predict(k, *table).view_as(v))
