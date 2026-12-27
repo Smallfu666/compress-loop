@@ -5,7 +5,7 @@ import torch
 from notes.lag_pq import attention, mass, response, side
 
 
-PROFILES = ("omitted_side", "ternary_side", "paired_side", "flank_side", "consensus_fit")
+PROFILES = ("omitted_side", "ternary_side", "paired_side", "flank_side", "consensus_fit", "energy_key")
 
 
 def _groups(basis):

@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import (channel, codec, depth_key, distant, distill, flank, joint, omitted_side, pairing, radial, rates, response, side, signs,
+from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
@@ -629,10 +629,14 @@ def factory(parent, name, cap, model=None):
                 if name in omitted_side.PROFILES:
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "flank_side", "consensus_fit"):
+                    if name in ("omitted_side", "flank_side", "consensus_fit", "energy_key"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
+                    if name == "energy_key":
+                        if len(first) == 3:
+                            omitted_side.apply(self.frozen_ops, self.side, current, body[1][0], first[2])
+                        return energy_key.extend(kv, current, first, cap * n, self.last_stats)
                     if name == "flank_side" and len(first) == 3:
                         return flank.extend(self.frozen_ops, self.side, kv, current, first, cap * n,
                                             info["input_ids"][0].tolist(), self.last_stats)
@@ -675,6 +679,8 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
+            if name == "energy_key" and len(packet) == 4:
+                return energy_key.apply(self.decompress(packet[:3]), packet[3])
             if name == "flank_side" and len(packet) == 4:
                 cache = self.decompress(packet[:3])
                 return omitted_side.apply(self.frozen_ops, self.side, cache, packet[0][1][0], packet[3],
