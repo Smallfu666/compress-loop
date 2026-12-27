@@ -6,7 +6,7 @@ from notes.lag_pq import attention, mass, response, side
 
 
 PROFILES = ("omitted_side", "ternary_side", "paired_side", "flank_side", "consensus_fit", "energy_key", "joint_output",
-            "zero_innovation")
+            "zero_innovation", "greedy_regret")
 
 
 def _groups(basis):
