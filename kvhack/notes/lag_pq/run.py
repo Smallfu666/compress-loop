@@ -456,7 +456,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             else:
                 torch.save(packet[:2], base)
                 assert base.getvalue() == previous.read_bytes()
-            count = encoder.last_stats["side_rows"]
+            count = encoder.last_stats["readout_rows" if name == "centered_readout" else "side_rows"]
             assert len(packet) == (3 if count else 2)
             stride = 8 if name == "paired_side" else 4
             if name == "disjoint_side" and encoder.last_stats["extras"]:
@@ -641,8 +641,11 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                     delta = b.double() - a.double()
                     gain += (delta * (2 * x.double() - a.double() - b.double())).sum((0, 1, 3))
             assert changed.nonzero().flatten().tolist() == selected
-            assert (gain[changed] > 0).all()
-            if name == "flank_side":
+            if name != "centered_readout":
+                assert (gain[changed] > 0).all()
+            if name == "centered_readout":
+                expected = encoder.last_stats["physical_gain"]
+            elif name == "flank_side":
                 expected = encoder.last_stats["flank_gain"]
             elif name == "disjoint_side":
                 assert torch.cat(heads).sum().item() >= encoder.last_stats["side_heads"]
@@ -838,6 +841,7 @@ def main():
     variant.add_argument("--gradient-response", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
     variant.add_argument("--disjoint-side", action="store_true")
+    variant.add_argument("--centered-readout", action="store_true")
     variant.add_argument("--ternary-side", action="store_true")
     variant.add_argument("--paired-side", action="store_true")
     variant.add_argument("--joint-output", action="store_true")
@@ -1329,6 +1333,10 @@ def main():
                 if side_profile:
                     omitted_side.check(frozen)
                     record("omitted_side_checks", passed=True)
+                if args.centered_readout:
+                    from notes.lag_pq import centered_readout
+                    centered_readout.check(frozen)
+                    record("centered_readout_checks", passed=True)
                 if args.disjoint_side:
                     omitted_side.check_disjoint(frozen)
                     record("disjoint_side_checks", passed=True)
