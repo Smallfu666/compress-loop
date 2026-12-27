@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import zero_innovation
+from notes.lag_pq import gradient_response, zero_innovation
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -24,7 +24,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl")
+        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -245,7 +245,8 @@ def _consensus(votes, path, stats):
 
 
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
-         round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None):
+         round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
+         sources=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -259,15 +260,22 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         point = _round_fit(offsets, path[-1], round_gaps) if round_gaps is not None and i else offsets
         with torch.enable_grad():
             trial = channel.transform(decoded, point, kinds, rotary, centered)
-            logits, _ = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
+            logits, values = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
                                            attention_mask=attention_mask)
             student = _read(logits, ids, objective)
             if minimax is not None:
                 teacher, student = teacher[i % 2::2], student[i % 2::2]
             loss = (_loss(teacher, student, objective) if span_errors is None else
                     _span_huber(teacher, student, span_errors))
-            grad, = torch.autograd.grad(loss, point)
-        del trial, logits, student, loss
+            if sources is not None and i == 0:
+                grad, *grads = torch.autograd.grad(loss, (point, *values))
+                n = decoded[0][1].size(2)
+                rows = _probes(torch.arange(n, device=device)[None])[0].view(8, 8)[:, 4:].flatten()
+                sources.append(torch.cat([g[0].index_select(1, rows) for g in grads]).transpose(0, 1).float())
+                del grads
+            else:
+                grad, = torch.autograd.grad(loss, point)
+        del trial, logits, student, loss, values
         if not torch.isfinite(grad).all():
             raise ValueError("nonfinite channel gradient")
         if minimax is not None:
@@ -394,7 +402,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
             aligned_mode = "aligned_pair"
 
         def _side_wire(self, base, packed, gain, budget, projected, restored):
@@ -439,7 +447,7 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -464,6 +472,9 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(route_heads=0, full_before=[0.] * 3, full_after=[0.] * 3, robust_gain=[0.] * 3)
             if name == "row_kl":
                 self.last_stats.update(row_kl.EMPTY)
+            sources = [] if name == "gradient_response" else None
+            if sources is not None:
+                self.last_stats.update(gradient_response.EMPTY)
             if name in omitted_side.PROFILES:
                 self.last_stats.update(side_rows=0, side_heads=0, side_counts=[0] * 4, side_before=0., side_after=0.)
                 if name == "consensus_fit":
@@ -543,7 +554,7 @@ def factory(parent, name, cap, model=None):
                 votes = {} if name == "consensus_fit" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
-                               balance=balance, centered=centered, minimax=minimax, votes=votes)
+                               balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources)
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
                 if balance is not None:
@@ -557,6 +568,8 @@ def factory(parent, name, cap, model=None):
                 code = _fit(model, decoded, fit, kinds)
             if response._size((body, code)) > cap * n:
                 self.last_stats.update(over_budget=True)
+                if name in ("aligned_pair", "gradient_response"):
+                    return self._inner(body, None)
                 if name == "ternary_v":
                     return ternary.repair(kv, decoded, queries, (body, None), cap * n, self.last_stats)
                 return body, None
@@ -625,6 +638,12 @@ def factory(parent, name, cap, model=None):
                 self.last_stats["max_key_mean"] = float(channel.offsets(code[:, 0]).mean(-1).abs().max())
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
+            if name in ("aligned_pair", "gradient_response"):
+                packet = self._inner(body, code if accept else None)
+                if sources is None:
+                    return packet
+                current = channel.apply(decoded, packet[1], kinds)
+                return gradient_response.repair(kv, current, sources[0], packet, cap * n, self.last_stats)
             if name in ("support_k", "value_key", "depth_key", "ternary_v", "route_var", *omitted_side.PROFILES, "row_kl"):
                 packet = body, code if accept else None
                 current = channel.apply(decoded, packet[1], kinds)
@@ -687,7 +706,15 @@ def factory(parent, name, cap, model=None):
                         return body, code, factors
             return body, code if accept else None
 
+        def _inner(self, body, code):
+            buf = io.BytesIO()
+            torch.save((body, code), buf)
+            self.last_stats.update(inner_bytes=buf.tell(), inner_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
+            return body, code
+
         def decompress(self, packet):
+            if name == "gradient_response" and len(packet) == 3:
+                return gradient_response.apply(self.decompress(packet[:2]), packet[2])
             if name == "zero_innovation" and len(packet) == 4:
                 cache, received = zero_innovation.read(self, Recall.decompress, packet[:3])
                 return zero_innovation.apply(self, received, cache, packet[0][0], packet[3])
