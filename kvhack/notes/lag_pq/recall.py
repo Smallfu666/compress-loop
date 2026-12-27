@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import gradient_response, suffix_residual, trellis_side, zero_innovation
+from notes.lag_pq import gradient_response, projected_value, suffix_residual, trellis_side, zero_innovation
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -24,7 +24,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "trellis_side")
+        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "projected_value", "trellis_side")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -373,6 +373,8 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
+    if name == "projected_value":
+        return projected_value.factory(factory(parent, "aligned_pair", cap, model), cap, model)
     if name == "suffix_residual":
         return suffix_residual.factory(factory(parent, "aligned_pair", cap, model), cap)
     if name in ("joint_kl", "mass_k"):
