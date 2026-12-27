@@ -1,7 +1,7 @@
 import torch
 from transformers import DynamicCache
 
-from notes.lag_pq import response, signs
+from notes.lag_pq import response, signs, write_distill
 
 
 PROFILES = ("error_v", "tail_kl", "spread_kl")
@@ -15,21 +15,25 @@ def _probes(ids, name):
     return ids[:, (starts[:, None] + offsets).flatten()]
 
 
-def _logits(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None):
-    cache = DynamicCache()
+def _logits(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None, writes=None):
+    cache = DynamicCache() if writes is None else write_distill.WriteCache()
     values = []
     for i, (k, v) in enumerate(kv):
         key, val = k[:, :, :-64].contiguous(), v[:, :, :-64].contiguous()
         values.append(val if track_cache else val.detach().requires_grad_(grad))
         cache.update(key if track_cache else key.detach(), values[-1], i)
+    if writes is not None:
+        cache.writes = writes
     logits = model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=64,
                    position_ids=position_ids, attention_mask=attention_mask).logits
+    if writes is not None:
+        cache.finish(kv[0][0].size(2))
     return logits, values
 
 
-def _log_probs(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None):
+def _log_probs(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None, writes=None):
     logits, values = _logits(model, kv, ids, grad=grad, track_cache=track_cache, position_ids=position_ids,
-                             attention_mask=attention_mask)
+                             attention_mask=attention_mask, writes=writes)
     return logits.float().log_softmax(-1), values
 
 
