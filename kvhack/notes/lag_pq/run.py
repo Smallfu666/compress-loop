@@ -459,7 +459,13 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             count = encoder.last_stats["side_rows"]
             assert len(packet) == (3 if count else 2)
             stride = 8 if name == "paired_side" else 4
-            selected = sorted((packet[2][0] // stride + 1).tolist()) if count else []
+            if name == "disjoint_side" and encoder.last_stats["extras"]:
+                selection = side._mask(packet[2][0], len(ids) - 65)
+                assert selection.sum().item() == count + encoder.last_stats["extras"]
+                selected = (selection.any(1).nonzero().flatten() + 1).tolist()
+                count += encoder.last_stats["fresh"]
+            else:
+                selected = sorted((packet[2][0] // stride + 1).tolist()) if count else []
             if count and name == "paired_side":
                 assert int((packet[2][0] % 2).sum()) == encoder.last_stats["side_paired"]
             assert len(selected) == count
@@ -636,6 +642,9 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert (gain[changed] > 0).all()
             if name == "flank_side":
                 expected = encoder.last_stats["flank_gain"]
+            elif name == "disjoint_side":
+                assert torch.cat(heads).sum().item() >= encoder.last_stats["side_heads"]
+                expected = encoder.last_stats["side_before"] - encoder.last_stats["side_after"] + encoder.last_stats["extra_gain"]
             else:
                 assert torch.cat(heads).sum().item() == encoder.last_stats["side_heads"]
                 expected = encoder.last_stats["side_before"] - encoder.last_stats["side_after"]
@@ -825,6 +834,7 @@ def main():
     variant.add_argument("--projected-value", action="store_true")
     variant.add_argument("--gradient-response", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
+    variant.add_argument("--disjoint-side", action="store_true")
     variant.add_argument("--ternary-side", action="store_true")
     variant.add_argument("--paired-side", action="store_true")
     variant.add_argument("--joint-output", action="store_true")
@@ -1311,6 +1321,9 @@ def main():
                 if side_profile:
                     omitted_side.check(frozen)
                     record("omitted_side_checks", passed=True)
+                if args.disjoint_side:
+                    omitted_side.check_disjoint(frozen)
+                    record("disjoint_side_checks", passed=True)
                 if args.paired_side:
                     omitted_side.check(frozen, paired=True)
                     record("paired_side_checks", passed=True)
