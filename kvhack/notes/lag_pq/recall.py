@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
+from notes.lag_pq import decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -24,7 +24,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "zero_jacobian", "projected_value", "trellis_side", "v_factor")
+        "walsh_v", "sparse_lift", "zero_sum", "decision_projection", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "zero_jacobian", "projected_value", "trellis_side", "v_factor")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -268,7 +268,7 @@ def _consensus(votes, path, stats):
 
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
          round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
-         sources=None):
+         sources=None, projection=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -287,8 +287,13 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             student = _read(logits, ids, objective)
             if minimax is not None:
                 teacher, student = teacher[i % 2::2], student[i % 2::2]
-            loss = (_loss(teacher, student, objective) if span_errors is None else
-                    _span_huber(teacher, student, span_errors))
+            if projection is not None:
+                target, lead, counts = projection
+                deficit = (teacher - student).clamp_min(0).square()
+                loss = decision.loss(logits.reshape(8, 8, -1)[:, 3:7], target, lead, deficit, counts)
+            else:
+                loss = (_loss(teacher, student, objective) if span_errors is None else
+                        _span_huber(teacher, student, span_errors))
             if sources is not None and i == 0:
                 grad, *grads = torch.autograd.grad(loss, (point, *values))
                 n = decoded[0][1].size(2)
@@ -438,7 +443,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("trellis_side", "support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "root_pair", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
+                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "decision_projection", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
             aligned_mode = "aligned_pair"
 
         def unpack(self, extra):
@@ -498,7 +503,7 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "trellis_side", "shared_side", "span_huber", "round_fit", "four_detail", "root_pair", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
+                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "decision_projection", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -582,7 +587,18 @@ def factory(parent, name, cap, model=None):
                     regrets[step] = _regret(held_rows, logp.reshape(8, 8, -1)[:, 3:7])
                 return _read(logp, ids, objective)
 
-            fit = [(ids, read(kv, ids)) for ids, _ in spans]
+            projection = None
+            if name == "decision_projection":
+                (ids, _), = spans
+                logp = distill._log_probs(model, kv, ids)[0]
+                fit = [(ids, _read(logp, ids))]
+                target = ids.reshape(8, 8)[:, 4:, None]
+                lead = decision.margin(logp.reshape(8, 8, -1)[:, 3:7], target)
+                projection = target, lead, []
+                self.last_stats.update(winners=int((lead > 0).sum()), dominant=projection[2])
+                del logp
+            else:
+                fit = [(ids, read(kv, ids)) for ids, _ in spans]
             path = [] if name in PATH else None
             if stable:
                 self.last_stats.update(views=views)
@@ -614,7 +630,8 @@ def factory(parent, name, cap, model=None):
                 votes = {} if name == "consensus_fit" else None
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
-                               balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources)
+                               balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources,
+                               projection=projection)
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
                 if balance is not None:
