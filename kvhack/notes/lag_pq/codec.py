@@ -128,6 +128,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         root_pair = False
         quartet_match = False
         conditional_grid = False
+        key_pulses = False
         shared_side = False
 
         def __init__(self, params):
@@ -159,7 +160,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 extra = scales[:4] if self.binary_v else scales
                 z = rates.decode(ids, extra, self.books, n - 1, weighted_values=self.far_kind == 1,
                                  v_pair=self.v_pair, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift,
-                                 reflect_k=self.reflect_k, conditional_grid=self.conditional_grid)
+                                 reflect_k=self.reflect_k, conditional_grid=self.conditional_grid, key_pulses=self.key_pulses)
                 if self.binary_v and len(scales) == 5:
                     v_factor.apply(z, scales[4], scales[0])
             elif fp32:
@@ -299,7 +300,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                                             innovation=innovation, deadzone=self.deadzone_v, v_pair=self.v_pair,
                                             prefix_split=self.prefix_split, key_swap=self.key_swap,
                                             quartets=(order, sizes) if self.quartet_match else None,
-                                            conditional_grid=self.conditional_grid,
+                                            conditional_grid=self.conditional_grid, key_pulses=self.key_pulses,
                                             gram_gain=self.gram_gain, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift, reflect_k=self.reflect_k,
                                             key_gain=gain if self.far_kind == 0 and not self.key_plane else key_gain,
                                             plane_gain=gain if self.key_plane else None,

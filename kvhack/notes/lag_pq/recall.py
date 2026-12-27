@@ -23,7 +23,7 @@ DISTANT = ("distant_kl", "shared_v", "axis_k")
 PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
-        "four_detail", "root_pair", "quartet_match", "conditional_grid", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
+        "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
         "walsh_v", "sparse_lift", "zero_sum", "decision_projection", "gate_contrast", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "zero_jacobian", "projected_value", "trellis_side", "v_factor")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
@@ -403,11 +403,12 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("v_factor", "quartet_match", "conditional_grid", "key_procrustes", "zero_jacobian"):
+    if name in ("v_factor", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.binary_v = name == "v_factor"
         aligned.quartet_match = name == "quartet_match"
         aligned.conditional_grid = name == "conditional_grid"
+        aligned.key_pulses = name == "key_pulses"
         aligned.post_repair = {"key_procrustes": key_procrustes, "zero_jacobian": zero_jacobian}.get(name)
         return aligned
     if name == "cue_contrast":
@@ -496,7 +497,13 @@ def factory(parent, name, cap, model=None):
                 self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
                 if name in ("aligned_pair", "trellis_side", "root_pair"):
                     delta = body[0][3][4][3]
-                    self.last_stats["k_step"] = float(delta[0] if self.conditional_grid and isinstance(delta, tuple) else delta)
+                    if (self.conditional_grid or self.key_pulses) and isinstance(delta, tuple):
+                        delta = delta[0]
+                    self.last_stats["k_step"] = float(delta)
+                    if self.key_pulses:
+                        stream = io.BytesIO()
+                        torch.save((*body[0][3][4][1:3], delta), stream)
+                        self.last_stats["coarse_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
                 if name == "aligned_pair":
                     stream = io.BytesIO()
                     torch.save((body[0][3][3], body[0][3][4][:4]), stream)
