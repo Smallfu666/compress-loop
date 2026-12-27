@@ -207,7 +207,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     if name in response.PROFILES or tail_preserved:
         if name in recall.PROFILES:
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
-            if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
+            if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "angle_pair", "four_detail", "cue_fit", "gap_fit", "block_fit", "zero_sum", "minimax_fit", "center_v", "key_swap",
                         "v_pair", "shared_side", "gram_gain", "reflect_k", "walsh_v", "sparse_lift"):
                 parent = "aligned_pair"
@@ -392,15 +392,15 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             if count and name == "paired_side":
                 assert int((packet[2][0] % 2).sum()) == encoder.last_stats["side_paired"]
             assert len(selected) == count
-        elif name == "route_var":
+        elif name in ("route_var", "gradient_response"):
             torch.save(packet[:2], base)
             assert base.getvalue() == previous.read_bytes()
             stats = encoder.last_stats
-            heads = stats["route_heads"]
+            heads = stats["response_heads" if name == "gradient_response" else "route_heads"]
             assert len(packet) == (3 if heads else 2)
             selected_heads = sorted(packet[2][0].tolist()) if heads else []
             assert len(selected_heads) == heads
-            if heads:
+            if heads and name == "route_var":
                 assert min(stats["robust_gain"][:2]) > 0
         elif name == "depth_key":
             torch.save(packet[:2], base)
@@ -558,9 +558,9 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 assert torch.cat(heads).sum().item() == encoder.last_stats["side_heads"]
                 expected = encoder.last_stats["side_before"] - encoder.last_stats["side_after"]
             torch.testing.assert_close(float(gain.sum()), expected, atol=1e-6, rtol=1e-8)
-        elif name in ("depth_key", "route_var"):
+        elif name in ("depth_key", "route_var", "gradient_response"):
             before = aligned_decoder.decompress(body)
-            stream = 1 if name == "route_var" else 0
+            stream = 0 if name == "depth_key" else 1
             changed = torch.cat([(a[stream] != b[stream])[0].flatten(1).any(1)
                                  for a, b in zip(before, restored, strict=True)])
             assert changed.nonzero().flatten().tolist() == selected_heads
@@ -571,7 +571,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert any(not torch.equal(a[stream], b[stream]) for a, b in zip(before, restored, strict=True))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
             assert torch.equal(k[:, :, -64:], new_k[:, :, -64:]) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
-            if name in distill.PROFILES or name in ("exact_v", "copy_v", "ternary_v", "route_var"):
+            if name in distill.PROFILES or name in ("exact_v", "copy_v", "ternary_v", "route_var", "gradient_response"):
                 assert torch.equal(k, new_k)
             elif name in ("exact_k", "copy_k", "value_key", "depth_key"):
                 assert torch.equal(v, new_v)
@@ -586,7 +586,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
-    if name in ("depth_key", "route_var", *omitted_side.PROFILES, "row_kl"):
+    if name in ("depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
         record("recall", arm=name, identical_inner=not rescued, **encoder.last_stats)
     if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit",
                 "block_fit", "zero_sum", "minimax_fit", "key_swap", "gram_gain"):
@@ -723,6 +723,7 @@ def main():
     variant.add_argument("--value-key", action="store_true")
     variant.add_argument("--depth-key", action="store_true")
     variant.add_argument("--row-kl", action="store_true")
+    variant.add_argument("--gradient-response", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
     variant.add_argument("--ternary-side", action="store_true")
     variant.add_argument("--paired-side", action="store_true")
@@ -768,7 +769,7 @@ def main():
               or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-              or args.v_pair or args.shared_side or side_profile or args.row_kl or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v)
+              or args.v_pair or args.shared_side or side_profile or args.row_kl or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -892,6 +893,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "gram_gain")
     elif args.deadzone_v:
         profiles = ("band_repack", "aligned_pair", "deadzone_v")
+    elif args.gradient_response:
+        profiles = ("band_repack", "aligned_pair", "gradient_response")
     elif args.row_kl:
         profiles = ("band_repack", "aligned_pair", "row_kl")
     elif args.flank_side or args.consensus_fit or args.energy_key or args.joint_output or args.zero_innovation:
@@ -1039,7 +1042,7 @@ def main():
                 if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
-                        or args.ternary_v or args.v_pair or args.shared_side or side_profile or args.row_kl or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
+                        or args.ternary_v or args.v_pair or args.shared_side or side_profile or args.row_kl or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
@@ -1102,6 +1105,9 @@ def main():
                 if args.deadzone_v:
                     entropy.check_deadzone()
                     record("deadzone_checks", passed=True)
+                if args.gradient_response:
+                    recall.gradient_response.check()
+                    record("gradient_response_checks", passed=True)
                 if args.row_kl:
                     row_kl.check()
                     record("row_kl_checks", passed=True)
@@ -1285,7 +1291,7 @@ def main():
                        compare_repack=args.residual_bands,
                        aligned_decoder=pairs["aligned_pair"][1] if name in (
                            "suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit", "block_fit",
-                           "zero_sum", "minimax_fit", "key_swap", "gram_gain", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl") else None)
+                           "zero_sum", "minimax_fit", "key_swap", "gram_gain", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response") else None)
             if name in predictor.PROFILES and name not in predictor.ADAPTIVE:
                 assert (out / name / "wire.pt").read_bytes() == (out / "anchor" / "wire.pt").read_bytes()
     elif not existing:
@@ -1299,7 +1305,7 @@ def main():
             or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.angle_pair or args.four_detail or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-            or args.v_pair or args.shared_side or side_profile or args.row_kl or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
+            or args.v_pair or args.shared_side or side_profile or args.row_kl or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
         del pairs["band_repack"]
         if args.flank_side or args.consensus_fit or args.energy_key or args.joint_output or args.zero_innovation:
             del pairs["aligned_pair"]
