@@ -123,6 +123,9 @@ def check():
     x = v.clone()
     x[:, 0] *= 1.125
     x[:, 1] *= .875
+    # A residual outside head zero's contrast can be represented by the other head.
+    w[1, 1] = 1
+    x[:, 0, 1, 1] = -.0625
     _, gain, other, different = _layer((k, x), (k, v), q, w, compare=True)
     assert gain > other and different == 2
     packet = (None, None, None)
