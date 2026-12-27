@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
+from notes.lag_pq import write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -24,7 +24,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "sparse_lift", "zero_sum", "decision_projection", "gate_contrast", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "zero_jacobian", "projected_value", "trellis_side", "v_factor", "novelty_contrast")
+        "walsh_v", "sparse_lift", "zero_sum", "write_distill", "decision_projection", "gate_contrast", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "zero_jacobian", "projected_value", "trellis_side", "v_factor", "novelty_contrast")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -268,7 +268,7 @@ def _consensus(votes, path, stats):
 
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
          round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
-         sources=None, projection=None, gate=None, stats=None):
+         sources=None, projection=None, gate=None, stats=None, match=None):
     device = probes[0][0].device
     if start is None:
         offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
@@ -282,8 +282,9 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         point = _round_fit(offsets, path[-1], round_gaps) if round_gaps is not None and i else offsets
         with torch.enable_grad():
             trial = channel.transform(decoded, point, kinds, rotary, centered, gate)
+            writes = [] if match is not None else None
             logits, values = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
-                                           attention_mask=attention_mask)
+                                           attention_mask=attention_mask, writes=writes)
             student = _read(logits, ids, objective)
             if minimax is not None:
                 teacher, student = teacher[i % 2::2], student[i % 2::2]
@@ -294,7 +295,9 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             else:
                 loss = (_loss(teacher, student, objective) if span_errors is None else
                         _span_huber(teacher, student, span_errors))
-            if gate is not None and i == 0:
+            if match is not None:
+                grad = match.gradient(loss, point, writes)
+            elif gate is not None and i == 0:
                 grad, common = torch.autograd.grad(loss, (point, gate.free))
                 grad = gate.choose(grad, common, stats)
             elif sources is not None and i == 0:
@@ -305,7 +308,7 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
                 del grads
             else:
                 grad, = torch.autograd.grad(loss, point)
-        del trial, logits, student, loss, values
+        del trial, logits, student, loss, values, writes
         if not torch.isfinite(grad).all():
             raise ValueError("nonfinite channel gradient")
         if minimax is not None:
@@ -455,7 +458,7 @@ def factory(parent, name, cap, model=None):
         aligned_mode = name if name in pairing.ALIGNED else None
         if shared_side or name in ("trellis_side", "support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "root_pair", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
-                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "decision_projection", "gate_contrast", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
+                    "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "write_distill", "decision_projection", "gate_contrast", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
             aligned_mode = "aligned_pair"
 
         def unpack(self, extra):
@@ -522,7 +525,7 @@ def factory(parent, name, cap, model=None):
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
             if name in ("aligned_pair", "trellis_side", "shared_side", "span_huber", "round_fit", "four_detail", "root_pair", "cue_fit", "key_swap",
-                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "decision_projection", "gate_contrast", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
+                        "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "write_distill", "decision_projection", "gate_contrast", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
                 self.last_stats["body_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -608,7 +611,15 @@ def factory(parent, name, cap, model=None):
                 return _read(logp, ids, objective)
 
             projection = None
-            if name == "decision_projection":
+            match = None
+            if name == "write_distill":
+                (ids, _), = spans
+                writes = []
+                logp, _ = distill._log_probs(model, kv, ids, writes=writes)
+                fit = [(ids, _read(logp, ids))]
+                match = write_distill.Match(writes)
+                del logp, writes
+            elif name == "decision_projection":
                 (ids, _), = spans
                 logp = distill._log_probs(model, kv, ids)[0]
                 fit = [(ids, _read(logp, ids))]
@@ -651,7 +662,11 @@ def factory(parent, name, cap, model=None):
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
                                balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources,
-                               projection=projection, gate=gate, stats=self.last_stats)
+                               projection=projection, gate=gate, stats=self.last_stats, match=match)
+                if match is not None:
+                    match.report(self.last_stats)
+                if name in ("aligned_pair", "write_distill"):
+                    self.last_stats["path_sha256"] = [hashlib.sha256(q.numpy().tobytes()).hexdigest() for q in path]
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
                 if balance is not None:
