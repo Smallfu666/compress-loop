@@ -511,8 +511,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         elif name == "energy_key":
             before = decoder.decompress(body)
             gains = []
-            for (x, _), (a, v), (b, value) in zip(kv, before, restored, strict=True):
-                assert torch.equal(v, value)
+            for (x, _), (a, v), (b, new_v) in zip(kv, before, restored, strict=True):
+                assert torch.equal(v, new_v)
                 delta = b.double() - a.double()
                 gains.append((delta * (2 * x.double() - a.double() - b.double())).sum((0, 2, 3)))
             gain = torch.stack(gains)
