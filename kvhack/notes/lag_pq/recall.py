@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import gradient_response, suffix_residual, zero_innovation
+from notes.lag_pq import gradient_response, suffix_residual, trellis_side, zero_innovation
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -24,7 +24,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual")
+        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "trellis_side")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -403,13 +403,20 @@ def factory(parent, name, cap, model=None):
         root_pair = name == "root_pair"
         shared_side = name == "shared_side"
         aligned_mode = name if name in pairing.ALIGNED else None
-        if shared_side or name in ("support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
+        if shared_side or name in ("trellis_side", "support_k", "value_key", "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                     "span_huber", "round_fit", "four_detail", "root_pair", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit",
                     "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
             aligned_mode = "aligned_pair"
 
+        def unpack(self, extra):
+            if name == "trellis_side" and len(extra[1]) == 2:
+                return trellis_side.unpack(extra[1], extra[0])
+            return super().unpack(extra)
+
         def _side_wire(self, base, packed, gain, budget, projected, restored):
             wire = super()._side_wire(base, packed, gain, budget, projected, restored)
+            if name == "trellis_side":
+                return trellis_side.select(base, wire, projected, restored, cap * base[0], self.last_stats)
             if self.shared_side:
                 buf = io.BytesIO()
                 torch.save((base, wire), buf)
@@ -433,13 +440,15 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(stats)
             else:
                 body = super().compress(kv, queries, info)
-            if name in ("aligned_pair", "v_pair", "walsh_v", "sparse_lift", "root_pair", "angle_pair", "reflect_k"):
+            if name == "trellis_side" and self.last_stats["trellis"]:
+                self.last_stats["side_groups"] = 4 * (body[0][0] - 1)
+            if name in ("aligned_pair", "trellis_side", "v_pair", "walsh_v", "sparse_lift", "root_pair", "angle_pair", "reflect_k"):
                 stream = io.BytesIO()
                 torch.save(body[0][3][4][1:], stream)
                 self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
-                if name in ("aligned_pair", "root_pair"):
+                if name in ("aligned_pair", "trellis_side", "root_pair"):
                     self.last_stats["k_step"] = float(body[0][3][4][3])
-            if name in ("aligned_pair", "walsh_v", "sparse_lift", "root_pair", "angle_pair"):
+            if name in ("aligned_pair", "trellis_side", "walsh_v", "sparse_lift", "root_pair", "angle_pair"):
                 stream = io.BytesIO()
                 torch.save(body[0][3][3], stream)
                 self.last_stats["v_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
@@ -451,7 +460,7 @@ def factory(parent, name, cap, model=None):
                 buf = io.BytesIO()
                 torch.save((body[0], body[1][0], body[1][2]), buf)
                 self.last_stats["main_mask_table_sha256"] = hashlib.sha256(buf.getbuffer()).hexdigest()
-            if name in ("aligned_pair", "shared_side", "span_huber", "round_fit", "four_detail", "root_pair", "cue_fit", "key_swap",
+            if name in ("aligned_pair", "trellis_side", "shared_side", "span_huber", "round_fit", "four_detail", "root_pair", "cue_fit", "key_swap",
                         "gap_fit", "block_fit", "gram_gain", "reflect_k", "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response"):
                 buf = io.BytesIO()
                 torch.save(body, buf)
@@ -496,10 +505,14 @@ def factory(parent, name, cap, model=None):
                 decoded, received = zero_innovation.read(self, parent.decompress, body)
             else:
                 decoded = super().decompress(body)
-            if name in ("aligned_pair", "shared_side", "sparse_lift"):
+            if name in ("aligned_pair", "trellis_side", "shared_side", "sparse_lift"):
                 self.last_stats["synthesis_error"] = float(sum(
                     (x.float() - y.float()).square().sum() for a, b in zip(kv, decoded, strict=True)
                     for x, y in zip(a, b, strict=True)))
+            if name == "trellis_side":
+                assert torch.equal(torch.stack([t[:, :, 0] for pair in kv for t in pair]),
+                                   torch.stack([t[:, :, 0] for pair in decoded for t in pair]))
+                self.last_stats["exact_sink"] = True
             factors = None
             if name in subspace.PROFILES:
                 kind = subspace.PROFILES[name]
@@ -573,7 +586,7 @@ def factory(parent, name, cap, model=None):
                 code = _fit(model, decoded, fit, kinds)
             if response._size((body, code)) > cap * n:
                 self.last_stats.update(over_budget=True)
-                if name in ("aligned_pair", "gradient_response"):
+                if name in ("aligned_pair", "trellis_side", "gradient_response"):
                     return self._inner(body, None)
                 if name == "ternary_v":
                     return ternary.repair(kv, decoded, queries, (body, None), cap * n, self.last_stats)
@@ -643,7 +656,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats["max_key_mean"] = float(channel.offsets(code[:, 0]).mean(-1).abs().max())
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
-            if name in ("aligned_pair", "gradient_response"):
+            if name in ("aligned_pair", "trellis_side", "gradient_response"):
                 packet = self._inner(body, code if accept else None)
                 if sources is None:
                     return packet

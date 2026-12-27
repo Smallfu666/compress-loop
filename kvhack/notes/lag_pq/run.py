@@ -209,7 +209,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
             if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "angle_pair", "four_detail", "root_pair", "cue_fit", "gap_fit", "block_fit", "zero_sum", "minimax_fit", "center_v", "key_swap",
-                        "v_pair", "shared_side", "gram_gain", "reflect_k", "walsh_v", "sparse_lift"):
+                        "v_pair", "shared_side", "trellis_side", "gram_gain", "reflect_k", "walsh_v", "sparse_lift"):
                 parent = "aligned_pair"
             event = "recall"
         elif name in affine.PROFILES:
@@ -226,6 +226,14 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             old_body, _ = torch.load(previous, weights_only=True)
             torch.save(old_body, base)
             assert hashlib.sha256(base.getbuffer()).hexdigest() == encoder.last_stats["body_sha256"]
+        elif name == "trellis_side":
+            old, _ = torch.load(previous, weights_only=True)
+            torch.save(old, base)
+            assert hashlib.sha256(base.getbuffer()).hexdigest() == encoder.last_stats["original_sha256"]
+            new, wire = packet[0]
+            torch.testing.assert_close(old[0], new, atol=0, rtol=0)
+            assert (len(wire) == 2) == encoder.last_stats["trellis"]
+            record(event, arm=name, identical_main=True, **encoder.last_stats)
         elif name == "shared_side":
             old, _ = torch.load(previous, weights_only=True)
             torch.save(old, base)
@@ -503,7 +511,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "copy_gradient", "prefix_split",
                             "span_huber", "round_fit", "angle_pair", "four_detail", "root_pair", "cue_fit", "gap_fit", "block_fit", "zero_sum", "minimax_fit", "center_v", "key_swap",
-                            "v_pair", "shared_side", "gram_gain", "reflect_k", "walsh_v", "sparse_lift") else
+                            "v_pair", "shared_side", "trellis_side", "gram_gain", "reflect_k", "walsh_v", "sparse_lift") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
         if name == "row_kl":
@@ -742,6 +750,7 @@ def main():
     variant.add_argument("--consensus-fit", action="store_true")
     variant.add_argument("--route-var", action="store_true")
     variant.add_argument("--deadzone-v", action="store_true")
+    variant.add_argument("--trellis-side", action="store_true")
     variant.add_argument("--shared-side", action="store_true")
     variant.add_argument("--v-pair", action="store_true")
     variant.add_argument("--walsh-v", action="store_true")
@@ -778,7 +787,7 @@ def main():
               or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.angle_pair or args.four_detail or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-              or args.v_pair or args.shared_side or side_profile or args.row_kl or args.suffix_residual or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v)
+              or args.v_pair or args.shared_side or args.trellis_side or side_profile or args.row_kl or args.suffix_residual or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -914,6 +923,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "omitted_side", side_profile)
     elif side_profile:
         profiles = ("band_repack", "aligned_pair", side_profile)
+    elif args.trellis_side:
+        profiles = ("band_repack", "aligned_pair", "trellis_side")
     elif args.shared_side:
         profiles = ("band_repack", "aligned_pair", "shared_side")
     elif args.v_pair:
@@ -1055,7 +1066,7 @@ def main():
                 if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.angle_pair or args.four_detail or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
-                        or args.ternary_v or args.v_pair or args.shared_side or side_profile or args.row_kl or args.suffix_residual or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
+                        or args.ternary_v or args.v_pair or args.shared_side or args.trellis_side or side_profile or args.row_kl or args.suffix_residual or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
@@ -1154,6 +1165,9 @@ def main():
                 if args.ternary_side:
                     omitted_side.check(frozen, ternary=True)
                     record("ternary_side_checks", passed=True)
+                if args.trellis_side:
+                    recall.trellis_side.check()
+                    record("trellis_side_checks", passed=True)
                 if args.shared_side:
                     side.check_share(frozen.Frozen.unpack)
                     record("shared_side_checks", passed=True)
@@ -1324,7 +1338,7 @@ def main():
             or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.angle_pair or args.four_detail or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
-            or args.v_pair or args.shared_side or side_profile or args.row_kl or args.suffix_residual or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
+            or args.v_pair or args.shared_side or args.trellis_side or side_profile or args.row_kl or args.suffix_residual or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
         del pairs["band_repack"]
         if args.flank_side or args.consensus_fit or args.energy_key or args.joint_output or args.zero_innovation:
             del pairs["aligned_pair"]
