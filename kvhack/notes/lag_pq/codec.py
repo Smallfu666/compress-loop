@@ -106,6 +106,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
 
     class Codec(frozen.Frozen):
         frozen_ops = frozen
+        received = None
         root_weight = 1.
         information = None
         signed_order = False
@@ -168,6 +169,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 if self.four_detail:
                     extra.extend(pairing.four_details(plan))
                 plan.extend(extra)
+            if self.received is not None:
+                self.received.append((z.clone(), plan))
             _rotate(z, reversed(plan))
             if weights is not None:
                 z.div_(weights)

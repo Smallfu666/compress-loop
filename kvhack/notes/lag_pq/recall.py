@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from notes.lag_pq import zero_innovation
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -475,7 +476,10 @@ def factory(parent, name, cap, model=None):
                     self.last_stats.update(flank_eligible=0, flank_rows=0, flank_gain=0.)
             if n < 193:
                 return body, None
-            decoded = super().decompress(body)
+            if name == "zero_innovation":
+                decoded, received = zero_innovation.read(self, parent.decompress, body)
+            else:
+                decoded = super().decompress(body)
             if name in ("aligned_pair", "shared_side", "sparse_lift"):
                 self.last_stats["synthesis_error"] = float(sum(
                     (x.float() - y.float()).square().sum() for a, b in zip(kv, decoded, strict=True)
@@ -629,13 +633,15 @@ def factory(parent, name, cap, model=None):
                 if name in omitted_side.PROFILES:
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "flank_side", "consensus_fit", "energy_key", "joint_output"):
+                    if name in ("omitted_side", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
-                    if name in ("energy_key", "joint_output"):
+                    if name in ("energy_key", "joint_output", "zero_innovation"):
                         if len(first) == 3:
                             omitted_side.apply(self.frozen_ops, self.side, current, body[1][0], first[2])
+                        if name == "zero_innovation":
+                            return zero_innovation.extend(self, received, kv, current, first, cap * n, self.last_stats)
                         if name == "joint_output":
                             weights = (layer.self_attn.o_proj.weight for layer in model.model.layers)
                             return joint_output.extend(kv, current, queries, weights, first, cap * n, self.last_stats)
@@ -682,6 +688,9 @@ def factory(parent, name, cap, model=None):
             return body, code if accept else None
 
         def decompress(self, packet):
+            if name == "zero_innovation" and len(packet) == 4:
+                cache, received = zero_innovation.read(self, Recall.decompress, packet[:3])
+                return zero_innovation.apply(self, received, cache, packet[0][0], packet[3])
             if name == "joint_output" and len(packet) == 4:
                 return joint_output.apply(self.decompress(packet[:3]), packet[3])
             if name == "energy_key" and len(packet) == 4:
