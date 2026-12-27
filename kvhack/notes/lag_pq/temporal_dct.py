@@ -175,6 +175,8 @@ def check():
             continue
         raise AssertionError("accepted invalid temporal DCT payload")
     old = torch.full_like(x[0, :, 1:-64], 256.)
+    assert _update(old, phi[:, :2].float(), code[0])[0, 0, :2].tolist() == [256., 255.]
+    old.fill_(384.)
     assert torch.equal(_update(old, phi[:, :2].float(), code[0]), old)
     restored = _apply(cache, code, 244)
     verify(kv, [(x, x)], restored, stats)
