@@ -32,8 +32,8 @@ def unpack(payload):
     return torch.where(positive, scale, -scale)
 
 
-def apply(decoded, code, *, distant_keys=False, axis=False):
-    if code is None and not distant_keys:
+def apply(decoded, code, *, distant_keys=False, axis=False, require_change=False):
+    if code is None and not distant_keys and not require_change:
         return decoded
     if not isinstance(code, tuple) or len(code) != (3 if axis else 2):
         raise ValueError("invalid sign packet")
@@ -41,7 +41,7 @@ def apply(decoded, code, *, distant_keys=False, axis=False):
     n = decoded[0][1].size(2)
     m = n - 1 - (DISTANT_TAIL if distant_keys else 64)
     if (m <= 0 or not isinstance(ids, torch.Tensor) or ids.device.type != "cpu" or ids.dtype != torch.int32
-            or ids.ndim != 1 or (distant_keys and not len(ids))
+            or ids.ndim != 1 or ((distant_keys or require_change) and not len(ids))
             or not isinstance(payload, torch.Tensor) or payload.shape != ((len(ids),) if axis else (len(ids), 18))
             or not ((ids >= 0) & (ids < len(decoded) * 8 * m)).all()):
         raise ValueError("invalid sign indices")
@@ -66,7 +66,15 @@ def apply(decoded, code, *, distant_keys=False, axis=False):
     for pair, idx, rows in zip(decoded, index.cuda().split(counts), order.cuda().split(counts), strict=True):
         if len(idx):
             stream = pair[0 if distant_keys else 1]
-            stream[0, idx // m % 8, 1 + idx % m] += values[rows]
+            at = (0, idx // m % 8, 1 + idx % m)
+            if not require_change:
+                stream[at] += values[rows]
+                continue
+            old = stream[at]
+            new = (old.float() + values[rows]).bfloat16()
+            if not (torch.isfinite(new).all() and (new != old).any(-1).all()):
+                raise ValueError("invalid or ineffective sign update")
+            stream[at] = new
     return decoded
 
 
