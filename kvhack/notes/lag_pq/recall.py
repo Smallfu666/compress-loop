@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import gradient_response, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation
+from notes.lag_pq import gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -24,7 +24,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "projected_value", "trellis_side", "v_factor")
+        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "projected_value", "trellis_side", "v_factor")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -395,10 +395,11 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("v_factor", "quartet_match"):
+    if name in ("v_factor", "quartet_match", "key_procrustes"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.binary_v = name == "v_factor"
         aligned.quartet_match = name == "quartet_match"
+        aligned.procrustes = name == "key_procrustes"
         return aligned
     if name == "projected_value":
         return projected_value.factory(factory(parent, "aligned_pair", cap, model), cap, model)
@@ -420,6 +421,7 @@ def factory(parent, name, cap, model=None):
         signed_order = name in SURPRISE
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
+        procrustes = False
         deadzone_v = name == "deadzone_v"
         v_pair = name == "v_pair"
         walsh_v = name == "walsh_v"
@@ -626,6 +628,8 @@ def factory(parent, name, cap, model=None):
                 code = _fit(model, decoded, fit, kinds)
             if response._size((body, code)) > cap * n:
                 self.last_stats.update(over_budget=True)
+                if self.procrustes:
+                    return key_procrustes.repair(kv, decoded, self._inner(body, None), cap * n, self.last_stats)
                 if name in ("aligned_pair", "trellis_side", "gradient_response"):
                     return self._inner(body, None)
                 if name == "ternary_v":
@@ -712,6 +716,9 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             if name in ("aligned_pair", "trellis_side", "gradient_response"):
                 packet = self._inner(body, code if accept else None)
+                if self.procrustes:
+                    current = channel.apply(decoded, packet[1], kinds)
+                    return key_procrustes.repair(kv, current, packet, cap * n, self.last_stats)
                 if sources is None:
                     return packet
                 current = channel.apply(decoded, packet[1], kinds)
@@ -788,6 +795,8 @@ def factory(parent, name, cap, model=None):
             return body, code
 
         def decompress(self, packet):
+            if self.procrustes and len(packet) == 3:
+                return key_procrustes.apply(self.decompress(packet[:2]), packet[2])
             if name == "gradient_response" and len(packet) == 3:
                 return gradient_response.apply(self.decompress(packet[:2]), packet[2])
             if name == "zero_innovation" and len(packet) == 4:
