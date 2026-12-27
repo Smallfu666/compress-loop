@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import anchor, attention, feedback, moments, pairing, pq, predictor, probe, rates, side, value
+from notes.lag_pq import anchor, attention, feedback, moments, pairing, pq, predictor, probe, rates, side, v_factor, value
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import BASE_STEP, _plan, _rotate
 
@@ -114,6 +114,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         key_plane = False
         deadzone_v = False
         v_pair = False
+        binary_v = False
         walsh_v = False
         sparse_lift = False
         prefix_split = False
@@ -151,8 +152,13 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 flags = _priority(keys, self.information)
             (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
             if rate:
-                z = rates.decode(ids, scales, self.books, n - 1, weighted_values=self.far_kind == 1,
+                if self.binary_v and (not isinstance(scales, tuple) or len(scales) not in (4, 5)):
+                    raise ValueError("invalid V factor stream")
+                extra = scales[:4] if self.binary_v else scales
+                z = rates.decode(ids, extra, self.books, n - 1, weighted_values=self.far_kind == 1,
                                  v_pair=self.v_pair, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift, reflect_k=self.reflect_k)
+                if self.binary_v and len(scales) == 5:
+                    v_factor.apply(z, scales[4], scales[0])
             elif fp32:
                 if ids.shape != (n - 1, 3072) or ids.dtype != torch.float32 or scales is not None:
                     raise ValueError("invalid FP32 control")
@@ -293,6 +299,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                                             key_gain=gain if self.far_kind == 0 and not self.key_plane else key_gain,
                                             plane_gain=gain if self.key_plane else None,
                                             value_gain=gain if self.far_kind == 1 else None,
+                                            factor_header=(first, keys, order, sizes) if self.binary_v else None,
                                             stats=self.last_stats if innovation else None)
             elif fp32:
                 values = [part for k, v, cross in codes
