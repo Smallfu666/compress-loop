@@ -202,7 +202,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     buf = io.BytesIO()
     queries = [harness.ST["queries"][i] for i in range(len(kv))]
     packet = encoder.compress(kv, queries, {"input_ids": ids[None]})
-    rescued = name == "consensus_fit" and encoder.last_stats["rescued"]
+    changed_step = ((name == "consensus_fit" and encoder.last_stats["rescued"]) or
+                    (name == "greedy_regret" and encoder.last_stats["switched"]))
     tail_preserved = name in (*distill.PROFILES, *repairs.PROFILES, *affine.PROFILES, *recall.PROFILES)
     if name in response.PROFILES or tail_preserved:
         if name in recall.PROFILES:
@@ -401,9 +402,12 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             selected = sorted((packet[3][0] // 4 + 1).tolist()) if count else []
             assert len(selected) == count
         elif name in omitted_side.PROFILES:
-            if rescued:
+            if changed_step:
                 original, code = torch.load(previous, weights_only=True)
-                assert code is None
+                if name == "consensus_fit":
+                    assert code is None
+                else:
+                    assert code is not None and not torch.equal(code, packet[1])
                 torch.save(original, base)
                 assert hashlib.sha256(base.getbuffer()).hexdigest() == encoder.last_stats["body_sha256"]
             else:
@@ -571,7 +575,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert (gain >= 0).all() and int((gain > 0).sum()) == encoder.last_stats["energy_heads"]
             torch.testing.assert_close(float(gain.sum()), encoder.last_stats["energy_gain"], atol=1e-6, rtol=1e-8)
         elif name in omitted_side.PROFILES:
-            if rescued:
+            if changed_step:
                 body = torch.load(out / "wire.pt", weights_only=True)[:2]
             before = (decoder if name == "flank_side" else aligned_decoder).decompress(body)
             changed = torch.zeros(len(ids), dtype=torch.bool, device="cuda")
@@ -626,7 +630,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
     if name in ("depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "projected_value"):
-        record("recall", arm=name, identical_inner=not rescued, **encoder.last_stats)
+        record("recall", arm=name, identical_inner=not changed_step, **encoder.last_stats)
     if name in ("suffix_pair", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit",
                 "block_fit", "zero_sum", "minimax_fit", "key_swap", "gram_gain"):
         control = aligned_decoder.decompress(torch.load(out / "wire.pt", weights_only=True))
@@ -773,6 +777,7 @@ def main():
     variant.add_argument("--energy-key", action="store_true")
     variant.add_argument("--flank-side", action="store_true")
     variant.add_argument("--consensus-fit", action="store_true")
+    variant.add_argument("--greedy-regret", action="store_true")
     variant.add_argument("--route-var", action="store_true")
     variant.add_argument("--deadzone-v", action="store_true")
     variant.add_argument("--v-factor", action="store_true")
@@ -947,7 +952,7 @@ def main():
         profiles = ("band_repack", "aligned_pair", "gradient_response")
     elif args.row_kl:
         profiles = ("band_repack", "aligned_pair", "row_kl")
-    elif args.flank_side or args.consensus_fit or args.energy_key or args.joint_output or args.zero_innovation:
+    elif args.flank_side or args.consensus_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
         profiles = ("band_repack", "aligned_pair", "omitted_side", side_profile)
     elif side_profile:
         profiles = ("band_repack", "aligned_pair", side_profile)
@@ -1183,6 +1188,9 @@ def main():
                 if args.consensus_fit:
                     recall.check_consensus()
                     record("consensus_fit_checks", passed=True)
+                if args.greedy_regret:
+                    recall.check_greedy_regret()
+                    record("greedy_regret_checks", passed=True)
                 if args.joint_output:
                     recall.joint_output.check()
                     record("joint_output_checks", passed=True)
@@ -1376,7 +1384,7 @@ def main():
             or args.round_fit or args.angle_pair or args.four_detail or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
             or args.v_pair or args.shared_side or args.trellis_side or args.v_factor or side_profile or args.row_kl or args.suffix_residual or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.minimax_fit or args.center_v):
         del pairs["band_repack"]
-        if args.flank_side or args.consensus_fit or args.energy_key or args.joint_output or args.zero_innovation:
+        if args.flank_side or args.consensus_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
             del pairs["aligned_pair"]
     if args.separate:
         separation.check()

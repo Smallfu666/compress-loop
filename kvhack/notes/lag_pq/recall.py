@@ -152,6 +152,28 @@ def _checkpoint(a, b, path):
     return min(eligible, key=lambda i: max(path[i][0] / a, path[i][1] / b), default=None)
 
 
+def _regret(teacher, student):
+    top, choice = student.max(-1, keepdim=True)
+    best = teacher.amax(-1)
+    chosen = teacher.gather(-1, choice).squeeze(-1)
+    if not torch.isfinite(top).all() or not torch.isfinite(best).all() or not torch.isfinite(chosen).all():
+        raise ValueError("nonfinite greedy prediction")
+    return (best.double().exp() - chosen.double().exp()).mean(1).tolist()
+
+
+def _override(a, b, path, original, regrets):
+    if not all(0 <= r <= 1 for row in regrets for r in row):
+        raise ValueError("invalid greedy regret")
+    if original is None:
+        return None
+    base = regrets[original]
+    choices = []
+    for i, ((x, y), row) in enumerate(zip(path, regrets, strict=True)):
+        if x < a and y < b and row != base and all(u <= v for u, v in zip(row, base, strict=True)):
+            choices.append((sum(row), max(x / a, y / b), i))
+    return min(choices)[2] if choices else original
+
+
 def _span_huber(teacher, student, history):
     mse = (teacher - student).clamp_min(0).square().mean(dim=1)
     history.append(mse.detach().tolist())
@@ -503,6 +525,8 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(side_rows=0, side_heads=0, side_counts=[0] * 4, side_before=0., side_after=0.)
                 if name == "consensus_fit":
                     self.last_stats["rescued"] = False
+                if name == "greedy_regret":
+                    self.last_stats["switched"] = False
                 if name == "ternary_side":
                     self.last_stats["side_zeros"] = 0
                 if name == "paired_side":
@@ -547,8 +571,11 @@ def factory(parent, name, cap, model=None):
             if name == "cue_fit":
                 spans[0] = _cue_fit(info["input_ids"], self.last_stats), spans[0][1]
 
-            def read(cache, ids):
-                return _read(distill._log_probs(model, cache, ids)[0], ids, objective)
+            def read(cache, ids, step=None):
+                logp = distill._log_probs(model, cache, ids)[0]
+                if step is not None and name == "greedy_regret":
+                    regrets[step] = _regret(held_rows, logp.reshape(8, 8, -1)[:, 3:7])
+                return _read(logp, ids, objective)
 
             fit = [(ids, read(kv, ids)) for ids, _ in spans]
             path = [] if name in PATH else None
@@ -602,24 +629,38 @@ def factory(parent, name, cap, model=None):
                     return ternary.repair(kv, decoded, queries, (body, None), cap * n, self.last_stats)
                 return body, None
             trial = channel.apply(decoded, code, kinds, rotary, centered)
-            held = [(ids, read(kv, ids)) for _, ids in spans]
+            if name == "greedy_regret":
+                (_, ids), = spans
+                logp = distill._log_probs(model, kv, ids)[0]
+                held = [(ids, _read(logp, ids))]
+                held_rows = logp.reshape(8, 8, -1)[:, 3:7].contiguous()
+                del logp
+                regrets = [None] * len(path)
+            else:
+                held = [(ids, read(kv, ids)) for _, ids in spans]
             if objective:
                 counts = [int((scores[1] > 0).sum()) for _, scores in (fit[0], held[0])]
                 self.last_stats.update(positive_margins=counts)
 
-            def mean_loss(cache, probes):
-                return sum(float(_loss(y, read(cache, ids), objective)) for ids, y in probes) / len(probes)
+            def mean_loss(cache, probes, step=None):
+                return sum(float(_loss(y, read(cache, ids, step), objective)) for ids, y in probes) / len(probes)
 
-            def losses(cache):
-                return mean_loss(cache, fit), mean_loss(cache, held)
+            def losses(cache, step=None):
+                return mean_loss(cache, fit), mean_loss(cache, held, step)
 
             a, b = losses(decoded)
-            c, d = losses(trial)
+            c, d = losses(trial, -1)
             if not all(map(math.isfinite, (a, b, c, d))):
                 raise ValueError("nonfinite recall loss")
             if path is not None:
-                scores = [losses(channel.apply(decoded, q, kinds, rotary, centered)) for q in path[:-1]] + [(c, d)]
+                scores = [losses(channel.apply(decoded, q, kinds, rotary, centered), i)
+                          for i, q in enumerate(path[:-1])] + [(c, d)]
                 index = _checkpoint(a, b, scores)
+                if name == "greedy_regret":
+                    original = index
+                    index = _override(a, b, scores, original, regrets)
+                    self.last_stats.update(regrets=regrets, switched=index != original,
+                                           original_step=None if original is None else original + 1)
                 self.last_stats.update(path_losses=scores, chosen_step=None if index is None else index + 1)
                 if index is not None:
                     code, (c, d) = path[index], scores[index]
@@ -680,7 +721,7 @@ def factory(parent, name, cap, model=None):
                 if name in omitted_side.PROFILES:
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation"):
+                    if name in ("omitted_side", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
@@ -865,6 +906,26 @@ def check_cue_fit():
     ids[0, 25] = 5
     assert torch.equal(_cue_fit(ids, stats), _probes(ids)[0])
     assert stats == dict(cue_before=0, cue_after=0, cue_moved=0)
+
+
+def check_greedy_regret():
+    teacher = torch.tensor([[[.2, .8], [.49, .51]], [[.5, .5], [.8, .2]]], device="cuda").log()
+    ties = torch.zeros_like(teacher)
+    high, zero = _regret(teacher, ties)
+    assert abs(high - .31) < 1e-6 and zero == 0
+    assert _regret(teacher, teacher) == [0., 0.]
+    assert _regret(teacher, -teacher)[1] > .29
+    scores = [(1., 1.), (2., 2.), (3., 2.), (2., 2.), (4., 0.), (3., 3.)]
+    rows = [[.5, .2], [.1, .3], [.5, .2], [.5, .2], [0., 0.], [.2, .1]]
+    assert _override(4., 4., scores, 0, rows) == 5
+    rows[5] = rows[0]
+    assert _override(4., 4., scores, 0, rows) == 0
+    rows[1:4] = [[.1, .1]] * 3
+    scores[5] = (.5, .5)
+    assert _override(4., 4., scores, _checkpoint(4., 4., scores), rows) == 1
+    scores[5] = (3., 3.)
+    assert _override(2., 2., scores, 0, rows) == 0
+    assert _override(1., 1., scores, None, rows) is None
 
 
 def check_consensus():
