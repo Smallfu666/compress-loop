@@ -105,6 +105,8 @@ def main():
         assert row["id"] == item["id"] and all(row[k] == base[k] for k in ("id", "n", "orig"))
         assert row["orig"] == row["n"] * 147456 and row["nbytes"] > 0
         row["reference"] = base["score"]
+        if args.arm == "shared_adapter":
+            recall.shared_adapter.check_features(encoder, decoder)
         capture.save(out, row, encoder.last_stats["accepted"])
         groups[row["length"]].append(row)
         record("item", arm=args.arm, item_hash=digest, details=encoder.last_stats, **{k: row[k] for k in
