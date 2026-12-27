@@ -2,7 +2,7 @@ import math
 
 import torch
 
-from notes.lag_pq import entropy, grid, lift, moments, pq, predictor, pulses, quartet, reflect, v_factor, value
+from notes.lag_pq import entropy, grid, lift, moments, novelty, pq, predictor, pulses, quartet, reflect, v_factor, value
 
 
 PROFILES = {
@@ -329,7 +329,7 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
            key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False, gram_gain=False, walsh_v=False,
-           reflect_k=False, sparse_lift=False, factor_header=None, quartets=None, conditional_grid=False, key_pulses=False):
+           reflect_k=False, sparse_lift=False, factor_header=None, contrast_plan=None, quartets=None, conditional_grid=False, key_pulses=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve = key_packet(
@@ -399,7 +399,10 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
             step = (step, *table)
             stats["v_paid"] += lift.TABLE
         data = symbols, (step, weights.cpu(), packet, delta)
-        if factor_header is not None:
+        if contrast_plan is not None:
+            data = novelty.extend(factor_header, data, groups, v, restored, PROFILES[name][0] * (len(v) + 1),
+                                  stats, contrast_plan)
+        elif factor_header is not None:
             data = v_factor.extend(factor_header, data, groups, v, restored, PROFILES[name][0] * (len(v) + 1), stats)
         return data, groups
     refit = innovation in ("row_refit", "matched_refit")

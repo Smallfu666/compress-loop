@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import anchor, attention, feedback, moments, pairing, pq, predictor, probe, rates, side, v_factor, value
+from notes.lag_pq import anchor, attention, feedback, moments, novelty, pairing, pq, predictor, probe, rates, side, v_factor, value
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import BASE_STEP, _plan, _rotate
 
@@ -115,6 +115,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         deadzone_v = False
         v_pair = False
         binary_v = False
+        novelty_v = False
         walsh_v = False
         sparse_lift = False
         prefix_split = False
@@ -155,9 +156,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 flags = _priority(keys, self.information)
             (roots, plan), weights = _plan(order.tolist(), sizes.tolist(), "cuda", flags, 2 * BASE_STEP)
             if rate:
-                if self.binary_v and (not isinstance(scales, tuple) or len(scales) not in (4, 5)):
+                extended = self.binary_v or self.novelty_v
+                if extended and (not isinstance(scales, tuple) or len(scales) not in (4, 5)):
                     raise ValueError("invalid V factor stream")
-                extra = scales[:4] if self.binary_v else scales
+                extra = scales[:4] if extended else scales
                 z = rates.decode(ids, extra, self.books, n - 1, weighted_values=self.far_kind == 1,
                                  v_pair=self.v_pair, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift,
                                  reflect_k=self.reflect_k, conditional_grid=self.conditional_grid, key_pulses=self.key_pulses)
@@ -182,6 +184,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 if self.root_pair:
                     extra.extend(pairing.root_level(order, sizes, roots))
                 plan.extend(extra)
+                if self.novelty_v and len(scales) == 5:
+                    novelty.apply(z, scales[4], scales[0], order, sizes, plan)
             if self.received is not None:
                 self.received.append((z.clone(), plan))
             _rotate(z, reversed(plan))
@@ -305,7 +309,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                                             key_gain=gain if self.far_kind == 0 and not self.key_plane else key_gain,
                                             plane_gain=gain if self.key_plane else None,
                                             value_gain=gain if self.far_kind == 1 else None,
-                                            factor_header=(first, keys, order, sizes) if self.binary_v else None,
+                                            factor_header=(first, keys, order, sizes) if self.binary_v or self.novelty_v else None,
+                                            contrast_plan=plan + extra if self.novelty_v else None,
                                             stats=self.last_stats if innovation else None)
             elif fp32:
                 values = [part for k, v, cross in codes

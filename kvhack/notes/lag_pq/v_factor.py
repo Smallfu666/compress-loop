@@ -64,21 +64,27 @@ def apply(z, code, step):
     z.view(m, 2, 1536)[:, :, 1024:].add_(decode(code, m, step).view(m, 2, 512))
 
 
-def extend(header, data, groups, target, coarse, limit, stats):
+def reserved_size(header, data, groups, m, code):
     first, keys, order, sizes = header
     symbols, extra = data
-    m = len(target)
     mask = (m + 1) // 2
     count = (24 * groups - mask + (m + 3) // 4) // 24
     side = (torch.empty(mask, dtype=torch.uint8), torch.empty(count, 24, dtype=torch.uint8),
             torch.empty(4, 384, dtype=torch.float16))
     calibration = torch.empty(36, 2, 8, 64, dtype=torch.uint8)
 
+    main = m + 1, 1., first, (keys, order, sizes, symbols, (*extra, code))
+    return response._size(((main, side), calibration))
+
+
+def extend(header, data, groups, target, coarse, limit, stats):
+    symbols, extra = data
+    m = len(target)
+
     def size(r):
         code = (torch.empty(m, r // 8, dtype=torch.uint8), torch.empty(r, 512, dtype=torch.uint8),
                 torch.empty(r, dtype=torch.float16))
-        main = m + 1, 1., first, (keys, order, sizes, symbols, (*extra, code))
-        return response._size(((main, side), calibration))
+        return reserved_size(header, data, groups, m, code)
 
     rank = capacity(m, limit, size)
     error = target - coarse
