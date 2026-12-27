@@ -195,8 +195,9 @@ def check(frozen):
     (_, fixed), = side.apply(frozen, basis, [(zero.clone(), zero.clone())], mask, packet[2])
     assert torch.equal(fixed, v)
     k.zero_()
-    trial()
-    assert stats["first_sha256"] == stats["packed_sha256"]
+    basis[0] = (0, None, None, torch.zeros_like(a))
+    assert len(trial()) == 3 and stats["first_sha256"] == stats["packed_sha256"]
+    basis[0] = (0, None, None, a)
     q[:, :4, :48, 0] = 8
     k[0, 0, 1:5, 0] = q.new_tensor([6., -3., 2., -4.])
     v[0, 0, 1:5, 0] = q.new_tensor([1., 3., 1., -2.])
