@@ -12,7 +12,8 @@ def _path(weights):
     scores = weights.new_full((len(weights), 4), -torch.inf)
     scores[:, 0] = 0
     history = []
-    for x, y in weights.view(len(weights), -1, 2).unbind(1):
+    for pair in weights.view(len(weights), -1, 2).unbind(1):
+        x, y = pair.unbind(1)
         # Destination 2*u+p has predecessors 2*p+q. Changing q negates both signs.
         diff, total = y - x, x + y
         branch = torch.stack((-total, diff, total, -diff), 1)
