@@ -24,7 +24,7 @@ PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
-        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "projected_value", "trellis_side")
+        "walsh_v", "sparse_lift", "zero_sum", "minimax_fit", "center_v", "angle_pair", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "projected_value", "trellis_side", "v_factor")
 PROFILES = (*channel.PROFILES, *SHRINK, *STABLE, *COVERAGE, *PATH)
 
 
@@ -373,6 +373,10 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
+    if name == "v_factor":
+        aligned = factory(parent, "aligned_pair", cap, model)
+        aligned.binary_v = True
+        return aligned
     if name == "projected_value":
         return projected_value.factory(factory(parent, "aligned_pair", cap, model), cap, model)
     if name == "suffix_residual":
@@ -446,10 +450,14 @@ def factory(parent, name, cap, model=None):
                 self.last_stats["side_groups"] = 4 * (body[0][0] - 1)
             if name in ("aligned_pair", "trellis_side", "v_pair", "walsh_v", "sparse_lift", "root_pair", "angle_pair", "reflect_k"):
                 stream = io.BytesIO()
-                torch.save(body[0][3][4][1:], stream)
+                torch.save(body[0][3][4][1:4], stream)
                 self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
                 if name in ("aligned_pair", "trellis_side", "root_pair"):
                     self.last_stats["k_step"] = float(body[0][3][4][3])
+                if name == "aligned_pair":
+                    stream = io.BytesIO()
+                    torch.save((body[0][3][3], body[0][3][4][:4]), stream)
+                    self.last_stats["entropy_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
             if name in ("aligned_pair", "trellis_side", "walsh_v", "sparse_lift", "root_pair", "angle_pair"):
                 stream = io.BytesIO()
                 torch.save(body[0][3][3], stream)
@@ -511,7 +519,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats["synthesis_error"] = float(sum(
                     (x.float() - y.float()).square().sum() for a, b in zip(kv, decoded, strict=True)
                     for x, y in zip(a, b, strict=True)))
-            if name == "trellis_side":
+            if self.binary_v or name == "trellis_side":
                 assert torch.equal(torch.stack([t[:, :, 0] for pair in kv for t in pair]),
                                    torch.stack([t[:, :, 0] for pair in decoded for t in pair]))
                 self.last_stats["exact_sink"] = True
@@ -729,6 +737,9 @@ def factory(parent, name, cap, model=None):
         def _inner(self, body, code):
             buf = io.BytesIO()
             torch.save((body, code), buf)
+            if self.binary_v and self.last_stats["factor_rank"]:
+                assert buf.tell() <= self.last_stats["reserved_size"] <= cap * body[0][0]
+                assert not self.last_stats["over_budget"]
             self.last_stats.update(inner_bytes=buf.tell(), inner_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
             return body, code
 
