@@ -688,6 +688,9 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(over_budget=True)
                 if self.post_repair is not None:
                     return self._repair(kv, decoded, queries, self._inner(body, None), cap * n, context)
+                if name == "centered_readout":
+                    from notes.lag_pq import centered_readout
+                    return centered_readout.unchanged(self._inner(body, None), self.last_stats)
                 if name == "disjoint_side":
                     packet = self._inner(body, None)
                     digest = self.last_stats["inner_sha256"]
@@ -795,9 +798,10 @@ def factory(parent, name, cap, model=None):
                 if name == "row_kl":
                     return row_kl.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name in omitted_side.PROFILES:
-                    if name == "disjoint_side":
+                    if name in ("disjoint_side", "centered_readout"):
                         return omitted_side.repair(self.frozen_ops, self.side, kv, current, self._inner(*packet),
-                                                   cap * n, self.last_stats, disjoint=True)
+                                                   cap * n, self.last_stats, disjoint=name == "disjoint_side",
+                                                   readout_queries=queries if name == "centered_readout" else None)
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
                     if name in ("omitted_side", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret"):

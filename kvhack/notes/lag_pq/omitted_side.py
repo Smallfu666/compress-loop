@@ -6,7 +6,7 @@ from notes.lag_pq import attention, disjoint_side, mass, response, side
 
 
 PROFILES = ("omitted_side", "ternary_side", "paired_side", "flank_side", "consensus_fit", "energy_key", "joint_output",
-            "zero_innovation", "greedy_regret", "disjoint_side")
+            "zero_innovation", "greedy_regret", "disjoint_side", "centered_readout")
 
 
 def _groups(basis):
@@ -124,7 +124,8 @@ def _allocate(packet, ids, data, limit):
     return result
 
 
-def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=False, paired=False, disjoint=False):
+def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=False, paired=False, disjoint=False,
+           readout_queries=None):
     n = cache[0][0].size(2)
     keep = side._mask(packet[0][1][0], n - 1)[:-64]
     rot = _rotation(frozen, n)
@@ -159,6 +160,9 @@ def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=Fals
     stats.update(side_rows=count, side_heads=int(torch.stack(list(touched.values())).sum()),
                  side_counts=torch.bincount(group[sent], minlength=4).tolist(),
                  side_before=float(before), side_after=float(before) - float(best[sent].sum()))
+    if readout_queries is not None:
+        from notes.lag_pq import centered_readout
+        return centered_readout.replace(frozen, basis, original, cache, readout_queries, result, keep, payloads, stats)
     if disjoint:
         return disjoint_side.extend(groups, result, limit, keep, gains, payloads, stats)
     return result
