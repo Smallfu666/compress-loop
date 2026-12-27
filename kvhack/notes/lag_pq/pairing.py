@@ -116,7 +116,7 @@ def aligned(plan, mode):
     return [(idx[i], idx[j], a, b * s[i] * s[j]) for i, j, a, b in levels]
 
 
-def root_matches(order, sizes):
+def group_ids(order, sizes):
     # Group indices come from the validated permutation, never the lossy predictor labels.
     group = [None] * len(order)
     offset = 0
@@ -124,6 +124,11 @@ def root_matches(order, sizes):
         for row in order[offset:offset + n]:
             group[row] = g
         offset += n
+    return group
+
+
+def root_matches(order, sizes):
+    group = group_ids(order, sizes)
     edges = {}
     for pos, (g, h) in enumerate(zip(group, group[1:])):
         if g == h:
