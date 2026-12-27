@@ -685,6 +685,12 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(over_budget=True)
                 if self.post_repair is not None:
                     return self._repair(kv, decoded, queries, self._inner(body, None), cap * n)
+                if name == "disjoint_side":
+                    packet = self._inner(body, None)
+                    digest = self.last_stats["inner_sha256"]
+                    self.last_stats.update(first_wire=self.last_stats["inner_bytes"], first_sha256=digest,
+                                           packed_sha256=digest, extras=0, beside=0, fresh=0, extra_gain=0., single_gain=0.)
+                    return packet
                 if name in ("aligned_pair", "trellis_side", "gradient_response"):
                     return self._inner(body, None)
                 if name == "ternary_v":
@@ -786,6 +792,9 @@ def factory(parent, name, cap, model=None):
                 if name == "row_kl":
                     return row_kl.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name in omitted_side.PROFILES:
+                    if name == "disjoint_side":
+                        return omitted_side.repair(self.frozen_ops, self.side, kv, current, self._inner(*packet),
+                                                   cap * n, self.last_stats, disjoint=True)
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
                     if name in ("omitted_side", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret"):
@@ -891,7 +900,8 @@ def factory(parent, name, cap, model=None):
                     return signs.apply(cache, patch, distant_keys=True)
                 if name in omitted_side.PROFILES:
                     return omitted_side.apply(self.frozen_ops, self.side, cache, body[1][0], patch,
-                                              ternary=name == "ternary_side", paired=name == "paired_side")
+                                              ternary=name == "ternary_side", paired=name == "paired_side",
+                                              disjoint=name == "disjoint_side")
                 if name == "route_var":
                     return route_var.apply(cache, patch)
                 if name == "value_key":

@@ -2,11 +2,11 @@
 
 import torch
 
-from notes.lag_pq import attention, mass, response, side
+from notes.lag_pq import attention, disjoint_side, mass, response, side
 
 
 PROFILES = ("omitted_side", "ternary_side", "paired_side", "flank_side", "consensus_fit", "energy_key", "joint_output",
-            "zero_innovation", "greedy_regret")
+            "zero_innovation", "greedy_regret", "disjoint_side")
 
 
 def _groups(basis):
@@ -124,11 +124,12 @@ def _allocate(packet, ids, data, limit):
     return result
 
 
-def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=False, paired=False):
+def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=False, paired=False, disjoint=False):
     n = cache[0][0].size(2)
     keep = side._mask(packet[0][1][0], n - 1)[:-64]
     rot = _rotation(frozen, n)
-    proposals = [_propose(frozen, rot, group, original, cache, ternary, paired) for group in _groups(basis)]
+    groups = _groups(basis)
+    proposals = [_propose(frozen, rot, group, original, cache, ternary, paired) for group in groups]
     gains, payloads, changes, modes = zip(*proposals, strict=True)
     gains = torch.stack(gains, 1).cpu()
     if not torch.isfinite(gains).all():
@@ -139,7 +140,8 @@ def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=Fals
     ids = (4 * rows + group[rows]).int()
     if paired:
         ids = 2 * ids + torch.stack(modes, 1).cpu()[rows, group[rows]].int()
-    data = torch.stack(payloads, 1).cpu()[rows, group[rows]]
+    payloads = torch.stack(payloads, 1).cpu()
+    data = payloads[rows, group[rows]]
     result = _allocate(packet, ids, data, limit)
     count = len(result[2][0]) if result is not packet else 0
     sent = rows[:count]
@@ -157,22 +159,27 @@ def repair(frozen, basis, original, cache, packet, limit, stats, *, ternary=Fals
     stats.update(side_rows=count, side_heads=int(torch.stack(list(touched.values())).sum()),
                  side_counts=torch.bincount(group[sent], minlength=4).tolist(),
                  side_before=float(before), side_after=float(before) - float(best[sent].sum()))
+    if disjoint:
+        return disjoint_side.extend(groups, result, limit, keep, gains, payloads, stats)
     return result
 
 
-def apply(frozen, basis, cache, mask, patch, *, ternary=False, paired=False, previous=None):
+def apply(frozen, basis, cache, mask, patch, *, ternary=False, paired=False, previous=None, disjoint=False):
     n = cache[0][0].size(2)
     if (n < 193 or not isinstance(patch, tuple) or len(patch) != 2
             or any(not isinstance(t, torch.Tensor) or t.device.type != "cpu" for t in patch)
             or mask.dtype != torch.uint8 or mask.shape != (n // 2,) or mask.device.type != "cpu"):
         raise ValueError("invalid omitted side packet")
     ids, data = patch
+    packed = disjoint and ids.dtype == torch.uint8
+    if packed:
+        ids = disjoint_side.unpack(ids, _groups(basis), n - 65)
     if paired:
         if ids.dtype != torch.int32 or ids.ndim != 1:
             raise ValueError("invalid paired side indices")
         modes, ids = ids % 2, ids // 2
-    if (ids.dtype != torch.int32 or ids.ndim != 1 or not 0 < len(ids) <= n - 65
-            or (ids < 0).any() or (ids >= 4 * (n - 65)).any() or len((ids // 4).unique()) != len(ids)
+    if (ids.dtype != torch.int32 or ids.ndim != 1 or not 0 < len(ids) <= (4 if packed else 1) * (n - 65)
+            or (ids < 0).any() or (ids >= 4 * (n - 65)).any() or (not packed and len((ids // 4).unique()) != len(ids))
             or side._mask(mask, n - 1).flatten()[ids.long()].any()
             or data.dtype != torch.uint8 or data.shape != (len(ids), 22 if ternary else 14) or not data.is_contiguous()):
         raise ValueError("invalid omitted side indices or payload")
@@ -295,3 +302,36 @@ def check(frozen, *, ternary=False, paired=False):
         except ValueError:
             continue
         raise AssertionError("accepted invalid omitted side packet")
+
+
+def check_disjoint(frozen):
+    disjoint_side.check()
+    n = 196
+    matrix = torch.eye(96, 128, device="cuda")
+    basis = [(8 + i, None, None, matrix) for i in range(4)]
+    blank = torch.zeros(1, 8, n, 128, device="cuda", dtype=torch.bfloat16)
+    target = blank.clone()
+    target[0, :4, 1:-64, :96] = 1
+    mask = torch.zeros(n // 2, dtype=torch.uint8)
+    packet = ((None, (mask,)), None)
+    stats = {}
+    args = frozen, basis, [(blank, target)], [(blank, blank)], packet, 8192, stats
+    first = repair(*args)
+    packed = repair(*args, disjoint=True)
+    bitmap, data = packed[2]
+    assert stats["extras"] == stats["beside"] > 0 and response._size(packed) <= response._size(first)
+    assert disjoint_side._fingerprint(first)[1] == stats["first_sha256"]
+    (_, old), = apply(frozen, basis, [(blank, blank.clone())], mask, first[2])
+    (_, new), = apply(frozen, basis, [(blank, blank.clone())], mask, packed[2], disjoint=True)
+    assert torch.equal(old[:, 0], new[:, 0]) and torch.equal(old[:, 0], target[:, 0])
+    assert float((new != old).sum()) == stats["extra_gain"] == 96 * stats["extras"]
+    assert torch.equal(new[:, :, :1], blank[:, :, :1]) and torch.equal(new[:, :, -64:], blank[:, :, -64:])
+    zero = data.clone()
+    zero[0, :2] = 0
+    for main, bits, payload in ((mask | 1, bitmap, data), (mask, bitmap, data[:-1]),
+                                (mask, bitmap.long(), data), (mask, bitmap, zero)):
+        try:
+            apply(frozen, basis, [(blank, blank.clone())], main, (bits, payload), disjoint=True)
+        except ValueError:
+            continue
+        raise AssertionError("accepted corrupt disjoint patch")
