@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import shared_adapter, continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
+from notes.lag_pq import spatial_gate, shared_adapter, continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
 from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
@@ -20,7 +20,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -406,8 +406,9 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "continuation_mass"):
+    if name in ("spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
+        aligned.spatial = name == "spatial_gate"
         aligned.binary_v = name == "v_factor"
         aligned.novelty_v = name == "novelty_contrast"
         aligned.quartet_match = name == "quartet_match"
@@ -441,6 +442,7 @@ def factory(parent, name, cap, model=None):
         signed_order = name in SURPRISE
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
+        spatial = False
         post_repair = None
         deadzone_v = name == "deadzone_v"
         v_pair = name == "v_pair"
@@ -538,6 +540,8 @@ def factory(parent, name, cap, model=None):
                         self.last_stats["lift_wire"] = buf.tell() - response._size((plain, wire))
             n = body[0][0]
             self.last_stats.update(accepted=False, fit=False, over_budget=False)
+            if self.spatial:
+                self.last_stats.update(spatial_sent=0, spatial_rows=0, spatial_bytes=0)
             if name in DISTANT:
                 self.last_stats.update(distant_rows=0)
             if name == "support_k":
@@ -785,6 +789,15 @@ def factory(parent, name, cap, model=None):
                 return gate.packet(decoded, body, code, cap * n, self.last_stats)
             if name in ("aligned_pair", "trellis_side", "gradient_response"):
                 packet = self._inner(body, code if accept else None)
+                if self.spatial:
+                    ids, teacher = fit[0]
+
+                    def fit_loss(cache):
+                        logits = distill._log_probs(model, cache, ids, track_cache=True)[0]
+                        return _loss(teacher, _read(logits, ids))
+
+                    return spatial_gate.refine(packet, decoded, path, _stable, fit_loss, losses,
+                                               cap * n, self.last_stats)
                 if self.post_repair is not None:
                     current = channel.apply(decoded, packet[1], kinds)
                     return self._repair(kv, current, queries, packet, cap * n, context)
@@ -872,9 +885,14 @@ def factory(parent, name, cap, model=None):
                 assert buf.tell() <= self.last_stats["reserved_size"] <= cap * body[0][0]
                 assert not self.last_stats["over_budget"]
             self.last_stats.update(inner_bytes=buf.tell(), inner_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
+            if self.spatial:
+                self.last_stats["spatial_sha256"] = self.last_stats["inner_sha256"]
             return body, code
 
         def decompress(self, packet):
+            if self.spatial and len(packet) == 3:
+                body, code, bits = packet
+                return spatial_gate.apply(super().decompress(body), body, code, bits)
             if name == "gate_contrast" and len(packet) == 3:
                 body, code, bits = packet
                 if code is None:
