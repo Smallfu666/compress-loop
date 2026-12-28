@@ -20,7 +20,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("subspace_exchange", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -406,8 +406,9 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "continuation_mass"):
+    if name in ("subspace_exchange", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
+        aligned.exchange_k = name == "subspace_exchange"
         aligned.lag_mix = name == "lag_contrast"
         aligned.spatial = name == "spatial_gate"
         aligned.binary_v = name == "v_factor"
@@ -504,7 +505,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats["key_sha256"] = hashlib.sha256(stream.getbuffer()).hexdigest()
                 if name in ("aligned_pair", "trellis_side", "root_pair"):
                     delta = body[0][3][4][3]
-                    if (self.conditional_grid or self.key_pulses) and isinstance(delta, tuple):
+                    if (self.conditional_grid or self.key_pulses or self.exchange_k) and isinstance(delta, tuple):
                         delta = delta[0]
                     self.last_stats["k_step"] = float(delta)
                     if self.key_pulses:
