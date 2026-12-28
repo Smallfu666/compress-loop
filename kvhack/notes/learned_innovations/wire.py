@@ -23,7 +23,7 @@ def tables():
     p[:, 127] *= 2
     p = np.concatenate((p, np.exp(-127.5 * ratio)), axis=1)
     f = 1 + np.floor((M - 256) * p).astype(np.int64)
-    f[:, 127] += M - f.sum(1)
+    f[np.arange(len(f)), p.argmax(1)] += M - f.sum(1)
     assert (f > 0).all() and (f.sum(1) == M).all()
     start = np.cumsum(f, 1) - f
     index = np.repeat(np.tile(np.arange(256, dtype=np.uint8), len(f)), f.ravel())

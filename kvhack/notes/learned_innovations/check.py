@@ -5,6 +5,11 @@ from notes.wide_innovation.check import reject
 
 
 def contract():
+    head = torch.zeros((1, 8, 1, 128), dtype=torch.bfloat16)
+    head[..., 0], head[..., 1] = 1.5, .75
+    raw = codec.quantize_head([(head, head)] * 36)
+    assert raw[:2] == bytes((127, 63)) and len(raw) == wire.HEAD
+    assert codec.read_head(raw)[0, 0, 1].item() == torch.tensor(63 * 194 / 16384).bfloat16().item()
     assert [codec.sources(i) for i in range(6)] == [[], [0], [0, 1], [0, 1, 2], [2, 3, 0, 1], [2, 3, 0, 1, 4]]
     history = {i: torch.tensor([[float(i + 1)]], device="cuda") for i in range(5)}
     parts = [torch.tensor([[10. ** j]], device="cuda") for j in range(5)]

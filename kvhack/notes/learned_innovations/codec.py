@@ -91,9 +91,9 @@ def rotation(n):
 
 def quantize_head(kv):
     x = sink(kv).float()
-    scale = x.abs().amax(-1).clamp_min(1e-12) / 127
-    codes = (x / scale[..., None]).round().clamp(-127, 127).to(torch.int8)
-    return codes.numpy().tobytes() + scale.bfloat16().view(torch.uint8).numpy().tobytes()
+    scale = (x.abs().amax(-1) / 127).clamp_min(1e-12).bfloat16()
+    codes = (x / scale.float()[..., None]).round().clamp(-127, 127).to(torch.int8)
+    return codes.numpy().tobytes() + scale.view(torch.uint8).numpy().tobytes()
 
 
 def read_head(data):
@@ -128,9 +128,9 @@ class KVCompressor:
 
     def plan(self, rate):
         for *_, delta, b, be in self.units:
-            step = rate * delta
+            step = rate * delta.double()
             keep = (b / step >= .02).nonzero().flatten()
-            yield step, keep, classes(step * .25, be), classes(step[keep], b[keep])
+            yield rate * delta, keep, classes(step * .25, be), classes(step[keep], b[keep])
 
     def project(self, kv, n):
         cos, sin = rotation(n)
