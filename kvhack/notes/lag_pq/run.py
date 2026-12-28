@@ -470,7 +470,11 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             count = encoder.last_stats["readout_rows" if name == "centered_readout" else "side_rows"]
             assert len(packet) == (3 if count else 2)
             stride = 8 if name == "paired_side" else 4
-            if name == "disjoint_side" and encoder.last_stats["extras"]:
+            if name == "residual_byte" and encoder.last_stats["refined"]:
+                selection = side._mask(packet[2][0], len(ids) - 65)
+                assert selection.sum().item() == count
+                selected = (selection.any(1).nonzero().flatten() + 1).tolist()
+            elif name == "disjoint_side" and encoder.last_stats["extras"]:
                 selection = side._mask(packet[2][0], len(ids) - 65)
                 assert selection.sum().item() == count + encoder.last_stats["extras"]
                 selected = (selection.any(1).nonzero().flatten() + 1).tolist()
@@ -658,6 +662,8 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 expected = encoder.last_stats["physical_gain"]
             elif name == "flank_side":
                 expected = encoder.last_stats["flank_gain"]
+            elif name == "residual_byte":
+                expected = encoder.last_stats["side_before"] - encoder.last_stats["side_after"] + encoder.last_stats["byte_gain"]
             elif name == "disjoint_side":
                 assert torch.cat(heads).sum().item() >= encoder.last_stats["side_heads"]
                 expected = encoder.last_stats["side_before"] - encoder.last_stats["side_after"] + encoder.last_stats["extra_gain"]
@@ -862,6 +868,7 @@ def main():
     variant.add_argument("--gradient-response", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
     variant.add_argument("--disjoint-side", action="store_true")
+    variant.add_argument("--residual-byte", action="store_true")
     variant.add_argument("--centered-readout", action="store_true")
     variant.add_argument("--ternary-side", action="store_true")
     variant.add_argument("--paired-side", action="store_true")
@@ -1390,6 +1397,10 @@ def main():
                     from notes.lag_pq import centered_readout
                     centered_readout.check(frozen)
                     record("centered_readout_checks", passed=True)
+                if args.residual_byte:
+                    from notes.lag_pq import residual_byte
+                    residual_byte.check(frozen)
+                    record("residual_byte_checks", passed=True)
                 if args.disjoint_side:
                     omitted_side.check_disjoint(frozen)
                     record("disjoint_side_checks", passed=True)
