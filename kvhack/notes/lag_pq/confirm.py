@@ -75,7 +75,7 @@ def main():
                transformers=transformers.__version__)
     for file, digest in ((params, "0fa62cf094fea48c5d2ea728f6bef048f62356ad94e7ace6b14b6239503b4307"),
                          (path, "f3ba95e68be22f8fd2b98a97105dcd27a19a6940d4bf25d91788ad88063e63e0"),
-                         (ref, "a480acd7ef7d9dc63e3627cf29e8f7ffe316b75a62d1463308d7a17e2d09813d" if args.arm == "crossfit_values"
+                         (ref, "a480acd7ef7d9dc63e3627cf29e8f7ffe316b75a62d1463308d7a17e2d09813d" if args.arm in ("crossfit_values", "pooled_values")
                           else "81a56060591aef7d45a5af0ebf330bbe54a885ebe1fd1ef68d5b07a627517a59")):
         assert hashlib.sha256(file.read_bytes()).hexdigest() == digest
     fixed = sum(f.stat().st_size for f in (root / "assets.pt", params, path, ref))
@@ -83,7 +83,8 @@ def main():
     parent = codec.factory(frozen, rate="calibrated", reference=torch.load(ref, weights_only=True),
                            value_model=predictor.load(torch.load(path, weights_only=True)), innovation="band_repack")
     cap = run.packet_cap(args.arm)
-    decoder = recall.factory(parent, args.arm, cap)(torch.load(params, weights_only=True))
+    decoder_arm = "omitted_side" if args.arm == "pooled_values" else args.arm
+    decoder = recall.factory(parent, decoder_arm, cap)(torch.load(params, weights_only=True))
     if args.mode == "replay":
         wires = sorted(out.glob("*/wire.pt"))
         assert wires

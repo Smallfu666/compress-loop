@@ -878,6 +878,7 @@ def main():
     variant.add_argument("--projected-value", action="store_true")
     variant.add_argument("--gradient-response", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
+    variant.add_argument("--pooled-values", action="store_true")
     variant.add_argument("--disjoint-side", action="store_true")
     variant.add_argument("--residual-byte", action="store_true")
     variant.add_argument("--centered-readout", action="store_true")
@@ -1182,7 +1183,8 @@ def main():
         if name in neighbors.PROFILES:
             return neighbors.factory(build, name, correction)
         if name in recall.PROFILES:
-            return recall.factory(build, name, packet_cap(name))
+            decoder = "omitted_side" if name == "pooled_values" else name
+            return recall.factory(build, decoder, packet_cap(name))
         if name in reread.PROFILES:
             return recall.factory(build, "copy_both", packet_cap(name))
         if name in affine.PROFILES:
@@ -1416,6 +1418,10 @@ def main():
                 if side_profile:
                     omitted_side.check(frozen)
                     record("omitted_side_checks", passed=True)
+                if args.pooled_values:
+                    from notes.lag_pq import pooled_values
+                    pooled_values.check(frozen)
+                    record("pooled_values_checks", passed=True)
                 if args.centered_readout:
                     from notes.lag_pq import centered_readout
                     centered_readout.check(frozen)
