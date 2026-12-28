@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import anchor, attention, feedback, moments, novelty, pairing, pq, predictor, probe, rates, side, v_factor, value
+from notes.lag_pq import anchor, attention, feedback, lag_contrast, moments, novelty, pairing, pq, predictor, probe, rates, side, v_factor, value
 from notes.latent_residual.conditional import layout
 from solutions.latent_residual import BASE_STEP, _plan, _rotate
 
@@ -127,6 +127,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         angle_pair = False
         four_detail = False
         root_pair = False
+        lag_mix = False
         quartet_match = False
         conditional_grid = False
         key_pulses = False
@@ -183,6 +184,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     extra.extend(pairing.four_details(plan))
                 if self.root_pair:
                     extra.extend(pairing.root_level(order, sizes, roots))
+                if self.lag_mix:
+                    contrast, _ = lag_contrast.plan(order, sizes, plan, extra)
+                    extra.extend(contrast)
                 plan.extend(extra)
                 if self.novelty_v and len(scales) == 5:
                     novelty.apply(z, scales[4], scales[0], order, sizes, plan)
@@ -254,6 +258,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
             extra = pairing.aligned(plan, self.aligned_mode) if self.aligned_mode else []
             fours = pairing.four_details(plan) if self.four_detail else []
             paired = pairing.root_level(order, sizes, roots) if self.root_pair else []
+            if self.lag_mix:
+                paired, lag_stats = lag_contrast.plan(order, sizes, plan, extra)
             if self.angle_pair:
                 codes = center(original, h, plan, weights)
                 parts = [part for k, v, _ in codes for part in (k, v)]
@@ -275,6 +281,8 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 self.last_stats.update(pairing.energy(codes, roots, plan))
             if self.aligned_mode:
                 self.last_stats.update(aligned_rotations=sum(len(level[0]) for level in extra))
+            if self.lag_mix:
+                self.last_stats.update(lag_stats)
             if self.angle_pair:
                 self.last_stats.update(angle_bytes=angles.nbytes, **angle_stats)
             if self.four_detail:
