@@ -238,7 +238,7 @@ class KVCompressor:
             if unit or len(data) <= 244 * n:
                 self.last_stats = dict(**stats, accepted=stats["nonzero"] > 0, rate=RATES[rate_id],
                                        estimates=estimates, retry=rate_id != choices[0], first_bytes=len(head),
-                                       states=len(streams[0]), words=len(streams[1]), overhead=len(data) - len(packet),
+                                       state_bytes=len(streams[0]), words=len(streams[1]), overhead=len(data) - len(packet),
                                        packet=hashlib.sha256(data).hexdigest())
                 return packet
         raise ValueError("serialized packet exceeds cap")
