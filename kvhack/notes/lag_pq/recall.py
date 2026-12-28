@@ -720,6 +720,10 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(over_budget=True)
                 if self.post_repair is not None:
                     return self._repair(kv, decoded, queries, self._inner(body, None), cap * n, context)
+                if name == "pooled_values":
+                    from notes.lag_pq import pooled_values
+                    return pooled_values.refit(self.frozen_ops, self.side, kv, decoded, self._inner(body, None),
+                                               self.last_stats)
                 if name == "centered_readout":
                     from notes.lag_pq import centered_readout
                     return centered_readout.unchanged(self._inner(body, None), self.last_stats)
@@ -843,6 +847,11 @@ def factory(parent, name, cap, model=None):
                 if name == "row_kl":
                     return row_kl.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name in omitted_side.PROFILES:
+                    if name == "pooled_values":
+                        from notes.lag_pq import pooled_values
+                        first = omitted_side.repair(self.frozen_ops, self.side, kv, current, self._inner(*packet),
+                                                    cap * n, self.last_stats)
+                        return pooled_values.refit(self.frozen_ops, self.side, kv, current, first, self.last_stats)
                     if name == "residual_byte":
                         from notes.lag_pq import residual_byte
                         first = omitted_side.repair(self.frozen_ops, self.side, kv, current, self._inner(*packet),
