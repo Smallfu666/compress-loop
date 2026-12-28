@@ -128,6 +128,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         four_detail = False
         root_pair = False
         lag_mix = False
+        masked_table = False
         quartet_match = False
         conditional_grid = False
         key_pulses = False
@@ -358,6 +359,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     benefit = attention.scores((kv, approx, queries), self.side, restored, (frozen.rope, cos, sin))
                     gain = attention.blend(gain, benefit, rates.ATTENTION[rate])
                 wire = self._side_wire(base, packed, gain, budget, x, restored)
+                if self.masked_table:
+                    from notes.lag_pq import masked_table
+                    wire = masked_table.refit(self, base, wire, kv, approx, cos[1:], sin[1:])
                 if rate in predictor.PROFILES:
                     del approx
                     return predictor.encode(frozen, self, value_model, rate, kv, (base, wire))
