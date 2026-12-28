@@ -45,7 +45,7 @@ def centered_values(decoded, order, sizes, stats=None):
     return directions
 
 
-def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None):
+def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None, spatial=None):
     shift = gate.shift(offsets) if gate is not None else None
     result = []
     for i, pair in enumerate(decoded):
@@ -54,6 +54,8 @@ def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None):
             x = pair[kind]
             values = x[:, :, 1:-64].float()
             delta = offsets[i, j, :, None, :]
+            if spatial is not None:
+                delta = delta * spatial[:, None]
             if kind == 1 and centered is not None:
                 y = values + delta * centered[i]
             else:
@@ -75,7 +77,7 @@ def offsets(code):
     return q * STEP
 
 
-def apply(decoded, code, kinds, rotary=0, centered=None, gate=None):
+def apply(decoded, code, kinds, rotary=0, centered=None, gate=None, spatial=None):
     if code is None:
         return decoded
     x = decoded[0][0]
@@ -84,7 +86,7 @@ def apply(decoded, code, kinds, rotary=0, centered=None, gate=None):
             or code.shape != (len(decoded), len(kinds), 8, 64)
             or ((code & 15) == 15).any() or (code >> 4 == 15).any()):
         raise ValueError("invalid channel calibration")
-    return transform(decoded, offsets(code.to(x.device)), kinds, rotary, centered, gate)
+    return transform(decoded, offsets(code.to(x.device)), kinds, rotary, centered, gate, spatial)
 
 
 @torch.enable_grad()
