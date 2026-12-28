@@ -156,7 +156,8 @@ def check(frozen):
     stats = dict(side_after=206.)
     args = frozen, basis, [(blank, truth)], [(blank, blank)], packet, stats
     updated = refit(*args)
-    assert stats["pool_changes"] == 2 and stats["pool_before"] == 4.5
+    assert stats["pool_changes"] == 2
+    assert stats["pool_before"] == (6**2 + 20**2) / 8
     (_, restored), = side.apply(frozen, basis, [(blank, blank.clone())], mask, updated[2])
     assert (truth.double() - restored.double()).square().sum() == stats["side_after"]
     data[0, :2] = 0
