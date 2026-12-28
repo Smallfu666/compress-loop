@@ -24,7 +24,7 @@ def _logits(model, kv, ids, *, grad=False, track_cache=False, position_ids=None,
         cache.update(key if track_cache else key.detach(), values[-1], i)
     if writes is not None:
         cache.writes = writes
-    logits = model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=64,
+    logits = model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=ids.size(1),
                    position_ids=position_ids, attention_mask=attention_mask).logits
     if writes is not None:
         cache.finish(kv[0][0].size(2))
