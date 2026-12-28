@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Run one command on nano4 from the committed HEAD, wait, and bring back out/.
+# Run one command from the committed HEAD, wait, and bring back out/.
 #
 # Usage: ./x gpu [--gpus N] [--time HH:MM:00] [--partition P] [--pull DIR] [--dry-run] -- <command...>
 #        ./x gpu --resume <jobid> [--pull DIR]
 #   The command runs in a fresh copy of HEAD and must write its results to out/. Its log is out/run.log.
-#   Default: 1 GPU, 00:30:00, partition 8gpus, results in .runs/gpu-<jobid>/.
+#   Default: nano4, 1 GPU, 00:30:00, partition 8gpus, results in .runs/gpu-<jobid>/.
+#   NANO4_HOST=nchc5 requires separate NANO4_CONF (600) and NANO4_STATE (700), uses normal2 and .runs/nchc5/.
 #   --resume waits for a job an earlier run left running, then checks and pulls it.
 #   NANO4_WAIT_MIN minutes to wait for the job (default 600).
 # On a try/ branch the committed notes/<slug>.md must fill its Criteria: line first.
@@ -13,11 +14,13 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(git rev-parse --show-toplevel)"
-CONF="${NANO4_CONF:-$HOME/.config/compress-loop/nano4.env}"
+source "$HERE/cluster.sh"
+RUNS="$ROOT/.runs"
+[ "$NANO4_HOST" = nano4 ] || RUNS="$RUNS/$NANO4_HOST"
 CHUNK=90000
 MAX_B64=20000000
 
-GPUS=1 TIME=00:30:00 PART=8gpus PULL="" DRY=0 RESUME=""
+GPUS=1 TIME=00:30:00 PART=$DEFAULT_PART PULL="" DRY=0 RESUME=""
 while [ $# -gt 0 ]; do
   case $1 in
     --gpus) GPUS=$2; shift 2 ;;
@@ -27,12 +30,12 @@ while [ $# -gt 0 ]; do
     --resume) RESUME=$2; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --) shift; break ;;
-    *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [ "$1" = --help ] && exit 0; exit 2 ;;
+    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; [ "$1" = --help ] && exit 0; exit 2 ;;
   esac
 done
 [ -n "$RESUME" ] || [ $# -ge 1 ] || { echo "gpu: no command after --" >&2; exit 2; }
-[ -f "$CONF" ] || { echo "gpu: $CONF is missing; copy tools/nano4/nano4.env.example" >&2; exit 2; }
-source "$CONF"
+check_resources "$PART" "$GPUS" "$TIME"
+load_config "$PULL"
 export NANO4_ACCOUNT
 
 TMP=$(mktemp -d)
@@ -47,21 +50,24 @@ redact() {
 say() { printf '%s\n' "$*" | redact; }
 die() { say "gpu: $1" >&2; exit "${2:-3}"; }
 q() { printf '%q' "$1"; }
-n4() { timeout -k 5 100 ssh -o BatchMode=yes -o ConnectTimeout=20 nano4 "$1" </dev/null; }
-fail_ssh() { die "$1: ssh nano4 failed. One try only: log in yourself, do not loop." 3; }
+n4() { timeout -k 5 100 ssh "${SSH_OPTS[@]}" "$1" </dev/null; }
+fail_ssh() { die "$1: ssh $NANO4_HOST failed. One try only: log in yourself, do not loop." 3; }
 
 finish() {
   local job=$1 rd=$2 rc=0
-  PULL="${PULL:-$ROOT/.runs/gpu-$job}"
-  bash "$HERE/wait_jobs.sh" --max-min "${NANO4_WAIT_MIN:-600}" --heartbeat "$ROOT/.runs/wait-$job.log" "$job" || rc=$?
+  local results="$RUNS/gpu-$job"
+  [ "$NANO4_HOST" = nano4 ] || results="$results/out"
+  PULL="${PULL:-$results}"
+  bash "$HERE/wait_jobs.sh" --max-min "${NANO4_WAIT_MIN:-600}" --heartbeat "$RUNS/wait-$job.log" "$job" || rc=$?
   if [ "$rc" != 0 ]; then
     say "gpu: job $job has not finished (wait_jobs rc=$rc); it is still yours and nothing was pulled."
-    say "gpu: continue later with: ./x gpu --resume $job"
+    say "gpu: continue with the same config: NANO4_HOST=$NANO4_HOST ./x gpu --resume $job"
     exit 7
   fi
   rc=0
   bash "$HERE/check_done.sh" "$job" "$rd" > "$TMP/done.log" 2>&1 || rc=$?
   redact < "$TMP/done.log"
+  [ "$rc" != 5 ] || fail_ssh "checking job $job"
   mkdir -p "$PULL"
   n4 "echo N4BEGIN; tar czf - -C $(q "$rd")/out . | base64" | awk 'f; /^N4BEGIN$/{f=1}' | base64 -d | tar xzf - -C "$PULL" \
     || fail_ssh "pull of job $job"
@@ -77,8 +83,10 @@ finish() {
 
 if [ -n "$RESUME" ]; then
   [[ "$RESUME" =~ ^[0-9]+$ ]] || die "resume needs a numeric job id" 2
-  INFO="$ROOT/.runs/gpu-$RESUME/job"
+  INFO="$RUNS/gpu-$RESUME/job"
   [ -f "$INFO" ] || die "no saved job $RESUME (looked for $INFO)" 2
+  host=$(sed -n 's/^host=//p' "$INFO")
+  [ "${host:-nano4}" = "$NANO4_HOST" ] || die "saved job belongs to another cluster" 2
   RUSER=$(sed -n 's/^user=//p' "$INFO")
   RD=$(sed -n 's/^remote=//p' "$INFO")
   [ -n "$RD" ] || die "saved job $RESUME has no remote path" 2
@@ -152,6 +160,6 @@ redact < "$TMP/submit.log"
 JOB=$(tail -n 1 "$TMP/submit.log")
 [[ "$JOB" =~ ^[0-9]+$ ]] || die "unexpected sbatch output: $JOB" 5
 
-mkdir -p "$ROOT/.runs/gpu-$JOB"
-printf 'jobid=%s\nremote=%s\nuser=%s\nsha=%s\n' "$JOB" "$RD" "$RUSER" "$SHA" > "$ROOT/.runs/gpu-$JOB/job"
+mkdir -p "$RUNS/gpu-$JOB"
+printf 'jobid=%s\nremote=%s\nuser=%s\nsha=%s\nhost=%s\n' "$JOB" "$RD" "$RUSER" "$SHA" "$NANO4_HOST" > "$RUNS/gpu-$JOB/job"
 finish "$JOB" "$RD"
