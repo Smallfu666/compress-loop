@@ -210,7 +210,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
             if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "temporal_dct", "key_procrustes", "cue_contrast", "shared_adapter", "continuation_mass", "probit_transport", "copy_margin", "zero_jacobian", "projected_value", "deadzone_v", "suffix_pair", "quartet_match", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "angle_pair", "four_detail", "lag_contrast", "root_pair", "cue_fit", "gap_fit", "block_fit", "zero_sum", "write_distill", "branch_distill", "decision_projection", "minimax_fit", "gate_contrast", "spatial_gate", "center_v", "key_swap",
-                        "v_pair", "shared_side", "trellis_side", "v_factor", "novelty_contrast", "gram_gain", "reflect_k", "conditional_grid", "subspace_exchange", "key_pulses", "walsh_v", "sparse_lift"):
+                        "v_pair", "shared_side", "trellis_side", "v_factor", "novelty_contrast", "gram_gain", "reflect_k", "conditional_grid", "subspace_exchange", "parseval_k", "key_pulses", "walsh_v", "sparse_lift"):
                 parent = "aligned_pair"
             event = "recall"
         elif name in affine.PROFILES:
@@ -282,7 +282,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             else:
                 assert not torch.equal(order, old_order)
             assert torch.equal(ids[1:][order.long()], ids[1:][old_order.long()])
-        elif name in ("copy_gradient", "prefix_split", "angle_pair", "four_detail", "lag_contrast", "root_pair", "key_swap", "gram_gain", "reflect_k", "conditional_grid", "subspace_exchange", "key_pulses"):
+        elif name in ("copy_gradient", "prefix_split", "angle_pair", "four_detail", "lag_contrast", "root_pair", "key_swap", "gram_gain", "reflect_k", "conditional_grid", "subspace_exchange", "parseval_k", "key_pulses"):
             (main, _), _ = torch.load(previous, weights_only=True)
             new = packet[0][0]
             torch.testing.assert_close(main[:3], new[:3], atol=0, rtol=0)
@@ -293,7 +293,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             torch.testing.assert_close(main[3][:3], (keys, order, sizes), atol=0, rtol=0)
             old_weights, weights = main[3][4][1], new[3][4][1]
             assert weights.shape == (2048,) and weights.dtype == torch.float16
-            if name == "subspace_exchange":
+            if name in ("subspace_exchange", "parseval_k"):
                 assert torch.equal(old_weights, weights)
                 delta = new[3][4][3]
                 if encoder.last_stats["exchange_bytes"]:
@@ -597,7 +597,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 if name in ("refill_step", *recall.ROOT, *recall.INFORMATION, *recall.SURPRISE, *recall.FAR,
                             *pairing.ALIGNED, "deadzone_v", "suffix_pair", "quartet_match", "copy_gradient", "prefix_split",
                             "span_huber", "round_fit", "angle_pair", "four_detail", "lag_contrast", "root_pair", "cue_fit", "gap_fit", "block_fit", "zero_sum", "write_distill", "branch_distill", "decision_projection", "minimax_fit", "gate_contrast", "spatial_gate", "center_v", "key_swap",
-                            "v_pair", "shared_side", "trellis_side", "v_factor", "novelty_contrast", "gram_gain", "reflect_k", "conditional_grid", "subspace_exchange", "key_pulses", "walsh_v", "sparse_lift") else
+                            "v_pair", "shared_side", "trellis_side", "v_factor", "novelty_contrast", "gram_gain", "reflect_k", "conditional_grid", "subspace_exchange", "parseval_k", "key_pulses", "walsh_v", "sparse_lift") else
                 torch.load(out.parent / parent / "wire.pt", weights_only=True))
         patched = name in recall.DISTANT or name in ("support_k", "value_key", "joint_kl", "mass_k", "ternary_v")
         if name == "row_kl":
@@ -884,6 +884,7 @@ def main():
     variant.add_argument("--quartet-match", action="store_true")
     variant.add_argument("--conditional-grid", action="store_true")
     variant.add_argument("--subspace-exchange", action="store_true")
+    variant.add_argument("--parseval-k", action="store_true")
     variant.add_argument("--key-pulses", action="store_true")
     variant.add_argument("--copy-gradient", action="store_true")
     variant.add_argument("--joint-kl", action="store_true")
@@ -919,7 +920,7 @@ def main():
               or args.haar_precision or args.radial_residual or args.local_information or args.second_view
               or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
               or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
-              or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.subspace_exchange or args.key_pulses
+              or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.subspace_exchange or args.parseval_k or args.key_pulses
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
               or args.v_pair or args.shared_side or args.trellis_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.continuation_mass or args.probit_transport or args.copy_margin or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.gate_contrast or args.spatial_gate or args.center_v)
@@ -1104,6 +1105,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "walsh_v")
     elif args.subspace_exchange:
         profiles = ("band_repack", "aligned_pair", "subspace_exchange")
+    elif args.parseval_k:
+        profiles = ("band_repack", "aligned_pair", "parseval_k")
     elif args.key_pulses:
         profiles = ("band_repack", "aligned_pair", "key_pulses")
     elif args.conditional_grid:
@@ -1240,7 +1243,7 @@ def main():
                 record("context_checks", passed=True, size=value_path.stat().st_size, sha256=digest)
             elif args.copy_calibration or args.prefix_reread or args.recall_shrinkage or stable:
                 recall.check()
-                if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.subspace_exchange or args.key_pulses
+                if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.subspace_exchange or args.parseval_k or args.key_pulses
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap
                         or args.ternary_v or args.v_pair or args.shared_side or args.trellis_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.continuation_mass or args.probit_transport or args.copy_margin or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.gate_contrast or args.spatial_gate or args.center_v):
@@ -1326,6 +1329,9 @@ def main():
                 if args.subspace_exchange:
                     rates.exchange.check()
                     record("subspace_exchange_checks", passed=True)
+                if args.parseval_k:
+                    rates.exchange.check_expansion()
+                    record("parseval_k_checks", passed=True)
                 if args.key_pulses:
                     rates.pulses.check()
                     record("key_pulses_checks", passed=True)
@@ -1587,7 +1593,7 @@ def main():
     if (args.haar_precision or args.radial_residual or args.local_information or args.second_view
             or args.rotary_gain or args.span_margin or args.prefix_subspace or args.surprise_allocation
             or args.far_allocation or args.key_plane or args.distant_kl or args.shared_v or args.axis_k
-            or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.subspace_exchange or args.key_pulses
+            or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.subspace_exchange or args.parseval_k or args.key_pulses
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
             or args.v_pair or args.shared_side or args.trellis_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.continuation_mass or args.probit_transport or args.copy_margin or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.gate_contrast or args.spatial_gate or args.center_v):

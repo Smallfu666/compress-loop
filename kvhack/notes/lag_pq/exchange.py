@@ -1,4 +1,4 @@
-"""Exchange eight prefix-specific key directions with the last entropy group."""
+"""Send eight prefix-specific key directions in a replacement or extra group."""
 import math
 
 import torch
@@ -45,11 +45,26 @@ def _swap(x, u):
     return y
 
 
+def _expand(x, u):
+    t, c = x.double().split((2040, 8), 1)
+    w = t @ u
+    return torch.cat((t - w @ u.T, w, c), 1).float()
+
+
+def _adjoint(x, u):
+    r, w, c = x.double().split((2040, 8, 8), 1)
+    # Quantization moves the residual out of the orthogonal complement.
+    y = torch.cat((r + (w - r @ u) @ u.T, c), 1).float()
+    if not torch.isfinite(y).all():
+        raise ValueError("nonfinite key synthesis")
+    return y
+
+
 def _sse(x, y):
     return float((x.double() - y.double()).square().sum())
 
 
-def prepare(x, budget, stats, codes, weights, reserve):
+def prepare(x, budget, stats, codes, weights, reserve, *, expand=False):
     m = len(x)
     stats.update(exchange_bytes=0, exchange_budget=budget, exchange_pilot=None)
     if m < 16 or budget - DEBIT < 8192 + 16 * m:
@@ -72,11 +87,13 @@ def prepare(x, budget, stats, codes, weights, reserve):
         u = _basis(code)
     except ValueError:
         return x, None
-    rotated = _swap(sample, u)
+    analyze, synthesize = (_expand, _adjoint) if expand else (_swap, _swap)
+    rotated = analyze(sample, u)
     trial, _ = entropy.estimate_step(rotated, budget - DEBIT, m)
     plain = (sample / step).round() * step
-    matched = _swap((rotated / step).round() * step, u)
-    swapped = _swap((rotated / trial).round() * trial, u)
+    matched = synthesize((rotated / step).round() * step, u)
+    quantized = (rotated / trial).round() * trial
+    swapped = synthesize(quantized, u)
     before, after = _sse(sample, plain), _sse(sample, swapped)
     subset = [(None, y[rows], cross) for _, y, cross in codes]
 
@@ -94,19 +111,28 @@ def prepare(x, budget, stats, codes, weights, reserve):
                                    v_matched=error(innovation(matched)), v_trial=error(innovation(swapped)),
                                    carrier_plain=_sse(sample[:, -8:], plain[:, -8:]),
                                    carrier_trial=_sse(sample[:, -8:], swapped[:, -8:]),
-                                   rank_energy=float(rotated[:, -8:].double().square().sum()))
+                                   rank_energy=float(rotated[:, 2040:2048].double().square().sum()))
+    if expand:
+        assert torch.equal(matched[:, -8:], plain[:, -8:])
+        parallel = quantized[:, :2040].double() @ u
+        stats["exchange_pilot"].update(carrier_matched=_sse(sample[:, -8:], matched[:, -8:]),
+                                       projected_sse=float(parallel.square().sum()))
     if after >= before:
         return x, None
     stats["exchange_bytes"] = code.nbytes
-    return _swap(x, u), code
+    return analyze(x, u), code
 
 
-def decode(packet, delta, m):
+def decode(packet, delta, m, *, expand=False):
+    if expand and "plane" in packet:
+        raise ValueError("unexpected bit plane")
     if isinstance(delta, float):
         return entropy.decode(packet, delta, m)
     if not isinstance(delta, tuple) or len(delta) != 2 or not isinstance(delta[0], float) or "plane" in packet:
         raise ValueError("invalid exchange step")
     u = _basis(delta[1])
+    if expand:
+        return _adjoint(entropy.decode(packet, delta[0], m, width=2056), u)
     return _swap(entropy.decode(packet, delta[0], m), u)
 
 
@@ -142,3 +168,38 @@ def check():
     packet, step, received = entropy.encode(_swap(x, u), 100000)
     assert torch.equal(decode(packet, (step, code), len(x)), _swap(received, u))
     assert torch.equal(decode(packet, step, len(x)), received)
+
+
+def check_expansion():
+    check()
+    x = torch.zeros(17, 2048, device="cuda")
+    for rank in (0, 1, 7):
+        x[:rank, :rank] = torch.eye(rank, device=x.device)
+        assert prepare(x, 64000, {}, (), None, None, expand=True)[1] is None
+    vectors = x.new_zeros(2040, 8)
+    vectors[:32] = torch.eye(8, device=x.device).repeat_interleave(4, 0) * .5
+    code = _pack(vectors)
+    u = _basis(code)
+    x[8, -8] = .9
+    x[9, :4] = .4
+    y = _expand(x, u)
+    torch.testing.assert_close(y.double().norm(dim=1), x.double().norm(dim=1))
+    torch.testing.assert_close(_adjoint(y, u), x)
+    assert math.isclose(_sse(x[8], _adjoint(y.round(), u)[8]), .01, abs_tol=1e-6)
+    y[:, :2040] += vectors[:, 0]
+    torch.testing.assert_close(_adjoint(y, u), x)
+    plain, step, received = entropy.encode(x, 64000)
+    assert torch.equal(decode(plain, step, len(x), expand=True), received)
+    for banded in (False, True):
+        packet, step, received = entropy.encode(y, 64000, expanded=True, banded=banded)
+        assert packet["m"][1] == (1028 if banded else 257)
+        assert torch.equal(decode(packet, (step, code), len(x), expand=True), _adjoint(received, u))
+        for bad, spec, expand in ((plain, (step, code), True), (packet, step, True),
+                                  (packet, (step, code), False), (packet, (step, None), True),
+                                  (dict(packet, plane=code), (step, code), True),
+                                  (dict(packet, m=packet["m"][:5] + [1, 0]), (step, code), True)):
+            try:
+                decode(bad, spec, len(x), expand=expand)
+            except ValueError:
+                continue
+            raise AssertionError("invalid expanded stream accepted")

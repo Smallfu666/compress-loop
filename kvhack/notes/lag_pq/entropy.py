@@ -135,10 +135,13 @@ def _restore(symbols, step, table):
     return symbols * step
 
 
-def encode(x, budget: int, *, levels=False, banded=False, deadzone=False):
-    if (x.ndim != 2 or x.shape[1] not in (1024, 2048) or not len(x) or x.dtype != torch.float32
+def encode(x, budget: int, *, levels=False, banded=False, deadzone=False, expanded=False):
+    if expanded and (levels or deadzone):
+        raise ValueError("expanded keys require ordinary scalar symbols")
+    widths = (2056,) if expanded else (1024, 2048)
+    if (x.ndim != 2 or x.shape[1] not in widths or not len(x) or x.dtype != torch.float32
             or not x.is_cuda or not isinstance(budget, int) or budget <= 0):
-        raise ValueError("expected nonempty CUDA rows of width 1024 or 2048 and a positive byte budget")
+        raise ValueError(f"expected nonempty CUDA rows with width in {widths} and a positive byte budget")
     if banded:
         if levels:
             raise ValueError("conditional levels require the original layout")
@@ -255,8 +258,11 @@ def walsh_values(x, coarse, step, budget, stats):
 
 
 def decode(packed, delta, rows, *, width=2048, v_pair=False, walsh_v=False):
-    if not isinstance(width, int) or width not in (1024, 2048) or not 1 <= rows <= 32767:
+    if not isinstance(width, int) or width not in (1024, 2048, 2056) or not 1 <= rows <= 32767:
         raise ValueError("invalid stream dimensions")
+    if width == 2056 and (v_pair or walsh_v or not isinstance(delta, float) or "plane" in packed
+                          or len(packed["m"]) != 7 or packed["m"][5] != 0):
+        raise ValueError("invalid expanded key stream")
     code = None
     if walsh_v and isinstance(delta, tuple):
         if width != 1024 or v_pair or len(delta) != 2 or "plane" in packed:
