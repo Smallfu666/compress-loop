@@ -106,17 +106,16 @@ q() { printf '%q' "$1"; }
 B64=$(printf '%s\n' "$REMOTE" | base64 -w0)
 CMD="printf %s $B64 | base64 -d | bash -s -- $(q "$JOB") $(q "$OUT") $(q "$MARKER") $(q "$EXPECT") $(q "$CELLS") $(q "$RCG") $(q "$STG") $NEED_RC"
 
-ssh_run() {
-  if declare -F ssh > /dev/null; then ssh "$@"
-  else timeout -k 5 "${NANO4_SSH_TIMEOUT:-60}" ssh "$@"; fi
-}
+source "$(dirname "${BASH_SOURCE[0]}")/cluster.sh" || exit 4
 TMP=$(mktemp) || exit 5
 trap 'rm -f "$TMP"' EXIT
-ssh_run -o BatchMode=yes -o ConnectTimeout=20 "${NANO4_HOST:-nano4}" "$CMD" < /dev/null > "$TMP" 2>&1
+ssh_run "$CMD" < /dev/null > "$TMP" 2>&1
 rc=$?
 cat "$TMP"
 if grep -q 'Permission denied' "$TMP"; then
   echo "ssh: socket expired, MFA needed. Ask the human to log in; do not retry." >&2; exit 5
 fi
-grep -q '^VERDICT ' "$TMP" || { echo "ssh failed (rc=$rc), no verdict" >&2; exit 5; }
+if [ "$rc" = 255 ] || ! grep -q '^VERDICT ' "$TMP"; then
+  echo "ssh failed (rc=$rc), no reliable verdict" >&2; exit 5
+fi
 exit "$rc"

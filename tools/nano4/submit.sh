@@ -4,10 +4,11 @@
 # Refuses (exit 9) when the worst case (GPUs x time limit x tasks x rate) would break a cap in your nano4.env.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${NANO4_CONF:-$HOME/.config/compress-loop/nano4.env}"
+source "$HERE/cluster.sh"
+load_config
 STATE_DIR="${NANO4_STATE:-$HOME/.local/state/compress-loop}"
 mkdir -p "$STATE_DIR"
-SSH=(timeout -k 5 90 ssh -o BatchMode=yes -o ConnectTimeout=20 nano4)
+SSH=(timeout -k 5 90 ssh "${SSH_OPTS[@]}")
 die() { echo "nano4_submit: $1" >&2; exit "${2:-9}"; }
 
 [ $# -ge 2 ] || die "usage: submit.sh REMOTE_DIR SCRIPT [sbatch options]" 2
@@ -16,6 +17,13 @@ REMOTE_DIR=$1 SCRIPT=$2; shift 2
 
 name= tlim= gpus= array= part=8gpus
 for o in "$@"; do
+  if [ "$NANO4_HOST" = nchc5 ]; then
+    case $o in
+      --job-name=*|--time=*|--partition=normal2|--gres=gpu:1|--gpus=1|--gpus-per-node=1|--nodes=1) ;;
+      --cpus-per-task=*|--mem=*|--output=*|--exclude=*) ;;
+      *) die "unsupported nchc5 option; use one H200 on one node without arrays" 2 ;;
+    esac
+  fi
   case $o in
     --job-name=*) name=${o#*=} ;;
     --time=*) tlim=${o#*=} ;;
@@ -27,6 +35,7 @@ for o in "$@"; do
     -J*|-t*|-a*|-p*|-G*) die "use the long --opt=value form for $o" 2 ;;
   esac
 done
+check_resources "$part" "$gpus" "$tlim"
 [[ $name == "$NAME_PREFIX"* ]] || die "--job-name must start with $NAME_PREFIX (got '${name}')" 2
 [ -n "$tlim" ] || die "--time=... is required on the command line" 2
 [[ $gpus =~ ^[0-9]+$ ]] && [ "$gpus" -ge 1 ] || die "--gres=gpu:N or --gpus=N is required" 2

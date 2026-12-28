@@ -9,16 +9,28 @@ import subprocess
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-pytestmark = pytest.mark.skipif(not shutil.which("sha256sum") or os.uname().sysname != "Linux", reason="needs GNU tools")
 
 
 @pytest.fixture
 def cluster(tmp_path):
     work, bin_ = tmp_path / "work", tmp_path / "bin"
     bin_.mkdir()
+    if os.uname().sysname == "Darwin":
+        for name in ("tar", "sed", "base64", "date", "sha256sum"):
+            executable = shutil.which("g" + name)
+            if not executable:
+                pytest.skip("needs GNU tools")
+            (bin_ / name).symlink_to(executable)
+    if not all(shutil.which(tool) for tool in ("timeout", "flock", "sha256sum")):
+        pytest.skip("needs timeout, flock and sha256sum")
     stubs = {
-        "ssh": 'for c; do :; done\n[ -n "${FAKE_BANNER:-}" ] && printf \'%s\\n\' "$FAKE_BANNER"\n'
+        "ssh": 'printf "%s\\n" "${*:1:$#-1}" >> "$FAKE_WORK/ssh"\n'
+               'for c; do :; done\n[ -n "${FAKE_BANNER:-}" ] && printf \'%s\\n\' "$FAKE_BANNER"\n'
                'case "${FAKE_SSH_FAIL:-}" in\n'
+               '  login) exit 255;;\n'
+               '  wait) case "$c" in "sacct -j"*) exit 255;; esac ;;\n'
+               '  check) case "$c" in *"bash -s --"*) exit 255;; esac ;;\n'
+               '  late) case "$c" in *"bash -s --"*) echo "VERDICT DONE job 4242"; exit 255;; esac ;;\n'
                '  pull) case "$c" in *"tar czf"*) echo "tar: out: Cannot open" >&2; exit 1;; esac ;;\n'
                'esac\n'
                'exec bash -c "${c//\\/work\\//$FAKE_WORK/}"',
@@ -43,15 +55,17 @@ def cluster(tmp_path):
     conf = tmp_path / "nano4.env"
     conf.write_text("NANO4_ACCOUNT=acct-x\nNAME_PREFIX=cl-\nCAP_SU=100\nPER_DAY_SU=100\nPER_JOB_SU=40\n"
                     "PERIOD_START=2026-12-01T00:00:00\nNANO4_SETUP='export GREETING=hi'\n")
+    conf.chmod(0o600)
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", repo], check=True)
     (repo / "hello.txt").write_text("from HEAD")
     subprocess.run("git add . && git -c user.name=t -c user.email=t@t commit -qm x", cwd=repo, shell=True, check=True)
     base = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_WORK": str(work), "FAKE_BANNER": "login banner",
-            "NANO4_CONF": str(conf), "NANO4_STATE": str(tmp_path / "state"), "USER": "someone"}
+            "NANO4_HOST": "", "NANO4_CONF": str(conf), "NANO4_STATE": str(tmp_path / "state"), "USER": "someone",
+            "HOME": str(tmp_path / "home")}
 
-    def gpu(*args, **env):
-        return subprocess.run(["bash", ROOT / "tools/nano4/gpu.sh", *args], cwd=repo, env={**base, **env},
+    def gpu(*args, script="gpu.sh", **env):
+        return subprocess.run(["bash", ROOT / "tools/nano4" / script, *args], cwd=repo, env={**base, **env},
                               text=True, capture_output=True)
 
     return gpu, tmp_path
@@ -68,6 +82,89 @@ def test_ships_head_runs_and_pulls(cluster):
     assert (tmp / "got/r.txt").read_text() == "hi from HEAD\n"
     assert "acct-x" not in p.stdout + p.stderr and "someone" not in p.stdout + p.stderr
     assert "--account=acct-x" in (tmp / "work/args").read_text()
+    assert "--partition=8gpus" in (tmp / "work/args").read_text()
+    assert set((tmp / "work/ssh").read_text().splitlines()) == {"-o BatchMode=yes -o ConnectTimeout=20 nano4"}
+
+
+def test_nchc5_submission_wait_resume_and_pull(cluster):
+    gpu, tmp = cluster
+    runs = tmp / "repo/.runs"
+    p = gpu("--", "bash", "-c", "echo done > out/job", NANO4_HOST="nchc5", FAKE_STATE="RUNNING", NANO4_WAIT_MIN="0")
+    assert p.returncode == 7, p.stdout + p.stderr
+    assert "--partition=normal2" in (tmp / "work/args").read_text()
+    assert json.loads((tmp / "state/submits.jsonl").read_text())["request_su"] == 30
+    job = runs / "nchc5/gpu-4242/job"
+    assert "host=nchc5" in job.read_text()
+    assert (runs / "nchc5/wait-4242.log").exists()
+    calls = (tmp / "work/ssh").read_text()
+    assert gpu("--resume", "4242").returncode == 2
+    (runs / "gpu-4242").mkdir()
+    shutil.copy(job, runs / "gpu-4242/job")
+    assert gpu("--resume", "4242").returncode == 2
+    for path in (job.parent, tmp / "state"):
+        assert gpu("--resume", "4242", "--pull", str(path), NANO4_HOST="nchc5").returncode == 2
+    assert (tmp / "work/ssh").read_text() == calls
+    p = gpu("--resume", "4242", NANO4_HOST="nchc5")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert (job.parent / "out/job").read_text() == "done\n"
+    assert "host=nchc5" in job.read_text()
+    assert not (runs / "gpu-4242/out").exists()
+    assert remote_dirs(tmp) == []
+    assert set((tmp / "work/ssh").read_text().splitlines()) == {
+        "-o BatchMode=yes -o ConnectTimeout=20 -o ProxyCommand=false nchc5"}
+
+
+def test_nchc5_refuses_unsafe_configuration_before_login(cluster):
+    gpu, tmp = cluster
+    assert gpu("--", "true", NANO4_HOST="-other").returncode == 2
+    assert gpu("--partition", "8gpus", "--", "true", NANO4_HOST="nchc5").returncode == 2
+    for key in ("NANO4_CONF", "NANO4_STATE"):
+        assert gpu("--", "true", NANO4_HOST="nchc5", **{key: ""}).returncode == 2
+    state = tmp / "home/.local/state/compress-loop"
+    assert gpu("--", "true", NANO4_HOST="nchc5", NANO4_STATE=str(state)).returncode == 2
+    conf = tmp / "home/.config/compress-loop/nano4.env"
+    conf.parent.mkdir(parents=True)
+    shutil.copy(tmp / "nano4.env", conf)
+    assert gpu("--", "true", NANO4_HOST="nchc5", NANO4_CONF=str(conf)).returncode == 2
+    (tmp / "state").mkdir()
+    (tmp / "state").chmod(0o755)
+    assert gpu("--", "true", NANO4_HOST="nchc5").returncode == 2
+    (tmp / "state").chmod(0o700)
+    (tmp / "nano4.env").chmod(0o644)
+    assert gpu("--", "true", NANO4_HOST="nchc5").returncode == 2
+    assert not (tmp / "work/ssh").exists()
+
+
+def test_nchc5_rejects_unsupported_resources_before_ssh(cluster):
+    gpu, tmp = cluster
+    for flag, value in [("--gpus", "2"), ("--time", "0"), ("--time", "00:00:00")]:
+        assert gpu(flag, value, "--", "true", NANO4_HOST="nchc5").returncode == 2
+    for option in ("--gpus=2", "--gres=gpu:2", "--time=0", "--time=00:00:00", "--array=1-2", "--nodes=2"):
+        p = gpu("/tmp/fake", ".job.sh", "--job-name=cl-test", "--partition=normal2", "--gres=gpu:1",
+                "--time=00:01:00", option, NANO4_HOST="nchc5", script="submit.sh")
+        assert p.returncode == 2, p.stdout + p.stderr
+    assert not (tmp / "work/ssh").exists()
+
+
+def test_nchc5_cap_refuses_before_submit(cluster):
+    gpu, tmp = cluster
+    p = gpu("--time", "01:00:00", "--", "true", NANO4_HOST="nchc5")
+    assert p.returncode == 9 and "request=60.0 SU" in p.stdout
+    assert not (tmp / "work/args").exists()
+
+
+@pytest.mark.parametrize("stage,code", [("login", 3), ("wait", 7), ("check", 3), ("late", 3)])
+def test_nchc5_does_not_retry_ssh_or_pull_after_failure(cluster, stage, code):
+    gpu, tmp = cluster
+    p = gpu("--", "true", NANO4_HOST="nchc5", FAKE_SSH_FAIL=stage, WAIT_JOBS_INTERVAL_FOR_TESTS="0")
+    assert p.returncode == code, p.stdout + p.stderr
+    assert not (tmp / "repo/.runs/nchc5/gpu-4242/out").exists()
+    if stage == "late":
+        assert "VERDICT DONE" in p.stdout and "ssh failed (rc=255)" in p.stdout
+    if stage == "login":
+        assert len((tmp / "work/ssh").read_text().splitlines()) == 1
+    else:
+        assert "poll=2" not in (tmp / "repo/.runs/nchc5/wait-4242.log").read_text()
 
 
 def test_job_failure_is_reported_with_its_log(cluster):

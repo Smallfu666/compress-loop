@@ -32,10 +32,7 @@ JOBS=("$@")
 HB="${HB:-$PWD/wait_jobs_${JOBS[0]}.heartbeat}"
 IDS=$(IFS=,; echo "${JOBS[*]}")
 
-ssh_run() {
-  if declare -F ssh > /dev/null; then ssh "$@"
-  else timeout -k 5 "${NANO4_SSH_TIMEOUT:-60}" ssh "$@"; fi
-}
+source "$(dirname "${BASH_SOURCE[0]}")/cluster.sh" || exit 4
 beat() { printf '%s %s\n' "$(date -Is)" "$*" >> "$HB"; }
 
 TMP=$(mktemp) || exit 4
@@ -45,7 +42,7 @@ fails=0 poll=0 states=""
 beat "start jobs=$IDS max_min=$MAX_MIN interval_s=$INTERVAL pid=$$"
 while :; do
   poll=$((poll + 1))
-  ssh_run -o BatchMode=yes -o ConnectTimeout=20 "${NANO4_HOST:-nano4}" \
+  ssh_run \
     "sacct -j $IDS -X -n -P -o JobID,State" < /dev/null > "$TMP" 2>&1
   rc=$?
   if grep -q 'Permission denied' "$TMP"; then
@@ -55,8 +52,8 @@ while :; do
   if [ "$rc" -ne 0 ]; then
     fails=$((fails + 1))
     beat "poll=$poll ssh_rc=$rc fails=$fails $(head -c 200 "$TMP" | tr '\n' ' ')"
-    if [ "$fails" -ge 3 ]; then
-      echo "BLOCKED: 3 consecutive ssh failures (last rc=$rc). Heartbeat: $HB"; exit 3
+    if [ "$NANO4_HOST" = nchc5 ] || [ "$fails" -ge 3 ]; then
+      echo "BLOCKED: $fails consecutive ssh failures (last rc=$rc). Heartbeat: $HB"; exit 3
     fi
   else
     fails=0 active=0 states=""
