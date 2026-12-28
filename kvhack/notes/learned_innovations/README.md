@@ -37,3 +37,21 @@ unit diagnostics each compare 72 states and the reconstructed BF16 cache in a fr
 process via `env -u AR_MODEL -u KVH_DATA python -m notes.learned_innovations.run replay "$ASSET"`.
 The live #351 control uses separate assets of 103,114,362 bytes. Only complete public
 4K skip-8 generation above P95 and 600× qualifies for the disjoint skip-13 test.
+
+## Reinvest first-row savings
+
+[Experiment #503](https://github.com/Smallfu666/compress-loop/issues/503) adds `--reinvest` to the
+development and replay commands. LI02 quantizes the independent WikiText chat reference with
+the same BF16 scales as LI01. It sends the shorter of the literal 74,880 bytes or the zlib
+level-6 XOR against that reference, including the scales. Subtract stream lengths, checksum,
+header and terminal states from the packet length to find the first-row length. Exactly
+74,880 means literal. The decoder bounds inflation and requires one complete stream.
+The reference adds 149,047 bytes for a total fixed cost of 102,754,321 bytes.
+
+On the separate WikiText passage, first reproduce the archived LI01 packet, then reuse its
+streams at exactly the same multiplier. Require smaller serialized size and matching head
+bytes, integer innovations, all 72 feedback states and the full BF16 cache. Only then run
+the new selector. It charges actual first-row bytes and scans 1 through 1.75 in steps of
+1/32, then 2, 2.5, 3 and 4. The screening margin, overflow policy, learned tensors and
+entropy model stay fixed. Only the selected LI02 rate gets a generation score. Confirmation
+uses the frozen development reference file supplied as `AR_REFERENCE`.

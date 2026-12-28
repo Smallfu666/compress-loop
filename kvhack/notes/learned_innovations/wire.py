@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 MAGIC = b"LI01"
+REPACKED = b"LI02"
 HEADER = struct.Struct("<4sIIII")
 HEAD = 72 * 8 * 130
 LANES = 8192
@@ -107,23 +108,51 @@ def decode(states, payload, escapes, groups):
     return q
 
 
-def pack(n, rate_id, head, streams):
+def xor(data, reference):
+    if len(data) != HEAD or len(reference) != HEAD:
+        raise ValueError("wrong first-row length")
+    return (int.from_bytes(data, "little") ^ int.from_bytes(reference, "little")).to_bytes(HEAD, "little")
+
+
+def shrink(head, reference):
+    delta = zlib.compress(xor(head, reference), 6)
+    return delta if len(delta) < HEAD else head
+
+
+def restore(data, reference):
+    if len(data) == HEAD:
+        return data
+    if not 0 < len(data) < HEAD:
+        raise ValueError("invalid first-row length")
+    stream = zlib.decompressobj()
+    try:
+        delta = stream.decompress(data, HEAD + 1)
+    except zlib.error as exc:
+        raise ValueError("bad first-row stream") from exc
+    if not stream.eof or stream.unused_data or stream.unconsumed_tail:
+        raise ValueError("invalid first-row stream boundary")
+    return xor(delta, reference)
+
+
+def pack(n, rate_id, head, streams, magic=MAGIC):
     states, words, escapes = streams
-    data = HEADER.pack(MAGIC, n, rate_id, len(words), len(escapes)) + head + states + words + escapes
+    data = HEADER.pack(magic, n, rate_id, len(words), len(escapes)) + head + states + words + escapes
     return torch.frombuffer(bytearray(data + struct.pack("<I", zlib.crc32(data))), dtype=torch.uint8)
 
 
-def parse(packet, rates):
+def parse(packet, rates, version=MAGIC):
     if (not isinstance(packet, torch.Tensor) or packet.ndim != 1 or packet.dtype != torch.uint8
             or packet.device.type != "cpu" or not packet.is_contiguous()
-            or not HEADER.size + HEAD + 7 * LANES + 4 <= packet.numel() <= 64 * 2**20):
+            or not HEADER.size + 1 + 7 * LANES + 4 <= packet.numel() <= 64 * 2**20):
         raise ValueError("invalid learned packet")
     buf = packet.numpy().tobytes()
     magic, n, rate, nw, ne = HEADER.unpack_from(buf)
     a = HEADER.size
-    b = a + HEAD
-    c = b + 7 * LANES
-    if (magic != MAGIC or not 1 <= n <= 32768 or rate >= len(rates) or c + nw + ne + 4 != len(buf)
+    c = len(buf) - nw - ne - 4
+    b = c - 7 * LANES
+    if (magic != version or not 1 <= n <= 32768 or rate >= len(rates)
+            or not 0 < b - a <= HEAD or (version == MAGIC and b - a != HEAD)
+            or nw % 3 or ne % 2
             or zlib.crc32(buf[:-4]) != int.from_bytes(buf[-4:], "little")):
         raise ValueError("corrupt learned packet")
     return n, rate, buf[a:b], (buf[b:c], buf[c:c + nw], buf[c + nw:-4])
