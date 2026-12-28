@@ -279,10 +279,12 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
     budget = max(8192 + 16 * m, room - minimum * m * 24)
     target, code = reflect.prepare(x * weights, budget, stats) if reflect_k else (x * weights, None)
     overhead = code.nbytes + reflect.HEADER if code is not None else 0
+    expand = exchange_k == "parseval_k"
     if exchange_k:
-        target, code = exchange.prepare(target, budget, stats, codes, weights, reserve)
+        target, code = exchange.prepare(target, budget, stats, codes, weights, reserve, expand=expand)
         overhead = exchange.DEBIT if code is not None else 0
-    packet, delta, restored = entropy.encode(target, budget - overhead, levels=levels, banded=bands == "band_joint")
+    packet, delta, restored = entropy.encode(target, budget - overhead, levels=levels, banded=bands == "band_joint",
+                                             expanded=expand and code is not None)
     if name in ("regression", "energy", "combined"):
         weights = synthesis_weights(target, restored, weights, name)
         target = x * weights
@@ -300,8 +302,9 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
     if code is not None:
         delta = delta, code
         if exchange_k:
-            restored = exchange._swap(restored, exchange._basis(code))
-            assert torch.equal(restored, exchange.decode(packet, delta, m))
+            synthesize = exchange._adjoint if expand else exchange._swap
+            restored = synthesize(restored, exchange._basis(code))
+            assert torch.equal(restored, exchange.decode(packet, delta, m, expand=expand))
         else:
             restored = reflect.apply(restored, code, inverse=True)
             assert torch.equal(restored, reflect.decode(packet, delta, m))
@@ -446,8 +449,10 @@ def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v
     if key_pulses:
         decode_key = pulses.decode
     if exchange_k:
-        decode_key = exchange.decode
-    k = decode_key(packet, delta, m) / weights.cuda()
+        k = exchange.decode(packet, delta, m, expand=exchange_k == "parseval_k")
+    else:
+        k = decode_key(packet, delta, m)
+    k = k / weights.cuda()
     if table is not None:
         v.add_(lift.predict(k, *table).view_as(v))
         if not torch.isfinite(v).all():
