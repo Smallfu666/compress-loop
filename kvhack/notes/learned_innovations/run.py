@@ -18,6 +18,8 @@ from notes.wide_innovation.run import Capture, baseline, sha
 from solutions import identity
 
 ARM = "learned_innovations"
+FINE = "reinvest_head"
+SAME = "repacked"
 UNIT = "learned_unit"
 CONTROL = "aligned_pair"
 LENGTHS = {"dev": [4096], "short": [4096, 8192], "long": [16384]}
@@ -47,23 +49,57 @@ def errors(kv, restored, encoder):
     return torch.stack(results).view(36, 2, 3)
 
 
-def diagnostic(model, ids, out, pairs):
+def same_rate(kv, out, asset, decoder):
+    old = codec.KVCompressor(asset)
+    packet = old.compress(kv, None, {})
+    n, index, head, streams = wire.parse(packet, codec.RATES)
+    rate = codec.RATES[index]
+    assert n == 4096 and rate == 1.375 and head == codec.quantize_head(kv)
+    compact = wire.shrink(head, decoder.reference)
+    repacked = wire.pack(n, codec.FINE.index(rate), compact, streams, wire.REPACKED)
+    length, step, data, encoded = wire.parse(repacked, codec.FINE, wire.REPACKED)
+    assert length == n and codec.FINE[step] == rate and encoded == streams
+    assert wire.restore(data, decoder.reference) == head
+    results = []
+    for arm, reader, value in ((ARM, old, packet), (SAME, decoder, repacked)):
+        path = out / arm
+        path.mkdir()
+        file = path / "wire.pt"
+        file.write_bytes(codec.serialize(value))
+        states = []
+        expected = fingerprint(reader.decompress(torch.load(file, weights_only=True), trace=states))
+        digest = state_digest(states)
+        results.append((reader.q_digest, digest, expected))
+        (path / "expected").write_text(expected)
+        (path / "states").write_text(digest)
+        assert file.stat().st_size <= 244 * n
+        record("diagnostic", arm=arm, expected=expected, n=n, payload=file.stat().st_size,
+               packet=sha(file), rate=rate, units=len(states), states=digest, q=reader.q_digest,
+               head=hashlib.sha256(head).hexdigest(), first_bytes=len(head) if arm == ARM else len(data))
+    assert sha(out / ARM / "wire.pt") == "1289226d8b4af54b091557ab50cd78152e3af6908e48721f2552c69b6e5099da"
+    assert results[0] == results[1]
+    assert (out / SAME / "wire.pt").stat().st_size < (out / ARM / "wire.pt").stat().st_size
+
+
+def diagnostic(model, ids, out, pairs, asset):
     for name, (encoder, decoder) in pairs.items():
         kv = run.prefill(model, ids, getattr(encoder, "query_window", 64))
         queries = [harness.ST["queries"][i] for i in range(36)]
-        for arm in ([UNIT, ARM] if name == ARM else [CONTROL]):
+        if name == FINE:
+            same_rate(kv, out, asset, decoder)
+        for arm in ([UNIT, ARM] if name == ARM else [name]):
             path = out / arm
             path.mkdir()
             trace, decoded = [], []
-            options = dict(trace=trace, unit=arm == UNIT) if name == ARM else {}
+            options = dict(trace=trace, unit=arm == UNIT) if name != CONTROL else {}
             start = time.monotonic()
             packet = encoder.compress(kv, queries, {"input_ids": ids[None]}, **options)
             data = codec.serialize(packet)
             (path / "wire.pt").write_bytes(data)
             restored = decoder.decompress(torch.load(path / "wire.pt", weights_only=True),
-                                          **({"trace": decoded} if name == ARM else {}))
+                                          **({"trace": decoded} if name != CONTROL else {}))
             assert all(torch.isfinite(t).all() for pair in restored for t in pair)
-            if name == ARM:
+            if name != CONTROL:
                 seconds = time.monotonic() - start
                 assert torch.equal(codec.read_head(codec.quantize_head(kv)).cpu(), codec.sink(restored))
                 states = state_digest([x for x, _ in trace])
@@ -93,35 +129,40 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("mode", choices=(*LENGTHS, "replay"))
     parser.add_argument("asset", type=Path)
+    parser.add_argument("--reinvest", action="store_true")
     args = parser.parse_args()
     out = Path(os.environ["AR_OUT"])
     asset = args.asset
+    method = FINE if args.reinvest else ARM
+    ref = out / "reference.pt" if args.reinvest else None
+    fixed = codec.FIXED + (codec.REF_BYTES if args.reinvest else 0)
     dev = args.mode == "dev"
     if args.mode == "replay":
         assert "AR_MODEL" not in os.environ and "KVH_DATA" not in os.environ
-        decoder = codec.KVCompressor(asset)
+        decoder = codec.KVCompressor(asset, ref)
         paths = sorted(out.glob("*/wire.pt"))
         assert paths
         for path in paths:
             name = path.parent.name
             reader = baseline(out) if name == CONTROL else decoder
             states = []
-            tracing = name in (ARM, UNIT)
+            if name == ARM and args.reinvest:
+                reader = codec.KVCompressor(asset)
+            tracing = name in (ARM, UNIT, SAME, FINE)
             actual = fingerprint(reader.decompress(torch.load(path, weights_only=True),
                                                    **({"trace": states} if tracing else {})))
             digest = state_digest(states) if tracing else None
             if tracing:
                 assert digest == path.with_name("states").read_text()
             assert actual == path.with_name("expected").read_text()
-            key = "arm" if name in (ARM, UNIT, CONTROL) else "sample"
+            key = "arm" if tracing or name == CONTROL else "sample"
             record("replay", **{key: name}, sha256=actual, match=True, packet=sha(path), states=digest,
-                   asset=codec.PIN if name != CONTROL else None)
+                   asset=codec.PIN if name != CONTROL else None, q=reader.q_digest if tracing else None)
         return
     assert harness.PROTOCOL == "agnostic:mask=normal" and not os.environ.get("KVH_SDPA")
     assert torch.cuda.device_count() == 1 and torch.ones(1, device="cuda").item() == 1
     out.mkdir(exist_ok=False)
     check.contract()
-    candidate = codec.KVCompressor(asset), codec.KVCompressor(asset)
     skip = 8 if dev else 13
     lengths = LENGTHS[args.mode]
     items, hashes = panel(lengths, 1, skip)
@@ -142,15 +183,20 @@ def main():
         torch.save(reference, out / "reference.pt")
         anchor.check(reference)
         pairs[CONTROL] = baseline(out, model), baseline(out)
-    manifest = dict(version=wire.MAGIC.decode(), file=asset.name, bytes=codec.FIXED, sha256=codec.PIN,
-                    rank=224, widths=[512, 768], units=72, rates=list(codec.RATES), lanes=wire.LANES)
+    elif args.reinvest:
+        (out / "reference.pt").write_bytes(Path(os.environ["AR_REFERENCE"]).read_bytes())
+    candidate = codec.KVCompressor(asset, ref), codec.KVCompressor(asset, ref)
+    manifest = dict(version=candidate[0].version.decode(), file=asset.name, bytes=codec.FIXED, sha256=codec.PIN,
+                    rank=224, widths=[512, 768], units=72, rates=list(candidate[0].rates), lanes=wire.LANES)
+    if args.reinvest:
+        manifest["reference"] = dict(file=ref.name, bytes=codec.REF_BYTES, sha256=codec.REF_PIN)
     (out / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     record("manifest", **manifest)
-    record("assets", total=codec.FIXED)
-    pairs[ARM] = candidate
-    record("contract", passed=True, wire=wire.MAGIC.decode())
+    record("assets", total=fixed)
+    pairs[method] = candidate
+    record("contract", passed=True, wire=manifest["version"])
     if dev:
-        diagnostic(model, held, out, pairs)
+        diagnostic(model, held, out, pairs, asset)
     harness.check_hooks(model)
     reference = tuple(identity.KVCompressor(model, tok) for _ in range(2))
     groups = {(name, length): [] for name in pairs for length in lengths}
@@ -170,7 +216,7 @@ def main():
             record("item", arm=name, item_hash=item_hash, details=details, **{k: row[k] for k in
                    ("id", "length", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
     for (name, length), rows in groups.items():
-        run.report(name if dev else f"{name}_{length}", rows, codec.FIXED if name == ARM else 103114362)
+        run.report(name if dev else f"{name}_{length}", rows, fixed if name == method else 103114362)
     record("complete", peak_bytes=torch.cuda.max_memory_allocated())
 
 

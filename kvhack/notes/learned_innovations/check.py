@@ -1,7 +1,35 @@
+import random
+import zlib
+
 import torch
 
 from notes.learned_innovations import codec, wire
 from notes.wide_innovation.check import reject
+
+
+def head_contract(raw):
+    delta = wire.shrink(raw, raw)
+    assert len(delta) < wire.HEAD and wire.restore(delta, raw) == raw
+    changed = codec.quantize(torch.full((72, 8, 128), -3., dtype=torch.bfloat16))
+    assert changed[:73728] != raw[:73728] and changed[73728:] != raw[73728:]
+    assert wire.restore(wire.shrink(changed, raw), raw) == changed
+    noise = random.Random(503).randbytes(wire.HEAD)
+    assert wire.shrink(noise, raw) == wire.restore(noise, raw) == noise
+    for bad in (b"", delta[:-1], delta + b"x", delta + delta, raw + b"x",
+                zlib.compress(bytes(wire.HEAD + 1)), zlib.compress(bytes(wire.HEAD - 1))):
+        reject(wire.restore, bad, raw)
+    for bad in (b"\x80" + raw[1:], raw[:-2] + b"\0\0", raw[:-2] + b"\x80\x7f",
+                raw[:-2] + b"\x7f\x7f"):
+        reject(codec.read_head, wire.restore(wire.shrink(bad, raw), raw))
+    streams = (bytes(7 * wire.LANES), b"", b"")
+    for data in (delta, noise):
+        packet = wire.pack(9, 0, data, streams, wire.REPACKED)
+        assert wire.parse(packet, codec.FINE, wire.REPACKED) == (9, 0, data, streams)
+        reject(wire.parse, packet, codec.RATES)
+        reject(wire.parse, packet[:-1], codec.FINE, wire.REPACKED)
+        reject(wire.parse, torch.cat((packet, packet[:1])), codec.FINE, wire.REPACKED)
+    for bad in (b"", raw + b"x"):
+        reject(wire.parse, wire.pack(9, 0, bad, streams, wire.REPACKED), codec.FINE, wire.REPACKED)
 
 
 def contract():
@@ -9,6 +37,7 @@ def contract():
     head[..., 0], head[..., 1] = 1.5, .75
     raw = codec.quantize_head([(head, head)] * 36)
     assert raw[:2] == bytes((127, 63)) and len(raw) == wire.HEAD
+    head_contract(raw)
     assert codec.read_head(raw)[0, 0, 1].item() == torch.tensor(63 * 194 / 16384).bfloat16().item()
     assert [codec.sources(i) for i in range(6)] == [[], [0], [0, 1], [0, 1, 2], [2, 3, 0, 1], [2, 3, 0, 1, 4]]
     history = {i: torch.tensor([[float(i + 1)]], device="cuda") for i in range(5)}

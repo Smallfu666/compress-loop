@@ -12,6 +12,9 @@ from solutions.v17_pca_allpos import rope
 RATES = (1., 1.0625, 1.125, 1.1875, 1.25, 1.375, 1.5, 1.75, 2., 2.5, 3., 4.)
 PIN = "76b9fde3293856d63f627fcb01ab85d1071720263a00d81a449874d5f09db7d0"
 FIXED = 102605274
+REF_BYTES = 149047
+REF_PIN = "a480acd7ef7d9dc63e3627cf29e8f7ffe316b75a62d1463308d7a17e2d09813d"
+FINE = tuple(i / 32 for i in range(32, 57)) + RATES[-4:]
 WIDTHS = (512, 768) * 36
 
 
@@ -90,10 +93,23 @@ def rotation(n):
 
 
 def quantize_head(kv):
-    x = sink(kv).float()
+    return quantize(sink(kv))
+
+
+def quantize(first):
+    x = first.float()
     scale = (x.abs().amax(-1) / 127).clamp_min(1e-12).bfloat16()
     codes = (x / scale.float()[..., None]).round().clamp(-127, 127).to(torch.int8)
     return codes.numpy().tobytes() + scale.view(torch.uint8).numpy().tobytes()
+
+
+def reference_head(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != REF_BYTES:
+        raise ValueError("invalid reference file")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != REF_PIN:
+        raise ValueError("wrong reference digest")
+    return quantize(torch.load(io.BytesIO(data), weights_only=True, map_location="cpu"))
 
 
 def read_head(data):
@@ -102,7 +118,10 @@ def read_head(data):
     scale = buf[73728:].view(torch.bfloat16).reshape(72, 8, 1)
     if (codes == -128).any() or not torch.isfinite(scale).all() or (scale <= 0).any():
         raise ValueError("invalid first position")
-    return (codes.float() * scale).bfloat16().cuda()
+    first = (codes.float() * scale).bfloat16()
+    if not torch.isfinite(first).all():
+        raise ValueError("first position overflow")
+    return first.cuda()
 
 
 def classes(step, b):
@@ -110,7 +129,10 @@ def classes(step, b):
 
 
 class KVCompressor:
-    def __init__(self, path):
+    def __init__(self, path, reference=None):
+        self.reference = reference_head(reference) if reference is not None else None
+        self.rates = FINE if reference is not None else RATES
+        self.version = wire.REPACKED if reference is not None else wire.MAGIC
         t = load(path)
         self.units = []
         for i, width in enumerate(WIDTHS):
@@ -145,7 +167,7 @@ class KVCompressor:
     def loop(self, n, rate_id, *, z=None, streams=None, sample=False, trace=None):
         order, edge = positions(n, sample)
         mid = len(order) - edge
-        plan = list(self.plan(RATES[rate_id]))
+        plan = list(self.plan(self.rates[rate_id]))
         edge_classes = torch.cat([p[2] for p in plan])
         active_classes = torch.cat([p[3] for p in plan])
         edge_g = edge_classes.repeat(edge - 1)
@@ -156,6 +178,8 @@ class KVCompressor:
             edges, middle = [], []
         else:
             q = wire.decode(*streams, groups)
+            if trace is not None:
+                self.q_digest = hashlib.sha256(q.cpu().numpy()).hexdigest()
             edges = q[:edge_g.numel()].view(edge - 1, sum(WIDTHS)).split(WIDTHS, 1)
             widths = [len(p[1]) for p in plan]
             middle = q[edge_g.numel():].view(mid, sum(widths)).split(widths, 1)
@@ -217,26 +241,31 @@ class KVCompressor:
         if not 1 <= n <= 32768:
             raise ValueError("unsupported prefix length")
         head = quantize_head(kv)
+        if self.reference is not None:
+            raw = head
+            head = wire.shrink(raw, self.reference)
+            if wire.restore(head, self.reference) != raw:
+                raise ValueError("first-row round trip failed")
         z = self.project(kv, n)
         estimates = []
         if unit:
             choices = [0]
         else:
-            for j in range(len(RATES)):
-                estimates.append(self.loop(n, j, z=z, sample=True))
+            for j in range(len(self.rates)):
+                estimates.append(self.loop(n, j, z=z, sample=True) + (len(head) - wire.HEAD))
                 if estimates[-1] <= .97 * 244 * n:
                     break
             choices = [j]
-            if j + 1 < len(RATES):
-                choices.append(min(j + 2, len(RATES) - 1))
+            if j + 1 < len(self.rates):
+                choices.append(min(j + 2, len(self.rates) - 1))
         for rate_id in choices:
             if trace is not None:
                 trace.clear()
             streams, stats = self.loop(n, rate_id, z=z, trace=trace)
-            packet = wire.pack(n, rate_id, head, streams)
+            packet = wire.pack(n, rate_id, head, streams, self.version)
             data = serialize(packet)
             if unit or len(data) <= 244 * n:
-                self.last_stats = dict(**stats, accepted=stats["nonzero"] > 0, rate=RATES[rate_id],
+                self.last_stats = dict(**stats, accepted=stats["nonzero"] > 0, rate=self.rates[rate_id],
                                        estimates=estimates, retry=rate_id != choices[0], first_bytes=len(head),
                                        state_bytes=len(streams[0]), words=len(streams[1]), overhead=len(data) - len(packet),
                                        packet=hashlib.sha256(data).hexdigest())
@@ -244,7 +273,9 @@ class KVCompressor:
         raise ValueError("serialized packet exceeds cap")
 
     def decompress(self, packet, *, trace=None):
-        n, rate_id, head, streams = wire.parse(packet, RATES)
+        n, rate_id, head, streams = wire.parse(packet, self.rates, self.version)
+        if self.reference is not None:
+            head = wire.restore(head, self.reference)
         first = read_head(head)
         restored = self.loop(n, rate_id, streams=streams, trace=trace)
         for i, tensor in enumerate(restored):
