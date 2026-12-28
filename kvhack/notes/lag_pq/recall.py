@@ -720,6 +720,10 @@ def factory(parent, name, cap, model=None):
                 if name == "centered_readout":
                     from notes.lag_pq import centered_readout
                     return centered_readout.unchanged(self._inner(body, None), self.last_stats)
+                if name == "residual_byte":
+                    from notes.lag_pq import residual_byte
+                    return residual_byte.extend(self.frozen_ops, self.side, kv, decoded, self._inner(body, None),
+                                                cap * n, self.last_stats)
                 if name == "disjoint_side":
                     packet = self._inner(body, None)
                     digest = self.last_stats["inner_sha256"]
@@ -836,6 +840,12 @@ def factory(parent, name, cap, model=None):
                 if name == "row_kl":
                     return row_kl.repair(kv, current, queries, packet, cap * n, self.last_stats)
                 if name in omitted_side.PROFILES:
+                    if name == "residual_byte":
+                        from notes.lag_pq import residual_byte
+                        first = omitted_side.repair(self.frozen_ops, self.side, kv, current, self._inner(*packet),
+                                                    cap * n, self.last_stats)
+                        return residual_byte.extend(self.frozen_ops, self.side, kv, current, first, cap * n,
+                                                    self.last_stats)
                     if name in ("disjoint_side", "centered_readout"):
                         return omitted_side.repair(self.frozen_ops, self.side, kv, current, self._inner(*packet),
                                                    cap * n, self.last_stats, disjoint=name == "disjoint_side",
@@ -958,6 +968,9 @@ def factory(parent, name, cap, model=None):
                 if name == "row_kl":
                     return signs.apply(cache, patch, distant_keys=True)
                 if name in omitted_side.PROFILES:
+                    if name == "residual_byte" and isinstance(patch, tuple) and len(patch) == 5:
+                        from notes.lag_pq import residual_byte
+                        return residual_byte.apply(self.frozen_ops, self.side, cache, body[1][0], patch)
                     return omitted_side.apply(self.frozen_ops, self.side, cache, body[1][0], patch,
                                               ternary=name == "ternary_side", paired=name == "paired_side",
                                               disjoint=name == "disjoint_side")
