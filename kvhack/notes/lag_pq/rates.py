@@ -343,7 +343,7 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
            key_gain=None, value_gain=None, plane_gain=None, key_swap=False, two_symbol=False, v_pair=False, gram_gain=False, walsh_v=False,
-           reflect_k=False, sparse_lift=False, factor_header=None, contrast_plan=None, quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False, conditional_key=False):
+           reflect_k=False, sparse_lift=False, factor_header=None, contrast_plan=None, dq_header=None, quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False, conditional_key=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve, paid = key_packet(
@@ -423,6 +423,9 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
             step = (step, *table)
             stats["v_paid"] += lift.TABLE
         data = symbols, (step, weights.cpu(), packet, delta)
+        if dq_header is not None:
+            from notes.lag_pq import dq_v
+            data = dq_v.select(v, data, groups, dq_header, reserve, PROFILES[name][0] * (len(v) + 1), stats)
         if contrast_plan is not None:
             data = novelty.extend(factor_header, data, groups, v, restored, PROFILES[name][0] * (len(v) + 1),
                                   stats, contrast_plan)
@@ -434,20 +437,23 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
     return (ids.contiguous().cpu(), (scale.cpu(), weights.cpu(), packet, delta)), groups
 
 
-def decode(ids, extra, books, m, *, weighted_values=False, v_pair=False, walsh_v=False, reflect_k=False, sparse_lift=False,
+def decode(ids, extra, books, m, *, weighted_values=False, dq_v=False, v_pair=False, walsh_v=False, reflect_k=False, sparse_lift=False,
            conditional_grid=False, key_pulses=False, exchange_k=False):
     scale, weights, packet, delta = extra
     if (weights.shape != (3072 if weighted_values else 2048,) or weights.dtype != torch.float16
             or not ((weights >= 0.25) & (weights <= 4)).all()):
         raise ValueError("invalid entropy packet")
-    if (weighted_values or v_pair or walsh_v or reflect_k or sparse_lift or conditional_grid or key_pulses or exchange_k) and not isinstance(ids, dict):
+    if (weighted_values or dq_v or v_pair or walsh_v or reflect_k or sparse_lift or conditional_grid or key_pulses or exchange_k) and not isinstance(ids, dict):
         raise ValueError("expected a V entropy stream")
     table = None
     if sparse_lift and isinstance(scale, tuple):
         if len(scale) != 3 or not isinstance(scale[0], float):
             raise ValueError("invalid sparse lift step")
         scale, *table = scale
-    if isinstance(ids, dict):
+    if dq_v and isinstance(scale, tuple):
+        from notes.lag_pq.dq_v import decode as decode_dq
+        v = decode_dq(ids, scale, m).view(m, 2, 512)
+    elif isinstance(ids, dict):
         v = entropy.decode(ids, scale, m, width=1024, v_pair=v_pair, walsh_v=walsh_v).view(m, 2, 512)
         if weighted_values:
             weights, gain = weights.split((2048, 1024))

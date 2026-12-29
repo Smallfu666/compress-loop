@@ -113,6 +113,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         far_kind = None
         key_plane = False
         deadzone_v = False
+        dq_v = False
         v_pair = False
         binary_v = False
         novelty_v = False
@@ -169,7 +170,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     raise ValueError("invalid V factor stream")
                 extra = scales[:4] if extended else scales
                 z = rates.decode(ids, extra, self.books, n - 1, weighted_values=self.far_kind == 1,
-                                 v_pair=self.v_pair, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift,
+                                 dq_v=self.dq_v, v_pair=self.v_pair, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift,
                                  reflect_k=self.reflect_k, conditional_grid=self.conditional_grid, key_pulses=self.key_pulses, exchange_k=self.exchange_k)
                 if self.binary_v and len(scales) == 5:
                     v_factor.apply(z, scales[4], scales[0])
@@ -322,6 +323,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                                             innovation=innovation, deadzone=self.deadzone_v, v_pair=self.v_pair,
                                             prefix_split=self.prefix_split, key_swap=self.key_swap, two_symbol=self.two_symbol,
                                             conditional_key=self.conditional_key,
+                                            dq_header=(first, keys, order, sizes) if self.dq_v else None,
                                             quartets=(order, sizes) if self.quartet_match else None,
                                             conditional_grid=self.conditional_grid, key_pulses=self.key_pulses, exchange_k=self.exchange_k,
                                             gram_gain=self.gram_gain, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift, reflect_k=self.reflect_k,
