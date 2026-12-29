@@ -20,7 +20,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("path_filter", "mixed_side", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("path_filter", "mixed_side", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -414,9 +414,10 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("path_filter", "mixed_side", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
+    if name in ("path_filter", "mixed_side", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.exchange_k = name if name in ("subspace_exchange", "parseval_k") else False
+        aligned.joint_mask = name == "joint_mask"
         aligned.masked_table = name == "masked_table"
         aligned.mixed_side = name == "mixed_side"
         aligned.lag_mix = name == "lag_contrast"
@@ -600,7 +601,15 @@ def factory(parent, name, cap, model=None):
                 self.last_stats["synthesis_error"] = float(sum(
                     (x.float() - y.float()).square().sum() for a, b in zip(kv, decoded, strict=True)
                     for x, y in zip(a, b, strict=True)))
-            if self.binary_v or self.novelty_v or self.mixed_side or name == "trellis_side":
+            if self.joint_mask:
+                error = 0.
+                for idx, *_ in self.side:
+                    layer, kind, head = idx // 16, (idx // 8) % 2, idx % 8
+                    diff = kv[layer][kind][0, head, 1:].double() - decoded[layer][kind][0, head, 1:].double()
+                    error = error + diff.square().sum()
+                assert math.isclose(float(error), self.last_stats["mask_after"], rel_tol=1e-12)
+                self.last_stats["verified_mask_loss"] = float(error)
+            if self.binary_v or self.novelty_v or self.mixed_side or self.joint_mask or name == "trellis_side":
                 assert torch.equal(torch.stack([t[:, :, 0] for pair in kv for t in pair]),
                                    torch.stack([t[:, :, 0] for pair in decoded for t in pair]))
                 self.last_stats["exact_sink"] = True
