@@ -470,7 +470,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert base.getvalue() == (out.parent / parent / "wire.pt").read_bytes()
             field = {"joint_output": "output_layers", "energy_key": "energy_heads", "zero_innovation": "zero_blocks"}[name]
             assert (len(packet) == 4) == bool(encoder.last_stats[field])
-        elif name == "rank_transfer":
+        elif name in ("rank_transfer", "key_envelope"):
             parent = "omitted_side"
             assert hashlib.sha256((out.parent / parent / "wire.pt").read_bytes()).hexdigest() == encoder.last_stats["first_sha256"]
         elif name == "flank_side":
@@ -646,6 +646,12 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 assert (gain[mask] > 0).all()
                 changed.append(mask[:, :, 1:-319].flatten())
             assert torch.cat(changed).nonzero().flatten().tolist() == selected
+        elif name == "key_envelope":
+            from notes.lag_pq import key_envelope
+            assert size == encoder.last_stats["key_wire"]
+            assert hashlib.sha256(buf.getbuffer()).hexdigest() == encoder.last_stats["key_sha256"]
+            before = key_envelope.verify(decoder, body, torch.load(out / "wire.pt", weights_only=True),
+                                         restored, kv, encoder.last_stats)
         elif name == "rank_transfer":
             from notes.lag_pq import rank_transfer
             assert size == encoder.last_stats["map_wire"]
@@ -911,6 +917,7 @@ def main():
     variant.add_argument("--projected-value", action="store_true")
     variant.add_argument("--gradient-response", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
+    variant.add_argument("--key-envelope", action="store_true")
     variant.add_argument("--rank-transfer", action="store_true")
     variant.add_argument("--source-credit", action="store_true")
     variant.add_argument("--pooled-values", action="store_true")
@@ -1148,7 +1155,7 @@ def main():
         profiles = ("band_repack", "aligned_pair", "gradient_response")
     elif args.row_kl:
         profiles = ("band_repack", "aligned_pair", "row_kl")
-    elif args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
+    elif args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
         profiles = ("band_repack", "aligned_pair", "omitted_side", side_profile)
     elif side_profile:
         profiles = ("band_repack", "aligned_pair", side_profile)
@@ -1476,6 +1483,10 @@ def main():
                 if side_profile:
                     omitted_side.check(frozen)
                     record("omitted_side_checks", passed=True)
+                if args.key_envelope:
+                    from notes.lag_pq import key_envelope
+                    key_envelope.check()
+                    record("key_envelope_checks", passed=True)
                 if args.rank_transfer:
                     from notes.lag_pq import rank_transfer
                     rank_transfer.check()
@@ -1713,7 +1724,7 @@ def main():
             or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.key_swap or args.ternary_v
             or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v):
         del pairs["band_repack"]
-        if args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
+        if args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
             del pairs["aligned_pair"]
     if args.separate:
         separation.check()
