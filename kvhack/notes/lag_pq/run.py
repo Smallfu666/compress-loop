@@ -209,7 +209,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                                       encoder.audit_grids)
         record("source_response", **changes)
         del decoded
-    changed_step = ((name == "consensus_fit" and encoder.last_stats["rescued"]) or
+    changed_step = ((name in ("consensus_fit", "sparse_fit") and encoder.last_stats["rescued"]) or
                     (name == "greedy_regret" and encoder.last_stats["switched"]))
     tail_preserved = name in (*distill.PROFILES, *repairs.PROFILES, *affine.PROFILES, *recall.PROFILES)
     if name in response.PROFILES or tail_preserved:
@@ -515,7 +515,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                                 (code is not None and not torch.equal(code, packet[1])))
             if changed_step:
                 original, code = torch.load(previous, weights_only=True)
-                if name == "consensus_fit":
+                if name in ("consensus_fit", "sparse_fit"):
                     assert code is None
                 elif name != "source_credit":
                     assert code is not None and not torch.equal(code, packet[1])
@@ -961,6 +961,7 @@ def main():
     variant.add_argument("--energy-key", action="store_true")
     variant.add_argument("--flank-side", action="store_true")
     variant.add_argument("--consensus-fit", action="store_true")
+    variant.add_argument("--sparse-fit", action="store_true")
     variant.add_argument("--greedy-regret", action="store_true")
     variant.add_argument("--route-var", action="store_true")
     variant.add_argument("--deadzone-v", action="store_true")
@@ -1209,7 +1210,7 @@ def main():
         profiles = ("band_repack", "aligned_pair", "gradient_response")
     elif args.row_kl:
         profiles = ("band_repack", "aligned_pair", "row_kl")
-    elif args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
+    elif args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.sparse_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
         profiles = ("band_repack", "aligned_pair", "omitted_side", side_profile)
     elif side_profile:
         profiles = ("band_repack", "aligned_pair", side_profile)
@@ -1291,7 +1292,7 @@ def main():
         if name in neighbors.PROFILES:
             return neighbors.factory(build, name, correction)
         if name in recall.PROFILES:
-            decoder = "omitted_side" if name in ("pooled_values", "source_credit") else name
+            decoder = "omitted_side" if name in ("pooled_values", "source_credit", "sparse_fit") else name
             if name in ("cross_step", "source_null", "conditional_key", "two_symbol", "co_read"):
                 decoder = "aligned_pair"
             return recall.factory(build, decoder, packet_cap(name))
@@ -1321,11 +1322,12 @@ def main():
             record("replay", arm=name, sha256=actual, match=True)
             if name in ("active_v", "live_shift") and (out / "active").exists():
                 getattr(recall, name).replay(out / "active", decoder, record)
-            if name == "cross_step" and (out / "cross").exists():
-                wire = out / "cross/wire.pt"
+            sample = {"cross_step": "cross", "sparse_fit": "rescue"}.get(name)
+            if sample and (out / sample).exists():
+                wire = out / sample / "wire.pt"
                 digest = fingerprint(decoder.decompress(torch.load(wire, weights_only=True)))
                 assert digest == wire.with_name("expected").read_text()
-                record("cross_replay", sample="cross", match=True, sha256=digest)
+                record(sample + "_replay", sample=sample, match=True, sha256=digest)
         return
 
     assert harness.PROTOCOL == "agnostic:mask=normal" and not os.environ.get("KVH_SDPA")
@@ -1612,6 +1614,9 @@ def main():
                 if args.consensus_fit:
                     recall.check_consensus()
                     record("consensus_fit_checks", passed=True)
+                if args.sparse_fit:
+                    recall.sparse_fit.check()
+                    record("sparse_fit_checks", passed=True)
                 if args.greedy_regret:
                     recall.check_greedy_regret()
                     record("greedy_regret_checks", passed=True)
@@ -1820,7 +1825,7 @@ def main():
             or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.conditional_key or args.two_symbol or args.key_swap or args.ternary_v
             or args.co_read or args.dq_v or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.live_shift or args.active_v or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.lexical_v0 or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.cross_step or args.source_null or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v):
         del pairs["band_repack"]
-        if args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
+        if args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.sparse_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
             del pairs["aligned_pair"]
     if args.separate:
         separation.check()
@@ -1845,11 +1850,15 @@ def main():
                 row = harness.run_item(model, tok, pair[0], capture, item)
                 capture.save_active(out, row, pair[0], name)
                 del capture
-            elif name == "cross_step" and not (out / "cross").exists():
+            elif ((name == "cross_step" and not (out / "cross").exists()) or
+                  (name == "sparse_fit" and not (out / "rescue").exists())):
                 from notes.lag_pq.confirm import Capture
                 capture = Capture(pair[1])
                 row = harness.run_item(model, tok, pair[0], capture, item)
-                capture.save_cross(out, row, pair[0])
+                if name == "cross_step":
+                    capture.save_cross(out, row, pair[0])
+                else:
+                    capture.save_rescue(out, row, pair[0])
                 del capture
             else:
                 row = harness.run_item(model, tok, *pair, item)
