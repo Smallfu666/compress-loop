@@ -28,11 +28,11 @@ class Capture:
         self.restored = self.decoder.decompress(packet)
         return self.restored
 
-    def save_active(self, out, row, encoder):
+    def save_active(self, out, row, encoder, arm):
         if not encoder.last_stats["active_mask"] or (out / "active").exists():
             return
         base = self.decoder.decompress(self.packet[:2])
-        recall.active_v.protected(base, self.restored, encoder.last_stats["active_mask"])
+        getattr(recall, arm).protected(base, self.restored, encoder.last_stats["active_mask"])
         self._write(out, row, "active", "active_capture", previous=fingerprint(base))
         assert hashlib.sha256((out / "active/wire.pt").read_bytes()).hexdigest() == encoder.last_stats["active_sha256"]
 
@@ -115,8 +115,8 @@ def main():
         wires = sorted(out.glob("*/wire.pt"))
         assert wires
         for wire in wires:
-            if args.arm == "active_v" and wire.parent.name == "active":
-                recall.active_v.replay(wire.parent, decoder, record)
+            if args.arm in ("active_v", "live_shift") and wire.parent.name == "active":
+                getattr(recall, args.arm).replay(wire.parent, decoder, record)
                 continue
             digest = fingerprint(decoder.decompress(torch.load(wire, weights_only=True)))
             assert digest == wire.with_name("expected").read_text()
@@ -139,8 +139,8 @@ def main():
         row["reference"] = base["score"]
         if args.arm in ("shared_adapter", "crossfit_values"):
             getattr(recall, args.arm).check_features(encoder, decoder)
-        if args.arm == "active_v":
-            capture.save_active(out, row, encoder)
+        if args.arm in ("active_v", "live_shift"):
+            capture.save_active(out, row, encoder, args.arm)
         if args.arm == "cross_step":
             capture.save_cross(out, row, encoder)
         capture.save(out, row, encoder.last_stats["accepted"], transfer=args.arm in ("rank_transfer", "key_envelope"))
