@@ -334,15 +334,15 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
             stats.update(plane_before=float(before), plane_after=float(after))
             restored = refined
     k = (restored / weights).view(m, 2, 1024)
-    return k, weights, packet, delta, groups, reserve
+    return k, weights, packet, delta, groups, reserve, paid
 
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
-           key_gain=None, value_gain=None, plane_gain=None, key_swap=False, v_pair=False, gram_gain=False, walsh_v=False,
+           key_gain=None, value_gain=None, plane_gain=None, key_swap=False, two_symbol=False, v_pair=False, gram_gain=False, walsh_v=False,
            reflect_k=False, sparse_lift=False, factor_header=None, contrast_plan=None, quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
-    k, weights, packet, delta, groups, reserve = key_packet(
+    k, weights, packet, delta, groups, reserve, paid = key_packet(
         codes, blocks, queries, name, saved=saved, reserve=reserve, levels=innovation in ("levels_k", "levels_both"),
         bands=innovation, key_gain=key_gain, plane_gain=plane_gain, stats=stats, prefix_split=prefix_split,
         key_swap=key_swap, gram_gain=gram_gain, reflect_k=reflect_k, quartets=quartets,
@@ -368,6 +368,13 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
                 symbols, step, restored = entropy.encode(v, reserve - lift.COST)
         if innovation == "band_repack":
             symbols = entropy.repack(v, symbols, step, deadzone=deadzone)
+            if two_symbol:
+                from notes.lag_pq import two_symbol as descent
+                packet, symbols, q, p = descent.refine(codes, weights, delta, step, packet, symbols, paid, reserve, stats)
+                if stats["pair_used"]:
+                    k = (q * delta / weights).view(len(v), 2, 1024)
+                    v = pq._innovations(codes, k).flatten(1)
+                    restored = p * step
             if stats is not None:
                 stats.update(v_step=step, v_nonzero=int((restored != 0).sum()))
                 if deadzone:
