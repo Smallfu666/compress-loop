@@ -28,12 +28,26 @@ class Capture:
         self.restored = self.decoder.decompress(packet)
         return self.restored
 
+    def save_cross(self, out, row, encoder):
+        stats = encoder.last_stats
+        if not stats.get("cross", {}).get("winner") or (out / "cross").exists():
+            return
+        body, code = self.packet
+        assert hashlib.sha256(code.numpy().tobytes()).hexdigest() == stats["sent_sha256"]
+        old = fingerprint(self.decoder.decompress((body, encoder.base_code)))
+        self._write(out, row, "cross", "cross_capture", previous=old)
+        assert hashlib.sha256((out / "cross/wire.pt").read_bytes()).hexdigest() == stats["inner_sha256"]
+
     def save(self, out, row, accepted, *, transfer=False):
         if transfer:
             assert accepted == (len(self.packet) == 3 and len(self.packet[2]) == 4)
         else:
             assert accepted == (self.packet[1] is not None)
         name = f"{row['length']}-{'accepted' if accepted else 'fallback'}"
+        self._write(out, row, name, "capture")
+        del self.packet, self.restored
+
+    def _write(self, out, row, name, event, **extra):
         path = out / name
         if not path.exists():
             path.mkdir()
@@ -43,8 +57,7 @@ class Capture:
             (path / "wire.pt").write_bytes(buf.getvalue())
             digest = fingerprint(self.restored)
             (path / "expected").write_text(digest)
-            record("capture", sample=name, id=row["id"], expected=digest, payload=buf.tell())
-        del self.packet, self.restored
+            record(event, sample=name, id=row["id"], expected=digest, payload=buf.tell(), **extra)
 
 
 @torch.no_grad()
@@ -87,7 +100,7 @@ def main():
                            value_model=predictor.load(torch.load(path, weights_only=True)), innovation="band_repack")
     cap = run.packet_cap(args.arm)
     decoder_arm = "omitted_side" if args.arm in ("pooled_values", "source_credit") else args.arm
-    if args.arm in ("source_null", "two_symbol", "conditional_key"):
+    if args.arm in ("cross_step", "source_null", "two_symbol", "conditional_key"):
         decoder_arm = "aligned_pair"
     decoder = recall.factory(parent, decoder_arm, cap)(torch.load(params, weights_only=True))
     if args.mode == "replay":
@@ -96,7 +109,8 @@ def main():
         for wire in wires:
             digest = fingerprint(decoder.decompress(torch.load(wire, weights_only=True)))
             assert digest == wire.with_name("expected").read_text()
-            record("replay", sample=wire.parent.name, match=True, sha256=digest)
+            event = "cross_replay" if wire.parent.name == "cross" else "replay"
+            record(event, sample=wire.parent.name, match=True, sha256=digest)
         return
 
     record("assets", total=fixed)
@@ -114,6 +128,8 @@ def main():
         row["reference"] = base["score"]
         if args.arm in ("shared_adapter", "crossfit_values"):
             getattr(recall, args.arm).check_features(encoder, decoder)
+        if args.arm == "cross_step":
+            capture.save_cross(out, row, encoder)
         capture.save(out, row, encoder.last_stats["accepted"], transfer=args.arm in ("rank_transfer", "key_envelope"))
         groups[row["length"]].append(row)
         record("item", arm=args.arm, item_hash=digest, details=encoder.last_stats, **{k: row[k] for k in
