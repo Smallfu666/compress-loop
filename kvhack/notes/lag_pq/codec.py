@@ -121,6 +121,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         prefix_split = False
         key_swap = False
         two_symbol = False
+        conditional_key = False
         gram_gain = False
         reflect_k = False
         suffix_pair = False
@@ -320,6 +321,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 data, budget = rates.encode(codes, self.blocks, queries, self.books, rate, saved=saved,
                                             innovation=innovation, deadzone=self.deadzone_v, v_pair=self.v_pair,
                                             prefix_split=self.prefix_split, key_swap=self.key_swap, two_symbol=self.two_symbol,
+                                            conditional_key=self.conditional_key,
                                             quartets=(order, sizes) if self.quartet_match else None,
                                             conditional_grid=self.conditional_grid, key_pulses=self.key_pulses, exchange_k=self.exchange_k,
                                             gram_gain=self.gram_gain, walsh_v=self.walsh_v, sparse_lift=self.sparse_lift, reflect_k=self.reflect_k,
