@@ -15,25 +15,36 @@ def _probes(ids, name):
     return ids[:, (starts[:, None] + offsets).flatten()]
 
 
-def _logits(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None, writes=None):
+def _logits(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None, writes=None,
+            append_positions=None):
     cache = DynamicCache() if writes is None else write_distill.WriteCache()
+    end = -64
+    if append_positions is not None:
+        assert writes is None and position_ids is None and attention_mask is None
+        end = kv[0][0].size(2)
+        position_ids = append_positions
     values = []
     for i, (k, v) in enumerate(kv):
-        key, val = k[:, :, :-64].contiguous(), v[:, :, :-64].contiguous()
+        key, val = k[:, :, :end].contiguous(), v[:, :, :end].contiguous()
         values.append(val if track_cache else val.detach().requires_grad_(grad))
         cache.update(key if track_cache else key.detach(), values[-1], i)
+    if append_positions is not None:
+        assert cache.layers[0].keys.size(2) == end
     if writes is not None:
         cache.writes = writes
     logits = model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=ids.size(1),
                    position_ids=position_ids, attention_mask=attention_mask).logits
+    if append_positions is not None:
+        assert cache.layers[0].keys.size(2) == end + ids.size(1)
     if writes is not None:
         cache.finish(kv[0][0].size(2))
     return logits, values
 
 
-def _log_probs(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None, writes=None):
+def _log_probs(model, kv, ids, *, grad=False, track_cache=False, position_ids=None, attention_mask=None, writes=None,
+               append_positions=None):
     logits, values = _logits(model, kv, ids, grad=grad, track_cache=track_cache, position_ids=position_ids,
-                             attention_mask=attention_mask, writes=writes)
+                             attention_mask=attention_mask, writes=writes, append_positions=append_positions)
     return logits.float().log_softmax(-1), values
 
 
