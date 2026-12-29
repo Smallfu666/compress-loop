@@ -28,8 +28,11 @@ class Capture:
         self.restored = self.decoder.decompress(packet)
         return self.restored
 
-    def save(self, out, row, accepted):
-        assert accepted == (self.packet[1] is not None)
+    def save(self, out, row, accepted, *, transfer=False):
+        if transfer:
+            assert accepted == (len(self.packet) == 3 and len(self.packet[2]) == 4)
+        else:
+            assert accepted == (self.packet[1] is not None)
         name = f"{row['length']}-{'accepted' if accepted else 'fallback'}"
         path = out / name
         if not path.exists():
@@ -109,7 +112,7 @@ def main():
         row["reference"] = base["score"]
         if args.arm in ("shared_adapter", "crossfit_values"):
             getattr(recall, args.arm).check_features(encoder, decoder)
-        capture.save(out, row, encoder.last_stats["accepted"])
+        capture.save(out, row, encoder.last_stats["accepted"], transfer=args.arm == "rank_transfer")
         groups[row["length"]].append(row)
         record("item", arm=args.arm, item_hash=digest, details=encoder.last_stats, **{k: row[k] for k in
                ("id", "length", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
