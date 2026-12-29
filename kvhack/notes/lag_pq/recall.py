@@ -737,7 +737,7 @@ def factory(parent, name, cap, model=None):
                     match.report(self.last_stats)
                 if name in ("omitted_side", "source_credit"):
                     self.first_grid = path[0]
-                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "source_credit", "rank_transfer"):
+                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "source_credit", "rank_transfer", "key_envelope"):
                     self.last_stats["path_sha256"] = [hashlib.sha256(q.numpy().tobytes()).hexdigest() for q in path]
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
@@ -755,6 +755,9 @@ def factory(parent, name, cap, model=None):
                 candidate = body, code, torch.zeros(36, dtype=torch.uint8)
             if response._size(candidate) > cap * n:
                 self.last_stats.update(over_budget=True)
+                if name == "key_envelope":
+                    from notes.lag_pq import key_envelope
+                    return key_envelope.fallback(self.last_stats, (body, None))
                 if self.post_repair is not None:
                     return self._repair(kv, decoded, queries, self._inner(body, None), cap * n, context)
                 if name == "pooled_values":
@@ -903,10 +906,13 @@ def factory(parent, name, cap, model=None):
                                                    readout_queries=queries if name == "centered_readout" else None)
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret", "rank_transfer"):
+                    if name in ("omitted_side", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret", "rank_transfer", "key_envelope"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
+                    if name == "key_envelope":
+                        from notes.lag_pq import key_envelope
+                        return key_envelope.extend(self, model, kv, current, first, cap * n)
                     if name == "rank_transfer":
                         from notes.lag_pq import rank_transfer
                         return rank_transfer.extend(self, model, current, first, fit, held, mean_loss, cap * n)
@@ -1027,6 +1033,9 @@ def factory(parent, name, cap, model=None):
                 if name == "row_kl":
                     return signs.apply(cache, patch, distant_keys=True)
                 if name in omitted_side.PROFILES:
+                    if name == "key_envelope" and isinstance(patch, tuple) and len(patch) == 4:
+                        from notes.lag_pq import key_envelope
+                        return key_envelope.apply(self.frozen_ops, self.side, cache, body[1][0], patch)
                     if name == "rank_transfer" and isinstance(patch, tuple) and len(patch) == 4:
                         from notes.lag_pq import rank_transfer
                         return rank_transfer.apply(self.frozen_ops, self.side, cache, body[1][0], patch)

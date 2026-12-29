@@ -112,7 +112,7 @@ def main():
         row["reference"] = base["score"]
         if args.arm in ("shared_adapter", "crossfit_values"):
             getattr(recall, args.arm).check_features(encoder, decoder)
-        capture.save(out, row, encoder.last_stats["accepted"], transfer=args.arm == "rank_transfer")
+        capture.save(out, row, encoder.last_stats["accepted"], transfer=args.arm in ("rank_transfer", "key_envelope"))
         groups[row["length"]].append(row)
         record("item", arm=args.arm, item_hash=digest, details=encoder.last_stats, **{k: row[k] for k in
                ("id", "length", "n", "score", "reference", "orig", "nbytes", "t_compress", "t_decompress", "t_total")})
