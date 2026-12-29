@@ -31,7 +31,7 @@ def checked(path, expected):
 
 
 def parent(root, frozen, out, arm, asset, digest):
-    if arm == ARM and (digest == ORIGINAL or asset.name != "predictor.pt" or asset.is_symlink()):
+    if arm != BASE and (digest == ORIGINAL or asset.name != "predictor.pt" or asset.is_symlink()):
         raise ValueError("expected a separate matched predictor")
     ref = out / "reference.pt"
     fixed = sum(path.stat().st_size for path in (root/"assets.pt", root.parent/"params.pt", asset, ref))
@@ -110,7 +110,7 @@ def evaluate(model, tok, parents, params, out, mode):
             del capture.decoder.predictor_capture, z
             if dev:
                 stats["restored_sha256"] = fingerprint(capture.restored)
-                if arm == ARM:
+                if arm != BASE:
                     control = pairs[BASE][0].last_stats
                     for key in ("body_sha256", "main_mask_table_sha256", "key_sha256", "v_sha256", "entropy_sha256"):
                         assert stats[key] == control[key]
@@ -128,7 +128,7 @@ def evaluate(model, tok, parents, params, out, mode):
 
 
 @torch.no_grad()
-def main():
+def main(arm=ARM, fit=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("mode", choices=("fit", "dev", *confirm.LENGTHS, "control-replay", "dev-replay", "replay"))
     parser.add_argument("--sha256")
@@ -147,7 +147,7 @@ def main():
         return
     asset = Path(os.environ["AR_MATCHED"]) / "predictor.pt"
     if mode.endswith("replay"):
-        replay(parent(root, frozen, out, ARM, asset, args.sha256), params, out, ARM, mode == "replay")
+        replay(parent(root, frozen, out, arm, asset, args.sha256), params, out, arm, mode == "replay")
         return
     assert harness.PROTOCOL == "agnostic:mask=normal" and not os.environ.get("KVH_SDPA")
     assert torch.cuda.device_count() == 1 and torch.ones(1, device="cuda").item() == 1
@@ -157,7 +157,8 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, device_map="cuda",
                                                 local_files_only=True, attn_implementation="kvh").eval()
     if mode == "fit":
-        from notes.lag_pq import matched_regression
+        if fit is None:
+            from notes.lag_pq.matched_regression import fit
         out.mkdir(exist_ok=False)
         chunks = run.windows(tok)
         sink = run.chat_reference(model, tok, chunks[0])
@@ -167,11 +168,11 @@ def main():
             test()
         anchor.check(sink)
         run.check_marginal(frozen.Frozen.unpack)
-        body = matched_regression.fit(frozen, model, chunks, params_path, sink, original, asset)
+        body = fit(frozen, model, chunks, params_path, sink, original, asset)
         sha = hashlib.sha256(asset.read_bytes()).hexdigest()
-        candidate = parent(root, frozen, out, ARM, asset, sha)
+        candidate = parent(root, frozen, out, arm, asset, sha)
         before = diagnostic(model, chunks[3], baseline, params, out, BASE, body)
-        after = diagnostic(model, chunks[3], candidate, params, out, ARM, body)
+        after = diagnostic(model, chunks[3], candidate, params, out, arm, body)
         assert before != after
         with (out / "predictor.sha256").open("x") as manifest:
             manifest.write(sha + "  predictor.pt\n")
@@ -180,7 +181,7 @@ def main():
     parents = {}
     if mode == "dev":
         parents[BASE] = parent(root, frozen, out, BASE, original, ORIGINAL)
-    parents[ARM] = parent(root, frozen, out, ARM, asset, args.sha256)
+    parents[arm] = parent(root, frozen, out, arm, asset, args.sha256)
     evaluate(model, tok, parents, params, out, mode)
 
 
