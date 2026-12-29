@@ -5,7 +5,7 @@ import torch
 from notes.lag_pq import attention, disjoint_side, mass, response, side
 
 
-PROFILES = ("omitted_side", "pooled_values", "ternary_side", "paired_side", "flank_side", "consensus_fit", "energy_key", "joint_output",
+PROFILES = ("omitted_side", "source_credit", "pooled_values", "ternary_side", "paired_side", "flank_side", "consensus_fit", "energy_key", "joint_output",
             "zero_innovation", "greedy_regret", "disjoint_side", "centered_readout", "residual_byte")
 
 
