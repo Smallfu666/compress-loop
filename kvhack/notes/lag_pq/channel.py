@@ -3,6 +3,8 @@ import torch
 
 PROFILES = {"copy_v": (1,), "copy_k": (0,), "copy_both": (0, 1)}
 STEP = .02
+GAIN_COUNT = 2 * 8 * 128
+FILTER_COUNT = GAIN_COUNT + 8
 ROTARY = {"rotary_all": 64, "rotary_fast": 32}
 
 
@@ -45,7 +47,11 @@ def centered_values(decoded, order, sizes, stats=None):
     return directions
 
 
-def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None, spatial=None):
+def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None, spatial=None, laplacian=None):
+    if laplacian is not None:
+        gains, strength = offsets.split((len(decoded) * GAIN_COUNT, len(decoded) * 8))
+        offsets = gains.view(len(decoded), 2, 8, 128)
+        strength = strength.view(len(decoded), 8, 1, 1)
     shift = gate.shift(offsets) if gate is not None else None
     result = []
     for i, pair in enumerate(decoded):
@@ -53,6 +59,8 @@ def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None, spati
         for j, kind in enumerate(kinds):
             x = pair[kind]
             values = x[:, :, 1:-64].float()
+            if kind == 1 and laplacian is not None:
+                values = values + strength[i] * laplacian[i]
             delta = offsets[i, j, :, None, :]
             if spatial is not None:
                 delta = delta * spatial[:, None]
@@ -77,16 +85,18 @@ def offsets(code):
     return q * STEP
 
 
-def apply(decoded, code, kinds, rotary=0, centered=None, gate=None, spatial=None):
+def apply(decoded, code, kinds, rotary=0, centered=None, gate=None, spatial=None, laplacian=None):
     if code is None:
         return decoded
     x = decoded[0][0]
     if (x.size(2) < 193 or not isinstance(code, torch.Tensor)
             or code.device.type != "cpu" or code.dtype != torch.uint8
-            or code.shape != (len(decoded), len(kinds), 8, 64)
+            or code.shape != ((len(decoded) * FILTER_COUNT // 2,) if laplacian is not None else (len(decoded), len(kinds), 8, 64))
+            or (laplacian is not None and (code.layout != torch.strided or not code.is_contiguous()
+                                          or code.storage_offset() or code.untyped_storage().nbytes() != code.numel()))
             or ((code & 15) == 15).any() or (code >> 4 == 15).any()):
         raise ValueError("invalid channel calibration")
-    return transform(decoded, offsets(code.to(x.device)), kinds, rotary, centered, gate, spatial)
+    return transform(decoded, offsets(code.to(x.device)), kinds, rotary, centered, gate, spatial, laplacian)
 
 
 @torch.enable_grad()

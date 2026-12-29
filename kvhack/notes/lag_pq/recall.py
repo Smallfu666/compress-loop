@@ -5,7 +5,7 @@ import math
 import torch
 
 from notes.lag_pq import branch_distill, spatial_gate, shared_adapter, crossfit_values, continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
-from notes.lag_pq import (channel, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
+from notes.lag_pq import (channel, path_filter, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
 from solutions.latent_residual import BASE_STEP, _plan, _rotate, _tree
 
@@ -20,7 +20,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("path_filter", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -268,10 +268,11 @@ def _consensus(votes, path, stats):
 
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
          round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
-         sources=None, projection=None, gate=None, stats=None, match=None, branch=None):
+         sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None):
     device = probes[0][0].device
     if start is None:
-        offsets = torch.zeros(len(decoded), len(kinds), 8, 128, device=device, requires_grad=True)
+        shape = (len(decoded), len(kinds), 8, 128) if laplacian is None else (len(decoded) * channel.FILTER_COUNT,)
+        offsets = torch.zeros(shape, device=device, requires_grad=True)
         steps = (.04, .03, .025, .02, .015, .01)
     else:
         offsets = channel.offsets(start.to(device)).requires_grad_()
@@ -281,7 +282,7 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         # Differentiate at the last transmitted grid point, but accumulate sub-bin updates in FP32.
         point = _round_fit(offsets, path[-1], round_gaps) if round_gaps is not None and i else offsets
         with torch.enable_grad():
-            trial = channel.transform(decoded, point, kinds, rotary, centered, gate)
+            trial = channel.transform(decoded, point, kinds, rotary, centered, gate, laplacian=laplacian)
             writes = [] if match is not None else None
             logits, values = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
                                            attention_mask=attention_mask, writes=writes)
@@ -413,12 +414,13 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
+    if name in ("path_filter", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.exchange_k = name if name in ("subspace_exchange", "parseval_k") else False
         aligned.masked_table = name == "masked_table"
         aligned.lag_mix = name == "lag_contrast"
         aligned.spatial = name == "spatial_gate"
+        aligned.filter_values = name == "path_filter"
         aligned.binary_v = name == "v_factor"
         aligned.novelty_v = name == "novelty_contrast"
         aligned.quartet_match = name == "quartet_match"
@@ -453,6 +455,7 @@ def factory(parent, name, cap, model=None):
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
         spatial = False
+        filter_values = False
         post_repair = None
         deadzone_v = name == "deadzone_v"
         v_pair = name == "v_pair"
@@ -614,6 +617,9 @@ def factory(parent, name, cap, model=None):
                         decoded, factors = updated, proposal
                         self.last_stats.update(svd_rank=factors[2].numel())
                     del updated
+            laplacian = None
+            if self.filter_values:
+                laplacian = path_filter.prepare(decoded, body, cap * n, self.last_stats)
             gate = gate_contrast.Gate(decoded) if name == "gate_contrast" else None
             centered = None
             if name == "center_v":
@@ -694,7 +700,8 @@ def factory(parent, name, cap, model=None):
                 code = _stable(_fit, model, decoded, probes, kinds, path, rotary=rotary, objective=objective,
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
                                balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources,
-                               projection=projection, gate=gate, stats=self.last_stats, match=match, branch=branch)
+                               projection=projection, gate=gate, stats=self.last_stats, match=match, branch=branch,
+                               laplacian=laplacian)
                 if code is None:
                     assert branch is not None and not path
                     code = _stable(_fit, model, decoded, fit, kinds, path)
@@ -742,7 +749,7 @@ def factory(parent, name, cap, model=None):
                 if name == "ternary_v":
                     return ternary.repair(kv, decoded, queries, (body, None), cap * n, self.last_stats)
                 return body, None
-            trial = channel.apply(decoded, code, kinds, rotary, centered, gate)
+            trial = channel.apply(decoded, code, kinds, rotary, centered, gate, laplacian=laplacian)
             if name == "greedy_regret":
                 (_, ids), = spans
                 logp = distill._log_probs(model, kv, ids)[0]
@@ -767,7 +774,7 @@ def factory(parent, name, cap, model=None):
             if not all(map(math.isfinite, (a, b, c, d))):
                 raise ValueError("nonfinite recall loss")
             if path is not None:
-                scores = [losses(channel.apply(decoded, q, kinds, rotary, centered, gate), i)
+                scores = [losses(channel.apply(decoded, q, kinds, rotary, centered, gate, laplacian=laplacian), i)
                           for i, q in enumerate(path[:-1])] + [(c, d)]
                 index = _checkpoint(a, b, scores)
                 if name == "greedy_regret":
@@ -817,7 +824,9 @@ def factory(parent, name, cap, model=None):
                 chosen = channel.apply(decoded, code, kinds, centered=centered)
                 changed = [(a != b).any(dim=(0, 1, 3)) for (_, a), (_, b) in zip(decoded, chosen, strict=True)]
                 self.last_stats["changed_v"] = int(torch.stack(changed).any(0).sum())
-            if accept and name in ("aligned_pair", "zero_sum"):
+            if accept and laplacian is not None:
+                path_filter.measure(decoded, code, laplacian, self.last_stats)
+            elif accept and name in ("aligned_pair", "zero_sum"):
                 self.last_stats["max_key_mean"] = float(channel.offsets(code[:, 0]).mean(-1).abs().max())
             if accept and stable:
                 self.last_stats.update(sent_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
@@ -1017,6 +1026,8 @@ def factory(parent, name, cap, model=None):
             centered = None
             if name == "center_v" and code is not None:
                 centered = channel.centered_values(decoded, *body[0][3][1:3])
+            if self.filter_values and isinstance(code, torch.Tensor) and code.ndim == 1:
+                return channel.apply(decoded, code, kinds, laplacian=path_filter.directions(decoded))
             return channel.apply(decoded, code, kinds, rotary, centered)
 
     return Recall
