@@ -129,6 +129,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         root_pair = False
         lag_mix = False
         masked_table = False
+        mixed_side = False
         quartet_match = False
         conditional_grid = False
         key_pulses = False
@@ -213,6 +214,9 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                 return wire.cuda()
             if full_side:
                 return super().unpack(wire)
+            if self.mixed_side and len(wire) != 3:
+                from notes.lag_pq import mixed_side
+                return mixed_side.unpack(wire, n, super().unpack)
             return side.unpack(wire, n, super().unpack, independent=rate in rates.INDEPENDENT, layout=layout)
 
         def _restore(self, packet):
@@ -359,6 +363,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     benefit = attention.scores((kv, approx, queries), self.side, restored, (frozen.rope, cos, sin))
                     gain = attention.blend(gain, benefit, rates.ATTENTION[rate])
                 wire = self._side_wire(base, packed, gain, budget, x, restored)
+                if self.mixed_side:
+                    from notes.lag_pq import mixed_side
+                    wire = mixed_side.select(self, base, wire, packed, x, restored, gain, benefit, rates.ATTENTION[rate],
+                                             (kv, approx, queries), (frozen.rope, cos, sin), rates.PROFILES[rate][0] * n)
                 if self.masked_table:
                     from notes.lag_pq import masked_table
                     wire = masked_table.refit(self, base, wire, kv, approx, cos[1:], sin[1:])
