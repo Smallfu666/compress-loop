@@ -128,6 +128,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         four_detail = False
         root_pair = False
         lag_mix = False
+        joint_mask = False
         masked_table = False
         mixed_side = False
         quartet_match = False
@@ -367,6 +368,10 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                     from notes.lag_pq import mixed_side
                     wire = mixed_side.select(self, base, wire, packed, x, restored, gain, benefit, rates.ATTENTION[rate],
                                              (kv, approx, queries), (frozen.rope, cos, sin), rates.PROFILES[rate][0] * n)
+                if self.joint_mask:
+                    from notes.lag_pq import joint_mask
+                    wire = joint_mask.select(self, base, wire, packed, restored, kv, approx,
+                                             (frozen.rope, cos[1:], sin[1:]))
                 if self.masked_table:
                     from notes.lag_pq import masked_table
                     wire = masked_table.refit(self, base, wire, kv, approx, cos[1:], sin[1:])
