@@ -20,7 +20,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("source_null", "conditional_key", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("cross_step", "source_null", "conditional_key", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -150,6 +150,55 @@ def _checkpoint(a, b, path):
         raise ValueError("nonfinite checkpoint loss")
     eligible = (i for i, (c, d) in enumerate(path) if c < a and d < b)
     return min(eligible, key=lambda i: max(path[i][0] / a, path[i][1] / b), default=None)
+
+
+def _cross_step(a, b, path, scores, evaluate, stats):
+    i, j = (min(range(len(path)), key=lambda k: scores[k][view]) for view in (0, 1))
+    grids, trials = [], []
+    stats["cross"] = dict(fit=i+1, check=j+1, trials=trials, winner=None)
+    if i == j:
+        return None
+
+    def halves(q):
+        return [hashlib.sha256(q[:, kind].numpy().tobytes()).hexdigest() for kind in (0, 1)]
+
+    stats["cross"]["parents"] = [halves(q) for q in path]
+    for key, value in ((i, j), (j, i)):
+        grid = path[key].clone()
+        grid[:, 1].copy_(path[value][:, 1])
+        if any(torch.equal(grid, old) for old in (*path, *grids)):
+            continue
+        assert torch.equal(grid[:, 0], path[key][:, 0]) and torch.equal(grid[:, 1], path[value][:, 1])
+        grids.append(grid)
+        trials.append(dict(steps=(key+1, value+1), halves=halves(grid), losses=evaluate(grid),
+                           sha256=hashlib.sha256(grid.numpy().tobytes()).hexdigest()))
+    winner = _checkpoint(a, b, scores + [t["losses"] for t in trials])
+    if winner is None or winner < len(path):
+        return None
+    k = winner - len(path)
+    stats["cross"]["winner"] = trials[k]["steps"]
+    return grids[k], trials[k]["losses"]
+
+
+def check_cross_step():
+    path = [torch.full((36, 2, 8, 64), k, dtype=torch.uint8) for k in range(6)]
+    scores = [(1., 3.), (3., 1.)] * 3
+    stats = {}
+    grid, pair = _cross_step(4., 4., path, scores, lambda q: (2., 2.), stats)
+    assert stats["cross"]["winner"] == (1, 2) and pair == (2., 2.)
+    assert (grid[:, 0] == 0).all() and (grid[:, 1] == 1).all() and (path[0] == 0).all()
+    assert _cross_step(4., 4., path, scores, lambda q: (3., 2.), stats) is None
+    assert _cross_step(0., 4., path, scores, lambda q: (0., 0.), stats) is None
+    assert _cross_step(2., 2., path, scores, lambda q: (1., 1.), stats) is not None
+    assert _cross_step(4., 4., path, [(1., 1.)] * 6, None, stats) is None
+    try:
+        _cross_step(4., 4., path, scores, lambda q: (math.nan, 1.), stats)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("nonfinite crossover")
+    path[1][:, 1].copy_(path[0][:, 1])
+    assert _cross_step(4., 4., path, scores, None, stats) is None and not stats["cross"]["trials"]
 
 
 def _regret(teacher, student):
@@ -423,9 +472,10 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("source_null", "conditional_key", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
+    if name in ("cross_step", "source_null", "conditional_key", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.exchange_k = name if name in ("subspace_exchange", "parseval_k") else False
+        aligned.cross_step = name == "cross_step"
         aligned.null_first = name == "source_null"
         aligned.two_symbol = name == "two_symbol"
         aligned.conditional_key = name == "conditional_key"
@@ -469,6 +519,7 @@ def factory(parent, name, cap, model=None):
         signed_order = name in SURPRISE
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
+        cross_step = False
         null_first = False
         spatial = False
         filter_values = False
@@ -841,6 +892,13 @@ def factory(parent, name, cap, model=None):
                         if _checkpoint(a, b, [pair]) is not None:
                             code, (c, d) = proposal, pair
                             self.last_stats["rescued"] = True
+                if self.cross_step:
+                    self.base_code = None if index is None else path[index]
+                    proposal = _cross_step(a, b, path, scores, lambda q: losses(channel.apply(decoded, q, kinds)),
+                                           self.last_stats)
+                    if proposal is not None:
+                        code, (c, d) = proposal
+                        assert response._size((body, code)) <= cap * n
             accept = c < a and d < b
             if accept and policy in SHRINK:
                 self.last_stats.update(full_fit=c, full_check=d)
