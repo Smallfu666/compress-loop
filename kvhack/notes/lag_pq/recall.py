@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import active_v, live_shift, lexical_v0
+from notes.lag_pq import active_v, live_shift, lexical_v0, sparse_fit
 from notes.lag_pq import branch_distill, spatial_gate, shared_adapter, crossfit_values, continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
 from notes.lag_pq import (channel, path_filter, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
@@ -412,6 +412,19 @@ def _stable(fn, *args, **kwargs):
         torch.use_deterministic_algorithms(enabled, warn_only=warn)
 
 
+@torch.enable_grad()
+def _descent(model, decoded, probe, kinds, initial):
+    ids, teacher = probe
+    point = torch.zeros((len(decoded), len(kinds), 8, 128), device=ids.device, requires_grad=True)
+    trial = channel.transform(decoded, point, kinds)
+    logits, _ = distill._log_probs(model, trial, ids, track_cache=True)
+    loss = _loss(teacher, _read(logits, ids))
+    if not math.isclose(float(loss.detach()), initial, rel_tol=1e-5, abs_tol=1e-8):
+        raise ValueError("inconsistent zero-offset loss")
+    grad, = torch.autograd.grad(loss, point)
+    return -grad.flatten().cpu().double() / initial
+
+
 def _copy_heads(gradients, source):
     energy = torch.cat([g[0, :, 1:].float().square().sum(-1) for g in gradients])
     total = energy.sum(1)
@@ -648,7 +661,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(gradient_response.EMPTY)
             if name in omitted_side.PROFILES:
                 self.last_stats.update(side_rows=0, side_heads=0, side_counts=[0] * 4, side_before=0., side_after=0.)
-                if name == "consensus_fit":
+                if name in ("consensus_fit", "sparse_fit"):
                     self.last_stats["rescued"] = False
                 if name == "greedy_regret":
                     self.last_stats["switched"] = False
@@ -810,7 +823,7 @@ def factory(parent, name, cap, model=None):
                     self.audit_grids = path[0], path[-1]
                 if name in ("omitted_side", "source_credit"):
                     self.first_grid = path[0]
-                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "source_credit", "rank_transfer", "key_envelope"):
+                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "source_credit", "rank_transfer", "key_envelope", "sparse_fit"):
                     self.last_stats["path_sha256"] = [hashlib.sha256(q.numpy().tobytes()).hexdigest() for q in path]
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
@@ -828,6 +841,11 @@ def factory(parent, name, cap, model=None):
                 candidate = body, code, torch.zeros(36, dtype=torch.uint8)
             if response._size(candidate) > cap * n:
                 self.last_stats.update(over_budget=True)
+                if name == "sparse_fit":
+                    buf = io.BytesIO()
+                    torch.save((body, None), buf)
+                    self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
+                    return body, None
                 if name == "key_envelope":
                     from notes.lag_pq import key_envelope
                     return key_envelope.fallback(self.last_stats, (body, None))
@@ -892,6 +910,25 @@ def factory(parent, name, cap, model=None):
                 if index is not None:
                     code, (c, d) = path[index], scores[index]
                     assert response._size((body, code)) <= cap * n
+                elif name == "sparse_fit" and a > 0 and b > 0:
+                    left = _stable(_descent, model, decoded, fit[0], kinds, a)
+                    right = _stable(_descent, model, decoded, held[0], kinds, b)
+                    alternatives = []
+                    for grid, trial_info in sparse_fit.proposals(left, right, path, self.last_stats):
+                        assert response._size((body, grid)) <= cap * n
+                        pair = losses(channel.apply(decoded, grid, kinds))
+                        trial_info["losses"] = pair
+                        alternatives.append((grid, pair))
+                    winner = _checkpoint(a, b, [pair for _, pair in alternatives])
+                    if winner is not None:
+                        code, (c, d) = alternatives[winner]
+                        self.last_stats["rescued"] = True
+                        if n - 65 >= 16 * 24:
+                            extra = [(ids, read(kv, ids)) for ids in _probes(info["input_ids"], 2)]
+                            check = (mean_loss(decoded, extra), mean_loss(channel.apply(decoded, code, kinds), extra))
+                            if not all(map(math.isfinite, check)):
+                                raise ValueError("nonfinite diagnostic loss")
+                            self.last_stats["sparse"]["diagnostic"] = check
                 elif name == "consensus_fit":
                     proposal = _consensus(votes, path, self.last_stats)
                     if proposal is not None:
@@ -986,7 +1023,7 @@ def factory(parent, name, cap, model=None):
                                                    readout_queries=queries if name == "centered_readout" else None)
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret", "rank_transfer", "key_envelope"):
+                    if name in ("omitted_side", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret", "rank_transfer", "key_envelope", "sparse_fit"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())

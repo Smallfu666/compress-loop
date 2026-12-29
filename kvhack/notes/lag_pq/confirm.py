@@ -46,6 +46,16 @@ class Capture:
         self._write(out, row, "cross", "cross_capture", previous=old)
         assert hashlib.sha256((out / "cross/wire.pt").read_bytes()).hexdigest() == stats["inner_sha256"]
 
+    def save_rescue(self, out, row, encoder):
+        stats = encoder.last_stats
+        if not stats["rescued"] or (out / "rescue").exists():
+            return
+        assert stats["accepted"] and stats["chosen_step"] is None
+        code = self.packet[1]
+        assert hashlib.sha256(code.numpy().tobytes()).hexdigest() == stats["sent_sha256"]
+        self._write(out, row, "rescue", "rescue_capture", grid=stats["sent_sha256"])
+        assert hashlib.sha256((out / "rescue/wire.pt").read_bytes()).hexdigest() == stats["first_sha256"]
+
     def save(self, out, row, accepted, *, transfer=False):
         if transfer:
             assert accepted == (len(self.packet) == 3 and len(self.packet[2]) == 4)
@@ -107,7 +117,7 @@ def main():
     parent = codec.factory(frozen, rate="calibrated", reference=torch.load(ref, weights_only=True),
                            value_model=predictor.load(torch.load(path, weights_only=True)), innovation="band_repack")
     cap = run.packet_cap(args.arm)
-    decoder_arm = "omitted_side" if args.arm in ("pooled_values", "source_credit") else args.arm
+    decoder_arm = "omitted_side" if args.arm in ("pooled_values", "source_credit", "sparse_fit") else args.arm
     if args.arm in ("cross_step", "source_null", "two_symbol", "conditional_key", "co_read"):
         decoder_arm = "aligned_pair"
     decoder = recall.factory(parent, decoder_arm, cap)(torch.load(params, weights_only=True))
@@ -120,7 +130,7 @@ def main():
                 continue
             digest = fingerprint(decoder.decompress(torch.load(wire, weights_only=True)))
             assert digest == wire.with_name("expected").read_text()
-            event = "cross_replay" if wire.parent.name == "cross" else "replay"
+            event = wire.parent.name + "_replay" if wire.parent.name in ("cross", "rescue") else "replay"
             record(event, sample=wire.parent.name, match=True, sha256=digest)
         return
 
@@ -143,6 +153,8 @@ def main():
             capture.save_active(out, row, encoder, args.arm)
         if args.arm == "cross_step":
             capture.save_cross(out, row, encoder)
+        if args.arm == "sparse_fit":
+            capture.save_rescue(out, row, encoder)
         capture.save(out, row, encoder.last_stats["accepted"], transfer=args.arm in ("rank_transfer", "key_envelope"))
         groups[row["length"]].append(row)
         record("item", arm=args.arm, item_hash=digest, details=encoder.last_stats, **{k: row[k] for k in
