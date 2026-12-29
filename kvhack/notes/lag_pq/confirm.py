@@ -117,7 +117,7 @@ def main():
     parent = codec.factory(frozen, rate="calibrated", reference=torch.load(ref, weights_only=True),
                            value_model=predictor.load(torch.load(path, weights_only=True)), innovation="band_repack")
     cap = run.packet_cap(args.arm)
-    decoder_arm = "omitted_side" if args.arm in ("pooled_values", "source_credit", "sparse_fit") else args.arm
+    decoder_arm = "omitted_side" if args.arm in ("pooled_values", "source_credit", "intact_boundary", "sparse_fit") else args.arm
     if args.arm in ("cross_step", "source_null", "two_symbol", "conditional_key", "co_read"):
         decoder_arm = "aligned_pair"
     decoder = recall.factory(parent, decoder_arm, cap)(torch.load(params, weights_only=True))

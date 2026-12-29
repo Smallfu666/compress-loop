@@ -181,6 +181,40 @@ def train_value(frozen, model, chunks, params, sink, path, learner):
            size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
+def check_boundary(model, ids, kv, decoded, stats):
+    n = len(ids)
+    pos = recall._gap_positions(n, model.config.max_position_embeddings, ids.device)
+    assert pos.tolist() == [list(range(n, n + 64))] and stats["history"] == n
+    assert recall._gap_positions(192, 256, ids.device) is None
+    assert recall._gap_positions(193, 256, ids.device) is None
+    assert recall._gap_positions(193, 257, ids.device).tolist() == [list(range(193, 257))]
+    original = fingerprint(kv), fingerprint(decoded)
+    views = []
+    for tokens, field in zip(recall._probes(ids[None]), ("old_fit", "old_check"), strict=True):
+        targets = []
+        for source in (kv, decoded):
+            cut, shifted, intact = [
+                recall._read(distill._log_probs(model, source, tokens, **kwargs)[0], tokens)
+                for kwargs in ({}, {"position_ids": pos}, {"append_positions": pos})]
+            for length, expected in ((n - 64, cut), (n, intact)):
+                cache = DynamicCache()
+                for i, (k, v) in enumerate(source):
+                    cache.update(k[:, :, :length].contiguous(), v[:, :, :length].contiguous(), i)
+                logits = model(input_ids=tokens, past_key_values=cache, use_cache=True, logits_to_keep=64,
+                               position_ids=torch.arange(length, length + 64, device=ids.device)[None]).logits
+                assert torch.equal(expected, recall._read(logits.float().log_softmax(-1), tokens))
+                assert all(layer.keys.size(2) == layer.values.size(2) == length + 64 for layer in cache.layers)
+            targets.append(torch.stack((cut, shifted, intact)))
+        teacher, student = targets
+        losses = [float(recall._loss(a, b)) for a, b in zip(teacher, student, strict=True)]
+        assert losses[-1] == stats[field]
+        deltas = [(x[1:] - x[:-1]).abs().amax(dim=(1, 2)).tolist() for x in targets]
+        assert all(0 < d < float("inf") for pair in deltas for d in pair)
+        views.append(dict(losses=losses, teacher_delta=deltas[0], student_delta=deltas[1]))
+    assert original == (fingerprint(kv), fingerprint(decoded))
+    record("intact_boundary_checks", passed=True, histories=[n - 64, n - 64, n], views=views)
+
+
 def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=False, measure_values=None,
                compare_v_symbols=False, compare_repack=True, aligned_decoder=None, control_grids=None):
     kv = prefill(model, ids, getattr(encoder, "query_window", 64))
@@ -202,6 +236,13 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     buf = io.BytesIO()
     queries = [harness.ST["queries"][i] for i in range(len(kv))]
     packet = encoder.compress(kv, queries, {"input_ids": ids[None]})
+    if name == "intact_boundary":
+        decoded = aligned_decoder.decompress((packet[0], None))
+        check_boundary(model, ids, kv, decoded, encoder.last_stats)
+        for pair, trial in zip(decoded, aligned_decoder.decompress(packet[:2]), strict=True):
+            for old, new in zip(pair, trial, strict=True):
+                assert torch.equal(old[:, :, :1], new[:, :, :1]) and torch.equal(old[:, :, -64:], new[:, :, -64:])
+        del decoded
     if name == "source_null":
         from notes.lag_pq import source_null
         decoded = aligned_decoder.decompress((packet[0], None))
@@ -509,7 +550,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             selected = sorted((packet[3][0] // 4 + 1).tolist()) if count else []
             assert len(selected) == count
         elif name in omitted_side.PROFILES:
-            if name == "source_credit":
+            if name in ("source_credit", "intact_boundary"):
                 _, code = torch.load(previous, weights_only=True)
                 changed_step = ((code is None) != (packet[1] is None) or
                                 (code is not None and not torch.equal(code, packet[1])))
@@ -517,7 +558,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
                 original, code = torch.load(previous, weights_only=True)
                 if name in ("consensus_fit", "sparse_fit"):
                     assert code is None
-                elif name != "source_credit":
+                elif name not in ("source_credit", "intact_boundary"):
                     assert code is not None and not torch.equal(code, packet[1])
                 torch.save(original, base)
                 assert hashlib.sha256(base.getbuffer()).hexdigest() == encoder.last_stats["body_sha256"]
@@ -947,6 +988,7 @@ def main():
     variant.add_argument("--projected-value", action="store_true")
     variant.add_argument("--gradient-response", action="store_true")
     variant.add_argument("--omitted-side", action="store_true")
+    variant.add_argument("--intact-boundary", action="store_true")
     variant.add_argument("--key-envelope", action="store_true")
     variant.add_argument("--rank-transfer", action="store_true")
     variant.add_argument("--source-credit", action="store_true")
@@ -1210,7 +1252,7 @@ def main():
         profiles = ("band_repack", "aligned_pair", "gradient_response")
     elif args.row_kl:
         profiles = ("band_repack", "aligned_pair", "row_kl")
-    elif args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.sparse_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
+    elif args.intact_boundary or args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.sparse_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
         profiles = ("band_repack", "aligned_pair", "omitted_side", side_profile)
     elif side_profile:
         profiles = ("band_repack", "aligned_pair", side_profile)
@@ -1292,7 +1334,7 @@ def main():
         if name in neighbors.PROFILES:
             return neighbors.factory(build, name, correction)
         if name in recall.PROFILES:
-            decoder = "omitted_side" if name in ("pooled_values", "source_credit", "sparse_fit") else name
+            decoder = "omitted_side" if name in ("pooled_values", "source_credit", "intact_boundary", "sparse_fit") else name
             if name in ("cross_step", "source_null", "conditional_key", "two_symbol", "co_read"):
                 decoder = "aligned_pair"
             return recall.factory(build, decoder, packet_cap(name))
@@ -1322,7 +1364,7 @@ def main():
             record("replay", arm=name, sha256=actual, match=True)
             if name in ("active_v", "live_shift") and (out / "active").exists():
                 getattr(recall, name).replay(out / "active", decoder, record)
-            sample = {"cross_step": "cross", "sparse_fit": "rescue"}.get(name)
+            sample = {"cross_step": "cross", "sparse_fit": "rescue", "intact_boundary": "boundary"}.get(name)
             if sample and (out / sample).exists():
                 wire = out / sample / "wire.pt"
                 digest = fingerprint(decoder.decompress(torch.load(wire, weights_only=True)))
@@ -1825,7 +1867,7 @@ def main():
             or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.conditional_key or args.two_symbol or args.key_swap or args.ternary_v
             or args.co_read or args.dq_v or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.live_shift or args.active_v or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.lexical_v0 or args.zero_jacobian or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.cross_step or args.source_null or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v):
         del pairs["band_repack"]
-        if args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.sparse_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
+        if args.intact_boundary or args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.sparse_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
             del pairs["aligned_pair"]
     if args.separate:
         separation.check()
@@ -1849,6 +1891,14 @@ def main():
                 capture = Capture(pair[1])
                 row = harness.run_item(model, tok, pair[0], capture, item)
                 capture.save_active(out, row, pair[0], name)
+                del capture
+            elif name == "intact_boundary" and not (out / "boundary").exists():
+                from notes.lag_pq.confirm import Capture
+                capture = Capture(pair[1])
+                row = harness.run_item(model, tok, pair[0], capture, item)
+                grid = pair[0].last_stats.get("sent_sha256")
+                if grid != pairs["omitted_side"][0].last_stats.get("sent_sha256"):
+                    capture._write(out, row, "boundary", "boundary_capture", grid=grid)
                 del capture
             elif ((name == "cross_step" and not (out / "cross").exists()) or
                   (name == "sparse_fit" and not (out / "rescue").exists())):

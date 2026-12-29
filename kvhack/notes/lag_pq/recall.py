@@ -318,7 +318,8 @@ def _consensus(votes, path, stats):
 
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
          round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
-         sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None, credit=None, null_stats=None):
+         sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None, credit=None,
+         null_stats=None, *, append_positions=None):
     device = probes[0][0].device
     if start is None:
         shape = (len(decoded), len(kinds), 8, 128) if laplacian is None else (len(decoded) * channel.FILTER_COUNT,)
@@ -335,7 +336,8 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             trial = channel.transform(decoded, point, kinds, rotary, centered, gate, laplacian=laplacian)
             writes = [] if match is not None else None
             logits, values = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
-                                           attention_mask=attention_mask, writes=writes)
+                                                attention_mask=attention_mask, writes=writes,
+                                                append_positions=append_positions)
             student = _read(logits[:, :64], ids[:, :64], objective)
             if minimax is not None:
                 teacher, student = teacher[i % 2::2], student[i % 2::2]
@@ -736,8 +738,14 @@ def factory(parent, name, cap, model=None):
             if name == "cue_fit":
                 spans[0] = _cue_fit(info["input_ids"], self.last_stats), spans[0][1]
 
+            append_positions = None
+            if name == "intact_boundary":
+                limit = model.config.max_position_embeddings
+                append_positions = _gap_positions(n, limit, info["input_ids"].device)
+                self.last_stats.update(position_limit=limit, history=n if append_positions is not None else n - 64)
+
             def read(cache, ids, step=None):
-                logp = distill._log_probs(model, cache, ids)[0]
+                logp = distill._log_probs(model, cache, ids, append_positions=append_positions)[0]
                 if step is not None and name == "greedy_regret":
                     regrets[step] = _regret(held_rows, logp.reshape(8, 8, -1)[:, 3:7])
                 return _read(logp, ids, objective)
@@ -812,7 +820,7 @@ def factory(parent, name, cap, model=None):
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
                                balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources,
                                projection=projection, gate=gate, stats=self.last_stats, match=match, branch=branch,
-                               laplacian=laplacian, credit=credit,
+                               laplacian=laplacian, credit=credit, append_positions=append_positions,
                                null_stats=self.last_stats.setdefault("source", {}) if self.null_first else None)
                 if code is None:
                     assert branch is not None and not path
@@ -823,7 +831,7 @@ def factory(parent, name, cap, model=None):
                     self.audit_grids = path[0], path[-1]
                 if name in ("omitted_side", "source_credit"):
                     self.first_grid = path[0]
-                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "source_credit", "rank_transfer", "key_envelope", "sparse_fit"):
+                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "intact_boundary", "source_credit", "rank_transfer", "key_envelope", "sparse_fit"):
                     self.last_stats["path_sha256"] = [hashlib.sha256(q.numpy().tobytes()).hexdigest() for q in path]
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
@@ -841,7 +849,7 @@ def factory(parent, name, cap, model=None):
                 candidate = body, code, torch.zeros(36, dtype=torch.uint8)
             if response._size(candidate) > cap * n:
                 self.last_stats.update(over_budget=True)
-                if name == "sparse_fit":
+                if name in ("intact_boundary", "sparse_fit"):
                     buf = io.BytesIO()
                     torch.save((body, None), buf)
                     self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
@@ -1023,7 +1031,7 @@ def factory(parent, name, cap, model=None):
                                                    readout_queries=queries if name == "centered_readout" else None)
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret", "rank_transfer", "key_envelope", "sparse_fit"):
+                    if name in ("omitted_side", "intact_boundary", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret", "rank_transfer", "key_envelope", "sparse_fit"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
