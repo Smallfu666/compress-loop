@@ -64,7 +64,7 @@ def apply(z, code, step):
     z.view(m, 2, 1536)[:, :, 1024:].add_(decode(code, m, step).view(m, 2, 512))
 
 
-def reserved_size(header, data, groups, m, code):
+def reserved_size(header, data, groups, m, code=None):
     first, keys, order, sizes = header
     symbols, extra = data
     mask = (m + 1) // 2
@@ -73,7 +73,9 @@ def reserved_size(header, data, groups, m, code):
             torch.empty(4, 384, dtype=torch.float16))
     calibration = torch.empty(36, 2, 8, 64, dtype=torch.uint8)
 
-    main = m + 1, 1., first, (keys, order, sizes, symbols, (*extra, code))
+    if code is not None:
+        extra = (*extra, code)
+    main = m + 1, 1., first, (keys, order, sizes, symbols, extra)
     return response._size(((main, side), calibration))
 
 
