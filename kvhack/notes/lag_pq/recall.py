@@ -602,11 +602,13 @@ def factory(parent, name, cap, model=None):
                     (x.float() - y.float()).square().sum() for a, b in zip(kv, decoded, strict=True)
                     for x, y in zip(a, b, strict=True)))
             if self.joint_mask:
+                before_predictor = self._restore(body)
                 error = 0.
                 for idx, *_ in self.side:
                     layer, kind, head = idx // 16, (idx // 8) % 2, idx % 8
-                    diff = kv[layer][kind][0, head, 1:].double() - decoded[layer][kind][0, head, 1:].double()
+                    diff = kv[layer][kind][0, head, 1:].double() - before_predictor[layer][kind][0, head, 1:].double()
                     error = error + diff.square().sum()
+                del before_predictor
                 assert math.isclose(float(error), self.last_stats["mask_after"], rel_tol=1e-12)
                 self.last_stats["verified_mask_loss"] = float(error)
             if self.binary_v or self.novelty_v or self.mixed_side or self.joint_mask or name == "trellis_side":
