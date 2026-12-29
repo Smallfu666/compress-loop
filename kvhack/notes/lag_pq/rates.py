@@ -343,7 +343,7 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
            key_gain=None, value_gain=None, plane_gain=None, key_swap=False, two_symbol=False, v_pair=False, gram_gain=False, walsh_v=False,
-           reflect_k=False, sparse_lift=False, factor_header=None, contrast_plan=None, dq_header=None, quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False, conditional_key=False):
+           reflect_k=False, sparse_lift=False, factor_header=None, contrast_plan=None, co_context=None, dq_header=None, quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False, conditional_key=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve, paid = key_packet(
@@ -423,6 +423,11 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
             step = (step, *table)
             stats["v_paid"] += lift.TABLE
         data = symbols, (step, weights.cpu(), packet, delta)
+        if co_context is not None:
+            from notes.lag_pq import co_read
+            header, kv, plan = co_context
+            data = co_read.select(v, data, groups, header, reserve, PROFILES[name][0] * (len(v) + 1),
+                                  stats, kv, queries, blocks, plan)
         if dq_header is not None:
             from notes.lag_pq import dq_v
             data = dq_v.select(v, data, groups, dq_header, reserve, PROFILES[name][0] * (len(v) + 1), stats)
