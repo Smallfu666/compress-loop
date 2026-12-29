@@ -265,7 +265,7 @@ def check_split():
 
 def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=False, bands=None, key_gain=None,
                plane_gain=None, stats=None, prefix_split=False, key_swap=False, gram_gain=False, reflect_k=False,
-               quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False):
+               quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False, conditional_key=False):
     cap, weighted, minimum = PROFILES["query" if name in CORRECTIONS else name]
     x = torch.cat([k for k, _, _ in codes], 1)
     m = len(x)
@@ -294,6 +294,10 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
         packet, delta, restored = grid.repack(target, packet, delta, restored, stats)
     elif bands in ("band_repack", "band_v"):
         packet = entropy.repack(target, packet, delta)
+    if conditional_key:
+        from notes.lag_pq import conditional_key as rounding
+        assert bands == "band_repack" and code is None
+        packet, restored = rounding.refine(target, weights, blocks, queries, packet, delta, paid, stats)
     if quartets is not None:
         stats["original_plain"] = paid
         packet = quartet.match(*quartets, codes, target, delta, packet, stats)
@@ -339,14 +343,14 @@ def key_packet(codes, blocks, queries, name, *, saved, reserve=None, levels=Fals
 
 def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, stats=None, deadzone=False, prefix_split=False,
            key_gain=None, value_gain=None, plane_gain=None, key_swap=False, two_symbol=False, v_pair=False, gram_gain=False, walsh_v=False,
-           reflect_k=False, sparse_lift=False, factor_header=None, contrast_plan=None, quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False):
+           reflect_k=False, sparse_lift=False, factor_header=None, contrast_plan=None, quartets=None, conditional_grid=False, key_pulses=False, exchange_k=False, conditional_key=False):
     rate = 50 if innovation in LEVELS or innovation in BANDS else VALUE_RANS.get(innovation)
     reserve = max(8192, rate * len(codes[0][0])) if rate else None
     k, weights, packet, delta, groups, reserve, paid = key_packet(
         codes, blocks, queries, name, saved=saved, reserve=reserve, levels=innovation in ("levels_k", "levels_both"),
         bands=innovation, key_gain=key_gain, plane_gain=plane_gain, stats=stats, prefix_split=prefix_split,
         key_swap=key_swap, gram_gain=gram_gain, reflect_k=reflect_k, quartets=quartets,
-        conditional_grid=conditional_grid, key_pulses=key_pulses, exchange_k=exchange_k)
+        conditional_grid=conditional_grid, key_pulses=key_pulses, exchange_k=exchange_k, conditional_key=conditional_key)
     residual = pq._innovations(codes, k)
     if reserve is not None:
         v = residual.flatten(1)
@@ -368,6 +372,9 @@ def encode(codes, blocks, queries, books, name, *, saved=0, innovation=None, sta
                 symbols, step, restored = entropy.encode(v, reserve - lift.COST)
         if innovation == "band_repack":
             symbols = entropy.repack(v, symbols, step, deadzone=deadzone)
+            if conditional_key:
+                assert torch.equal(entropy.decode(symbols, 1., len(v), width=1024), (v / step).round())
+                stats["cond_readback"] = True
             if two_symbol:
                 from notes.lag_pq import two_symbol as descent
                 packet, symbols, q, p = descent.refine(codes, weights, delta, step, packet, symbols, paid, reserve, stats)
