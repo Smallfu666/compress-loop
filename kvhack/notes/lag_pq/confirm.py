@@ -87,7 +87,7 @@ def main():
                            value_model=predictor.load(torch.load(path, weights_only=True)), innovation="band_repack")
     cap = run.packet_cap(args.arm)
     decoder_arm = "omitted_side" if args.arm in ("pooled_values", "source_credit") else args.arm
-    if args.arm in ("two_symbol", "conditional_key"):
+    if args.arm in ("source_null", "two_symbol", "conditional_key"):
         decoder_arm = "aligned_pair"
     decoder = recall.factory(parent, decoder_arm, cap)(torch.load(params, weights_only=True))
     if args.mode == "replay":

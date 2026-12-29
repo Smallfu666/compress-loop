@@ -20,7 +20,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("conditional_key", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("source_null", "conditional_key", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -268,7 +268,7 @@ def _consensus(votes, path, stats):
 
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
          round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
-         sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None, credit=None):
+         sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None, credit=None, null_stats=None):
     device = probes[0][0].device
     if start is None:
         shape = (len(decoded), len(kinds), 8, 128) if laplacian is None else (len(decoded) * channel.FILTER_COUNT,)
@@ -319,6 +319,8 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
                 del grads
             else:
                 grad, = torch.autograd.grad(loss, point)
+        if null_stats is not None and i == 0:
+            weights = 2 * (teacher - student.detach()).clamp_min(0) / student.numel()
         del trial, logits, student, loss, values, writes
         if not torch.isfinite(grad).all():
             raise ValueError("nonfinite channel gradient")
@@ -329,6 +331,10 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             direction = _minimax(first, grad, minimax)
             offsets.sub_(steps[i-1] * direction)
             path.append(channel.pack(offsets))
+            offsets.sub_(step * direction)
+        elif null_stats is not None and i == 0:
+            from notes.lag_pq import source_null
+            direction = source_null.first(model, decoded, ids, point, kinds, grad, weights, step, null_stats)
             offsets.sub_(step * direction)
         elif balance is None:
             sign = grad.sign()
@@ -417,9 +423,10 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("conditional_key", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
+    if name in ("source_null", "conditional_key", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.exchange_k = name if name in ("subspace_exchange", "parseval_k") else False
+        aligned.null_first = name == "source_null"
         aligned.two_symbol = name == "two_symbol"
         aligned.conditional_key = name == "conditional_key"
         aligned.predictor_flip = name == "predictor_flip"
@@ -462,6 +469,7 @@ def factory(parent, name, cap, model=None):
         signed_order = name in SURPRISE
         far_kind = FAR.get(name)
         key_plane = name == "key_plane"
+        null_first = False
         spatial = False
         filter_values = False
         post_repair = None
@@ -731,12 +739,15 @@ def factory(parent, name, cap, model=None):
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
                                balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources,
                                projection=projection, gate=gate, stats=self.last_stats, match=match, branch=branch,
-                               laplacian=laplacian, credit=credit)
+                               laplacian=laplacian, credit=credit,
+                               null_stats=self.last_stats.setdefault("source", {}) if self.null_first else None)
                 if code is None:
                     assert branch is not None and not path
                     code = _stable(_fit, model, decoded, fit, kinds, path)
                 if match is not None:
                     match.report(self.last_stats)
+                if name == "aligned_pair":
+                    self.audit_grids = path[0], path[-1]
                 if name in ("omitted_side", "source_credit"):
                     self.first_grid = path[0]
                 if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "source_credit", "rank_transfer", "key_envelope"):
