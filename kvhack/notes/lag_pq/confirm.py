@@ -83,7 +83,7 @@ def main():
     parent = codec.factory(frozen, rate="calibrated", reference=torch.load(ref, weights_only=True),
                            value_model=predictor.load(torch.load(path, weights_only=True)), innovation="band_repack")
     cap = run.packet_cap(args.arm)
-    decoder_arm = "omitted_side" if args.arm == "pooled_values" else args.arm
+    decoder_arm = "omitted_side" if args.arm in ("pooled_values", "source_credit") else args.arm
     decoder = recall.factory(parent, decoder_arm, cap)(torch.load(params, weights_only=True))
     if args.mode == "replay":
         wires = sorted(out.glob("*/wire.pt"))

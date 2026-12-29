@@ -268,7 +268,7 @@ def _consensus(votes, path, stats):
 
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
          round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
-         sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None):
+         sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None, credit=None):
     device = probes[0][0].device
     if start is None:
         shape = (len(decoded), len(kinds), 8, 128) if laplacian is None else (len(decoded) * channel.FILTER_COUNT,)
@@ -289,7 +289,10 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             student = _read(logits[:, :64], ids[:, :64], objective)
             if minimax is not None:
                 teacher, student = teacher[i % 2::2], student[i % 2::2]
-            if projection is not None:
+            if credit is not None:
+                from notes.lag_pq import source_credit
+                loss = source_credit.loss(teacher, student, credit)
+            elif projection is not None:
                 target, lead, counts = projection
                 deficit = (teacher - student).clamp_min(0).square()
                 loss = decision.loss(logits.reshape(8, 8, -1)[:, 3:7], target, lead, deficit, counts)
@@ -713,6 +716,10 @@ def factory(parent, name, cap, model=None):
                         teacher, _ = distill._log_probs(model, kv, ids, position_ids=positions)
                         probes = [(ids, _read(teacher, ids))]
                         del teacher
+                credit = None
+                if name == "source_credit":
+                    from notes.lag_pq import source_credit
+                    credit = source_credit.measure(model, kv, *fit[0], self.last_stats)
                 errors = [] if name == "span_huber" else None
                 gaps = [] if name == "round_fit" else None
                 balance = [] if name == "zero_sum" else None
@@ -722,13 +729,15 @@ def factory(parent, name, cap, model=None):
                                span_errors=errors, round_gaps=gaps, position_ids=positions, attention_mask=mask,
                                balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources,
                                projection=projection, gate=gate, stats=self.last_stats, match=match, branch=branch,
-                               laplacian=laplacian)
+                               laplacian=laplacian, credit=credit)
                 if code is None:
                     assert branch is not None and not path
                     code = _stable(_fit, model, decoded, fit, kinds, path)
                 if match is not None:
                     match.report(self.last_stats)
-                if name in ("aligned_pair", "write_distill", "branch_distill"):
+                if name in ("omitted_side", "source_credit"):
+                    self.first_grid = path[0]
+                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "source_credit"):
                     self.last_stats["path_sha256"] = [hashlib.sha256(q.numpy().tobytes()).hexdigest() for q in path]
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
@@ -894,7 +903,7 @@ def factory(parent, name, cap, model=None):
                                                    readout_queries=queries if name == "centered_readout" else None)
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret"):
+                    if name in ("omitted_side", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
