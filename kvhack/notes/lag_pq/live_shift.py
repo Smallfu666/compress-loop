@@ -234,7 +234,7 @@ def check():
     g[0, 0, 0] = 1
     code = _encode(base, [q] * 36, g, {})
     delta = _unpack(code)
-    assert delta[0, 0, 0] == -delta[0, 0, 1] == g.new_tensor(.02).half().float()
+    assert -delta[0, 0, 0] == delta[0, 0, 1] == g.new_tensor(.02).half().float()
     assert delta.count_nonzero() == 128
     protected(base, _shift(base, delta), True)
     for invalid in (code[:-1], code.int(), signs.pack(g.flatten(0, 1)).fill_(255)):
