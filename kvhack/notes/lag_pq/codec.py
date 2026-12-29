@@ -113,6 +113,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
         far_kind = None
         key_plane = False
         deadzone_v = False
+        co_read = False
         dq_v = False
         v_pair = False
         binary_v = False
@@ -323,6 +324,7 @@ def factory(frozen, *, fp32=False, full_side=False, only=None, rate=None, refere
                                             innovation=innovation, deadzone=self.deadzone_v, v_pair=self.v_pair,
                                             prefix_split=self.prefix_split, key_swap=self.key_swap, two_symbol=self.two_symbol,
                                             conditional_key=self.conditional_key,
+                                            co_context=((first, keys, order, sizes), kv, plan + extra) if self.co_read else None,
                                             dq_header=(first, keys, order, sizes) if self.dq_v else None,
                                             quartets=(order, sizes) if self.quartet_match else None,
                                             conditional_grid=self.conditional_grid, key_pulses=self.key_pulses, exchange_k=self.exchange_k,
