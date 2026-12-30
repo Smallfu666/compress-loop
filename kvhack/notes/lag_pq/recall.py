@@ -21,7 +21,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("pair_detail", "joint_selection", "query_basis", "lexical_v0", "live_shift", "active_v", "cross_step", "source_null", "conditional_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("pair_detail", "joint_selection", "query_basis", "lexical_v0", "live_shift", "active_v", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -532,7 +532,7 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("pair_detail", "joint_selection", "query_basis", "lexical_v0", "cross_step", "source_null", "conditional_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
+    if name in ("pair_detail", "joint_selection", "query_basis", "lexical_v0", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.exchange_k = name if name in ("subspace_exchange", "parseval_k") else False
         aligned.cross_step = name == "cross_step"
@@ -541,6 +541,7 @@ def factory(parent, name, cap, model=None):
         aligned.dq_v = name == "dq_v"
         aligned.two_symbol = name == "two_symbol"
         aligned.conditional_key = name == "conditional_key"
+        aligned.nested_key = name == "nested_key"
         aligned.predictor_flip = name == "predictor_flip"
         aligned.joint_mask = name == "joint_mask"
         aligned.masked_table = name == "masked_table"
