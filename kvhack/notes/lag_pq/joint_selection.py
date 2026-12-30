@@ -239,6 +239,7 @@ def check():
         assert ((change * (2 * e - change)).sum((1, 2)) >= lower[:, take].sum(1)).all()
 
     v = k.clone()
+    k[0, :2, 1, 0] = 2
     v[0, :2, 1] = .25
     v[0, 0, 127] = 1
     weight = torch.zeros(2, 4096, device=k.device)
@@ -249,5 +250,6 @@ def check():
     assert _measure(metrics, weight, priority > 0)[-1]
     q[:, :, -32:] = 1
     again = _layer((k, v), (k, k), q, weight, positions)
+    assert not torch.equal(metrics[2][:, 64:], again[4][2][:, 64:])
     assert torch.equal(priority, again[1])
     assert not _layer((k, v), (k, k), q, weight * 0, positions)[1].any()
