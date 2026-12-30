@@ -63,7 +63,7 @@ def _positions(n, device):
     return torch.cat((fit, torch.arange(n - 32, n, device=device)))
 
 
-def _layer(original, decoded, q, weight, positions):
+def _layer(original, decoded, q, weight, positions, factors=None):
     k, v = original
     key, value = decoded
     weight = weight.float()
@@ -82,19 +82,24 @@ def _layer(original, decoded, q, weight, positions):
     u = torch.einsum("ahd,hrdo->aro", rows, blocks)
     b, gram = _terms(x[..., :64], u, residual[:, :64])
     lower, positive = _bounds(b, gram, valid)
+    if factors is not None:
+        factors.append((u, positive))
     priority = torch.where(energy > 0, lower.amin(0) / energy, 0.)
     counts = torch.stack((exposed, valid.sum(), positive.sum(), (priority > 0).sum()))
     old = value[0, h, t]
     return ids, priority, error[order], counts, (x, rows, residual, b, gram, lower, physical[order], old)
 
 
-def _measure(layer, weight, paid):
+def _measure(layer, weight, paid, *, exchanged=False):
     x, rows, residual, b, gram, lower, physical, _ = layer
     included = paid[:, None] & paid
     interactions = gram.masked_fill(~included, 0)
     linear = b.masked_fill(~paid, 0)
     predicted = linear.sum(1) - interactions.sum((1, 2))
     bound = lower.masked_fill(~paid, 0).sum(1)
+    if exchanged:
+        # Outside the original pool, charge every positive edge of the transmitted set.
+        bound = linear.sum(1) - interactions.clamp_min(0).sum((1, 2))
     # Sum actual value changes before projecting, independently of the factorized Gram.
     read = torch.einsum("varq,ahd->vqhrd", x, rows.masked_fill(~paid[:, None, None], 0))
     change = read.flatten(2) @ weight.float().T
@@ -109,13 +114,25 @@ def _measure(layer, weight, paid):
                       physical.masked_fill(~paid, 0).sum().view(1), ok.all().view(1)))
 
 
-def repair(kv, decoded, queries, packet, limit, stats, model):
+def _verify(result, metrics, sent):
+    old = torch.cat([layer[-1] for layer in metrics])[sent].float()
+    actual = (old + signs.unpack(result[2][1])).bfloat16().float() - old
+    proposed = torch.cat([layer[1].sum(1) for layer in metrics])[sent]
+    if not torch.equal(actual, proposed):
+        raise ValueError("packed signs changed the scored BF16 write")
+    buf = io.BytesIO()
+    torch.save(result, buf)
+    return hashlib.sha256(buf.getbuffer()).hexdigest(), buf.tell()
+
+
+def repair(kv, decoded, queries, packet, limit, stats, model, *, exchange=None):
     n = kv[0][0].size(2)
     if any(q.shape != (1, 32, n, 128) for q in queries):
         raise ValueError("expected complete prefix queries")
     positions = _positions(n, queries[0].device)
     weights = [layer.self_attn.o_proj.weight for layer in model.model.layers]
-    layers = [_layer(*args, positions) for args in zip(kv, decoded, queries, weights, strict=True)]
+    factors = [] if exchange else None
+    layers = [_layer(*args, positions, factors) for args in zip(kv, decoded, queries, weights, strict=True)]
     ids, priority, errors, counts, metrics = zip(*layers, strict=True)
     scores = torch.cat(priority)
     order = scores.argsort(descending=True, stable=True)[:max(0, limit - stats["inner_bytes"]) // 22]
@@ -132,17 +149,21 @@ def repair(kv, decoded, queries, packet, limit, stats, model):
         count = len(result[2][0])
         sent = chosen[:count]
         paid[sent] = True
-        old = torch.cat([layer[-1] for layer in metrics])[sent].float()
-        actual = (old + signs.unpack(result[2][1])).bfloat16().float() - old
-        proposed = torch.cat([layer[1].sum(1) for layer in metrics])[sent]
-        if not torch.equal(actual, proposed):
-            raise ValueError("packed signs changed the scored BF16 write")
-        buf = io.BytesIO()
-        torch.save(result, buf)
-        assert stats["inner_bytes"] + 22 * count <= buf.tell() <= limit
-        digest = hashlib.sha256(buf.getbuffer()).hexdigest()
+        digest, size = _verify(result, metrics, sent)
+        assert stats["inner_bytes"] + 22 * count <= size <= limit
     masks = paid.view(len(layers), -1)
-    totals = torch.stack([_measure(*args) for args in zip(metrics, weights, masks, strict=True)])
+    if exchange and count:
+        stats.update(incumbent_sha256=digest, incumbent_bytes=size)
+        masks = exchange(metrics, factors, weights, masks, stats)
+        if stats["swaps"]:
+            sent = sent.clone()
+            sent[~masks.flatten()[sent]] = (masks.flatten() & ~paid).nonzero().flatten()
+            result = (*packet, (index[sent].int().cpu(), signs.pack(torch.cat(errors)[sent])))
+            assert torch.equal(sent.sort().values, masks.flatten().nonzero().flatten())
+            digest, size = _verify(result, metrics, sent)
+            assert size == stats["incumbent_bytes"] and digest != stats["incumbent_sha256"]
+    totals = torch.stack([_measure(*args, exchanged=bool(exchange))
+                          for args in zip(metrics, weights, masks, strict=True)])
     if not totals.isfinite().all() or not totals[:, -1].all():
         raise ValueError("joint gain disagrees with physical projection")
     fields = ("full_bound", "far_bound", "full_predicted", "far_predicted", "full_gain", "far_gain",

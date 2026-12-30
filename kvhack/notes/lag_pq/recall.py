@@ -5,7 +5,7 @@ import math
 import torch
 
 from notes.lag_pq import paired_value_gain
-from notes.lag_pq import active_v, layer_zero_key, pair_detail, joint_selection, live_shift, lexical_v0, query_basis, sparse_fit
+from notes.lag_pq import active_v, depth_path, layer_zero_key, pair_detail, joint_selection, live_shift, lexical_v0, query_basis, sparse_fit
 from notes.lag_pq import branch_distill, spatial_gate, shared_adapter, crossfit_values, continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
 from notes.lag_pq import (channel, path_filter, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
@@ -22,7 +22,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("paired_value_gain", "layer_zero_key", "pair_detail", "joint_selection", "query_basis", "lexical_v0", "live_shift", "active_v", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("paired_value_gain", "layer_zero_key", "pair_detail", "depth_path", "joint_selection", "query_basis", "lexical_v0", "live_shift", "active_v", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -538,7 +538,7 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("paired_value_gain", "layer_zero_key", "pair_detail", "joint_selection", "query_basis", "lexical_v0", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
+    if name in ("paired_value_gain", "layer_zero_key", "pair_detail", "depth_path", "joint_selection", "query_basis", "lexical_v0", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.exchange_k = name if name in ("subspace_exchange", "parseval_k") else False
         aligned.cross_step = name == "cross_step"
@@ -561,9 +561,9 @@ def factory(parent, name, cap, model=None):
         aligned.quartet_match = name == "quartet_match"
         aligned.conditional_grid = name == "conditional_grid"
         aligned.key_pulses = name == "key_pulses"
-        if name in ("joint_selection", "pair_detail"):
+        if name in ("depth_path", "joint_selection", "pair_detail"):
             aligned.query_window = 0
-        aligned.post_repair = {"layer_zero_key": layer_zero_key, "pair_detail": pair_detail, "joint_selection": joint_selection, "query_basis": query_basis, "lexical_v0": lexical_v0, "shared_adapter": shared_adapter, "crossfit_values": crossfit_values, "continuation_mass": continuation_mass, "key_procrustes": key_procrustes, "zero_jacobian": zero_jacobian}.get(name)
+        aligned.post_repair = {"depth_path": depth_path, "layer_zero_key": layer_zero_key, "pair_detail": pair_detail, "joint_selection": joint_selection, "query_basis": query_basis, "lexical_v0": lexical_v0, "shared_adapter": shared_adapter, "crossfit_values": crossfit_values, "continuation_mass": continuation_mass, "key_procrustes": key_procrustes, "zero_jacobian": zero_jacobian}.get(name)
         return aligned
     if name == "cue_contrast":
         return cue_contrast.factory(factory(parent, "aligned_pair", cap, model), cap)
@@ -650,9 +650,12 @@ def factory(parent, name, cap, model=None):
                 gain, stats = _stable(_copy_gain, model, kv, info["input_ids"], self.blocks)
                 body = super().compress(kv, queries, info, key_gain=gain)
                 self.last_stats.update(stats)
-            elif self.post_repair in (joint_selection, pair_detail):
+            elif self.post_repair in (depth_path, joint_selection, pair_detail):
                 tail = [q[:, :, -64:].contiguous() for q in queries]
-                body = super().compress(kv, tail, dict(info, query_window=64))
+                if self.post_repair is depth_path:
+                    body, decoded = depth_path.encode(parent, self, kv, tail, dict(info, query_window=64))
+                else:
+                    body = super().compress(kv, tail, dict(info, query_window=64))
             else:
                 body = super().compress(kv, queries, info)
             if self.mixed_side:
@@ -742,7 +745,7 @@ def factory(parent, name, cap, model=None):
                     context = (*context, info["input_ids"][0, 1:-64])
             elif name == "zero_innovation":
                 decoded, received = zero_innovation.read(self, parent.decompress, body)
-            else:
+            elif self.post_repair is not depth_path:
                 decoded = super().decompress(body)
             if name in ("aligned_pair", "trellis_side", "shared_side", "sparse_lift"):
                 self.last_stats["synthesis_error"] = float(sum(
@@ -1163,8 +1166,8 @@ def factory(parent, name, cap, model=None):
                 return layer_zero_key.repair(self.frozen_ops, self.blocks[0], kv, current, packet, limit, self.last_stats)
             if self.post_repair is pair_detail:
                 return pair_detail.repair(self.frozen_ops, kv, current, queries, packet, limit, self.last_stats)
-            if self.post_repair is joint_selection:
-                return joint_selection.repair(kv, current, queries, packet, limit, self.last_stats, model)
+            if self.post_repair in (depth_path, joint_selection):
+                return self.post_repair.repair(kv, current, queries, packet, limit, self.last_stats, model)
             if self.post_repair in (continuation_mass, query_basis):
                 return self.post_repair.repair(kv, current, queries, packet, limit, self.last_stats)
             return self.post_repair.repair(kv, current, packet, limit, self.last_stats)
@@ -1189,7 +1192,7 @@ def factory(parent, name, cap, model=None):
         def decompress(self, packet):
             if self.paired_gain:
                 return paired_value_gain.decode(packet, super().decompress)
-            if self.post_repair in (query_basis, joint_selection, layer_zero_key, pair_detail) and (not isinstance(packet, tuple) or len(packet) not in (2, 3)):
+            if self.post_repair in (query_basis, depth_path, joint_selection, layer_zero_key, pair_detail) and (not isinstance(packet, tuple) or len(packet) not in (2, 3)):
                 raise ValueError("invalid repair packet layout")
             if self.spatial and len(packet) == 3:
                 body, code, bits = packet
