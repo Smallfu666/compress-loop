@@ -184,14 +184,18 @@ def check():
     x = r.new_ones(2, 2, 1, 96).float()
     rows = x.new_tensor([1., 1.5]).view(2, 1, 1)
     layers = []
-    for value in (1.25, 1.625):
+    for value in (1.25, 1.625, 1.375):
         target = x.new_full((2, 96, 1), value)
         target[:, 64:] = -10
         linear = 128 * value * rows.flatten().double().expand(2, -1)
         g = 64 * torch.outer(rows.flatten(), rows.flatten()).double().expand(2, -1, -1)
         layers.append((x, rows, target, linear, g))
-    stats = {}
-    choice = _exchange(layers, [(rows, pool[:2])] * 2, [x.new_ones(1, 1)] * 2, paid[::2].repeat(2, 1), stats)
-    assert choice.tolist() == [[False, True], [True, False]]
-    assert stats["vs_local"] == 2 and stats["full_path_gain"] == 40
-    assert stats["full_start"] - stats["full_end"] == 40
+    for second, take, gain in ((layers[1], True, 48), (layers[2], False, 24)):
+        stats = {}
+        choice = _exchange([layers[0], second], [(rows, pool[:2])] * 2, [x.new_ones(1, 1)] * 2,
+                           paid[::2].repeat(2, 1), stats)
+        assert choice.tolist() == [[False, True], [not take, take]]
+        assert stats["vs_local"] == (1 if take else 2)
+        for view in ("full", "far"):
+            assert stats[view + "_path_gain"] == gain
+            assert stats[view + "_start"] - stats[view + "_end"] == gain
