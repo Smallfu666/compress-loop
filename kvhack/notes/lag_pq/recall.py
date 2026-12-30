@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from notes.lag_pq import paired_value_gain
 from notes.lag_pq import active_v, layer_zero_key, pair_detail, joint_selection, live_shift, lexical_v0, query_basis, sparse_fit
 from notes.lag_pq import branch_distill, spatial_gate, shared_adapter, crossfit_values, continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
 from notes.lag_pq import (channel, path_filter, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
@@ -21,7 +22,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("layer_zero_key", "pair_detail", "joint_selection", "query_basis", "lexical_v0", "live_shift", "active_v", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("paired_value_gain", "layer_zero_key", "pair_detail", "joint_selection", "query_basis", "lexical_v0", "live_shift", "active_v", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -348,7 +349,7 @@ def check_fractional():
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
          round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
          sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None, credit=None,
-         null_stats=None, *, append_positions=None, carry=None):
+         null_stats=None, *, append_positions=None, carry=None, paired=None):
     device = probes[0][0].device
     if start is None:
         shape = (len(decoded), len(kinds), 8, 128) if laplacian is None else (len(decoded) * channel.FILTER_COUNT,)
@@ -365,7 +366,8 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
         # Differentiate at the last transmitted grid point, but accumulate sub-bin updates in FP32.
         point = _round_fit(offsets, path[-1], round_gaps) if round_gaps is not None and i else offsets
         with torch.enable_grad():
-            trial = channel.transform(decoded, point, kinds, rotary, centered, gate, laplacian=laplacian)
+            trial = channel.transform(decoded, point, kinds, rotary, centered, gate, laplacian=laplacian,
+                                      partner=paired.partner if paired is not None else None)
             writes = [] if match is not None else None
             logits, values = distill._log_probs(model, trial, ids, track_cache=True, position_ids=position_ids,
                                                 attention_mask=attention_mask, writes=writes,
@@ -395,6 +397,10 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             elif gate is not None and i == 0:
                 grad, common = torch.autograd.grad(loss, (point, gate.free))
                 grad = gate.choose(grad, common, stats)
+            elif paired is not None and i == 0:
+                grad, *grads = torch.autograd.grad(loss, (point, *values))
+                paired.choose(decoded, grads, grad, step, stats)
+                del grads
             elif sources is not None and i == 0:
                 grad, *grads = torch.autograd.grad(loss, (point, *values))
                 n = decoded[0][1].size(2)
@@ -532,7 +538,7 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("layer_zero_key", "pair_detail", "joint_selection", "query_basis", "lexical_v0", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
+    if name in ("paired_value_gain", "layer_zero_key", "pair_detail", "joint_selection", "query_basis", "lexical_v0", "cross_step", "source_null", "conditional_key", "nested_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.exchange_k = name if name in ("subspace_exchange", "parseval_k") else False
         aligned.cross_step = name == "cross_step"
@@ -549,6 +555,7 @@ def factory(parent, name, cap, model=None):
         aligned.lag_mix = name == "lag_contrast"
         aligned.spatial = name == "spatial_gate"
         aligned.filter_values = name == "path_filter"
+        aligned.paired_gain = name == "paired_value_gain"
         aligned.binary_v = name == "v_factor"
         aligned.novelty_v = name == "novelty_contrast"
         aligned.quartet_match = name == "quartet_match"
@@ -592,6 +599,7 @@ def factory(parent, name, cap, model=None):
         null_first = False
         spatial = False
         filter_values = False
+        paired_gain = False
         post_repair = None
         deadzone_v = name == "deadzone_v"
         v_pair = name == "v_pair"
@@ -776,6 +784,9 @@ def factory(parent, name, cap, model=None):
                         decoded, factors = updated, proposal
                         self.last_stats.update(svd_rank=factors[2].numel())
                     del updated
+            paired = None
+            if self.paired_gain and paired_value_gain.prepare(body, cap * n, self.last_stats):
+                paired = paired_value_gain.Fit(kv)
             laplacian = None
             if self.filter_values:
                 laplacian = path_filter.prepare(decoded, body, cap * n, self.last_stats)
@@ -872,7 +883,7 @@ def factory(parent, name, cap, model=None):
                                projection=projection, gate=gate, stats=self.last_stats, match=match, branch=branch,
                                laplacian=laplacian, credit=credit, append_positions=append_positions,
                                carry=self.last_stats.setdefault("carry", []) if name == "fractional_carry" else None,
-                               null_stats=self.last_stats.setdefault("source", {}) if self.null_first else None)
+                               null_stats=self.last_stats.setdefault("source", {}) if self.null_first else None, paired=paired)
                 if code is None:
                     assert branch is not None and not path
                     code = _stable(_fit, model, decoded, fit, kinds, path)
@@ -895,6 +906,7 @@ def factory(parent, name, cap, model=None):
                 self.last_stats.update(full_sha256=hashlib.sha256(code.numpy().tobytes()).hexdigest())
             else:
                 code = _fit(model, decoded, fit, kinds)
+            partner = paired.partner if paired is not None else None
             candidate = (body, code)
             if gate is not None and gate.flip.any():
                 candidate = body, code, torch.zeros(36, dtype=torch.uint8)
@@ -932,7 +944,7 @@ def factory(parent, name, cap, model=None):
                 if name == "ternary_v":
                     return ternary.repair(kv, decoded, queries, (body, None), cap * n, self.last_stats)
                 return body, None
-            trial = channel.apply(decoded, code, kinds, rotary, centered, gate, laplacian=laplacian)
+            trial = channel.apply(decoded, code, kinds, rotary, centered, gate, laplacian=laplacian, partner=partner)
             if name == "greedy_regret":
                 (_, ids), = spans
                 logp = distill._log_probs(model, kv, ids)[0]
@@ -957,7 +969,7 @@ def factory(parent, name, cap, model=None):
             if not all(map(math.isfinite, (a, b, c, d))):
                 raise ValueError("nonfinite recall loss")
             if path is not None:
-                scores = [losses(channel.apply(decoded, q, kinds, rotary, centered, gate, laplacian=laplacian), i)
+                scores = [losses(channel.apply(decoded, q, kinds, rotary, centered, gate, laplacian=laplacian, partner=partner), i)
                           for i, q in enumerate(path[:-1])] + [(c, d)]
                 index = _checkpoint(a, b, scores)
                 if name == "greedy_regret":
@@ -1043,6 +1055,8 @@ def factory(parent, name, cap, model=None):
                 return gate.packet(decoded, body, code, cap * n, self.last_stats)
             if name in ("aligned_pair", "trellis_side", "gradient_response"):
                 packet = self._inner(body, code if accept else None)
+                if paired is not None:
+                    return paired.packet(packet, decoded, cap * n, self.last_stats)
                 if self.spatial:
                     ids, teacher = fit[0]
 
@@ -1173,6 +1187,8 @@ def factory(parent, name, cap, model=None):
             return body, code
 
         def decompress(self, packet):
+            if self.paired_gain:
+                return paired_value_gain.decode(packet, super().decompress)
             if self.post_repair in (query_basis, joint_selection, layer_zero_key, pair_detail) and (not isinstance(packet, tuple) or len(packet) not in (2, 3)):
                 raise ValueError("invalid repair packet layout")
             if self.spatial and len(packet) == 3:

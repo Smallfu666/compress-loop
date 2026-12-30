@@ -47,7 +47,15 @@ def centered_values(decoded, order, sizes, stats=None):
     return directions
 
 
-def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None, spatial=None, laplacian=None):
+def mix(values, delta, partner):
+    other = delta.gather(-1, partner[:, None])
+    p = (delta + other) * .5
+    q = (delta - other) * .5
+    q = torch.where(partner[:, None] < torch.arange(128, device=partner.device), -q, q)
+    return values * (1 + p) + values.gather(-1, partner[None, :, None].expand_as(values)) * q
+
+
+def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None, spatial=None, laplacian=None, partner=None):
     if laplacian is not None:
         gains, strength = offsets.split((len(decoded) * GAIN_COUNT, len(decoded) * 8))
         offsets = gains.view(len(decoded), 2, 8, 128)
@@ -64,7 +72,9 @@ def transform(decoded, offsets, kinds, rotary=0, centered=None, gate=None, spati
             delta = offsets[i, j, :, None, :]
             if spatial is not None:
                 delta = delta * spatial[:, None]
-            if kind == 1 and centered is not None:
+            if kind == 1 and partner is not None:
+                y = mix(values, delta, partner[i])
+            elif kind == 1 and centered is not None:
                 y = values + delta * centered[i]
             else:
                 y = _rotary(values, delta, rotary) if kind == 0 and rotary else values * (1 + delta)
@@ -85,7 +95,7 @@ def offsets(code):
     return q * STEP
 
 
-def apply(decoded, code, kinds, rotary=0, centered=None, gate=None, spatial=None, laplacian=None):
+def apply(decoded, code, kinds, rotary=0, centered=None, gate=None, spatial=None, laplacian=None, partner=None):
     if code is None:
         return decoded
     x = decoded[0][0]
@@ -96,7 +106,7 @@ def apply(decoded, code, kinds, rotary=0, centered=None, gate=None, spatial=None
                                           or code.storage_offset() or code.untyped_storage().nbytes() != code.numel()))
             or ((code & 15) == 15).any() or (code >> 4 == 15).any()):
         raise ValueError("invalid channel calibration")
-    return transform(decoded, offsets(code.to(x.device)), kinds, rotary, centered, gate, spatial, laplacian)
+    return transform(decoded, offsets(code.to(x.device)), kinds, rotary, centered, gate, spatial, laplacian, partner)
 
 
 @torch.enable_grad()
