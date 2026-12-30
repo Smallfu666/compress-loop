@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from notes.lag_pq import active_v, joint_selection, live_shift, lexical_v0, query_basis, sparse_fit
+from notes.lag_pq import active_v, pair_detail, joint_selection, live_shift, lexical_v0, query_basis, sparse_fit
 from notes.lag_pq import branch_distill, spatial_gate, shared_adapter, crossfit_values, continuation_mass, write_distill, gate_contrast, copy_margin, cue_contrast, probit_transport, decision, gradient_response, key_procrustes, projected_value, suffix_residual, temporal_dct, trellis_side, zero_innovation, zero_jacobian
 from notes.lag_pq import (channel, path_filter, codec, depth_key, distant, distill, energy_key, flank, joint, joint_output, omitted_side, pairing, radial, rates, response, side, signs,
                           route_var, row_kl, subspace, support, ternary, value_key)
@@ -21,7 +21,7 @@ MARGIN = ("span_margin", "margin_copy")
 SURPRISE = {"surprise_point": 0, "surprise_span": 2}
 FAR = {"far_k": 0, "far_v": 1, "key_plane": 0}
 DISTANT = ("distant_kl", "shared_v", "axis_k")
-PATH = ("joint_selection", "query_basis", "lexical_v0", "live_shift", "active_v", "cross_step", "source_null", "conditional_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
+PATH = ("pair_detail", "joint_selection", "query_basis", "lexical_v0", "live_shift", "active_v", "cross_step", "source_null", "conditional_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "step_balanced", "refill_step", *ROOT, *radial.PROFILES, *INFORMATION, *SECOND, *channel.ROTARY,
         *MARGIN, *subspace.PROFILES, *SURPRISE, *FAR, *DISTANT, *pairing.ALIGNED, "support_k", "value_key",
         "deadzone_v", "suffix_pair", "copy_gradient", "joint_kl", "mass_k", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "cue_contrast", "prefix_split", "span_huber", "round_fit",
         "four_detail", "root_pair", "quartet_match", "conditional_grid", "key_pulses", "cue_fit", "key_swap", "ternary_v", "v_pair", "gap_fit", "shared_side", "block_fit", "gram_gain", "reflect_k",
@@ -532,7 +532,7 @@ def check_copy_gradient():
 
 
 def factory(parent, name, cap, model=None):
-    if name in ("joint_selection", "query_basis", "lexical_v0", "cross_step", "source_null", "conditional_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
+    if name in ("pair_detail", "joint_selection", "query_basis", "lexical_v0", "cross_step", "source_null", "conditional_key", "co_read", "dq_v", "two_symbol", "path_filter", "mixed_side", "predictor_flip", "joint_mask", "masked_table", "subspace_exchange", "parseval_k", "lag_contrast", "spatial_gate", "v_factor", "novelty_contrast", "quartet_match", "conditional_grid", "key_pulses", "key_procrustes", "zero_jacobian", "shared_adapter", "crossfit_values", "continuation_mass"):
         aligned = factory(parent, "aligned_pair", cap, model)
         aligned.exchange_k = name if name in ("subspace_exchange", "parseval_k") else False
         aligned.cross_step = name == "cross_step"
@@ -553,9 +553,9 @@ def factory(parent, name, cap, model=None):
         aligned.quartet_match = name == "quartet_match"
         aligned.conditional_grid = name == "conditional_grid"
         aligned.key_pulses = name == "key_pulses"
-        if name == "joint_selection":
+        if name in ("joint_selection", "pair_detail"):
             aligned.query_window = 0
-        aligned.post_repair = {"joint_selection": joint_selection, "query_basis": query_basis, "lexical_v0": lexical_v0, "shared_adapter": shared_adapter, "crossfit_values": crossfit_values, "continuation_mass": continuation_mass, "key_procrustes": key_procrustes, "zero_jacobian": zero_jacobian}.get(name)
+        aligned.post_repair = {"pair_detail": pair_detail, "joint_selection": joint_selection, "query_basis": query_basis, "lexical_v0": lexical_v0, "shared_adapter": shared_adapter, "crossfit_values": crossfit_values, "continuation_mass": continuation_mass, "key_procrustes": key_procrustes, "zero_jacobian": zero_jacobian}.get(name)
         return aligned
     if name == "cue_contrast":
         return cue_contrast.factory(factory(parent, "aligned_pair", cap, model), cap)
@@ -641,7 +641,7 @@ def factory(parent, name, cap, model=None):
                 gain, stats = _stable(_copy_gain, model, kv, info["input_ids"], self.blocks)
                 body = super().compress(kv, queries, info, key_gain=gain)
                 self.last_stats.update(stats)
-            elif self.post_repair is joint_selection:
+            elif self.post_repair in (joint_selection, pair_detail):
                 tail = [q[:, :, -64:].contiguous() for q in queries]
                 body = super().compress(kv, tail, dict(info, query_window=64))
             else:
@@ -1144,6 +1144,8 @@ def factory(parent, name, cap, model=None):
         def _repair(self, kv, current, queries, packet, limit, context):
             if self.post_repair in (shared_adapter, crossfit_values):
                 return self.post_repair.repair(kv, current, queries, packet, limit, self.last_stats, context)
+            if self.post_repair is pair_detail:
+                return pair_detail.repair(self.frozen_ops, kv, current, queries, packet, limit, self.last_stats)
             if self.post_repair is joint_selection:
                 return joint_selection.repair(kv, current, queries, packet, limit, self.last_stats, model)
             if self.post_repair in (continuation_mass, query_basis):
@@ -1168,8 +1170,8 @@ def factory(parent, name, cap, model=None):
             return body, code
 
         def decompress(self, packet):
-            if self.post_repair in (query_basis, joint_selection) and (not isinstance(packet, tuple) or len(packet) not in (2, 3)):
-                raise ValueError("invalid value repair packet layout")
+            if self.post_repair in (query_basis, joint_selection, pair_detail) and (not isinstance(packet, tuple) or len(packet) not in (2, 3)):
+                raise ValueError("invalid repair packet layout")
             if self.spatial and len(packet) == 3:
                 body, code, bits = packet
                 return spatial_gate.apply(super().decompress(body), body, code, bits)
@@ -1193,6 +1195,8 @@ def factory(parent, name, cap, model=None):
                     cache, self.map_sha256 = crossfit_values.apply(cache, packet[2], context)
                     return cache
                 return shared_adapter.apply(cache, packet[2], context) if len(packet) == 3 else cache
+            if self.post_repair is pair_detail and len(packet) == 3:
+                return pair_detail.apply(self.frozen_ops, self.decompress(packet[:2]), packet[0], packet[2])
             if self.post_repair is lexical_v0 and len(packet) == 3:
                 return lexical_v0.apply(self.decompress(packet[:2]), packet[0], packet[2])
             if self.post_repair is not None and len(packet) == 3:
