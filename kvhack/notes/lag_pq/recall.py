@@ -316,10 +316,39 @@ def _consensus(votes, path, stats):
         return code
 
 
+def _fractional(grad, remainder):
+    peak = grad.abs().amax(-1, keepdim=True)
+    request = grad / torch.where(peak > 0, peak, 1.)
+    total = remainder + request
+    pulse = total.round().clamp_(-1, 1)
+    return pulse, total - pulse, request.round()
+
+
+def check_fractional():
+    g = torch.zeros(3, 128, device="cuda")
+    g[0, :4] = torch.tensor([1., .25, -.25, .5], device=g.device)
+    g[1, :4] = -g[0, :4] / 8
+    for _ in range(2):
+        r = torch.zeros_like(g)
+        u = torch.zeros_like(g)
+        for i, step in enumerate((.04, .03, .025, .02, .015, .01)):
+            p, r, plain = _fractional(g, r)
+            assert p[0, :4].tolist() == [1, int(i == 2), -int(i == 2), i % 2]
+            assert torch.equal(p[1], -p[0]) and not p[2].any() and not r[2].any()
+            assert r.abs().max() <= .5 and not plain[:, 1:].any()
+            u.sub_(step * p)
+            code = channel.pack(u)
+            assert torch.equal(code, channel.pack(channel.offsets(code)))
+        assert torch.equal(_fractional(-g, r)[0][:, 0], -g[:, 0].sign())
+        assert not _fractional(g * 0, r)[0].any()
+    p, r, _ = _fractional(g, .5 * g.sign())
+    assert p[0, 0] == 1 and p[1, 0] == -1 and r.abs().max() == .5
+
+
 def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objective=None, span_errors=None,
          round_gaps=None, position_ids=None, attention_mask=None, balance=None, centered=None, minimax=None, votes=None,
          sources=None, projection=None, gate=None, stats=None, match=None, branch=None, laplacian=None, credit=None,
-         null_stats=None, *, append_positions=None):
+         null_stats=None, *, append_positions=None, carry=None):
     device = probes[0][0].device
     if start is None:
         shape = (len(decoded), len(kinds), 8, 128) if laplacian is None else (len(decoded) * channel.FILTER_COUNT,)
@@ -328,6 +357,9 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
     else:
         offsets = channel.offsets(start.to(device)).requires_grad_()
         steps = (channel.STEP,)
+    if carry is not None:
+        remainder = torch.zeros_like(offsets)
+        plain = torch.zeros_like(offsets)
     for i, step in enumerate(steps):
         ids, teacher = probes[i % len(probes)]
         # Differentiate at the last transmitted grid point, but accumulate sub-bin updates in FP32.
@@ -388,6 +420,11 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
             from notes.lag_pq import source_null
             direction = source_null.first(model, decoded, ids, point, kinds, grad, weights, step, null_stats)
             offsets.sub_(step * direction)
+        elif carry is not None:
+            pulse, remainder, rounded = _fractional(grad, remainder)
+            offsets.sub_(step * pulse)
+            # This shadow sees the same gradients, not a second optimization trajectory.
+            plain.sub_(step * rounded)
         elif balance is None:
             sign = grad.sign()
             if votes is not None:
@@ -401,6 +438,13 @@ def _fit(model, decoded, probes, kinds, path=None, start=None, rotary=0, objecti
                             float(offsets[:, 0].mean(-1).abs().max())))
         if path is not None:
             path.append(channel.pack(offsets))
+            if carry is not None:
+                diff = pulse - rounded
+                packed = path[-1] ^ channel.pack(plain)
+                changed = (packed & 15).count_nonzero() + (packed >> 4).count_nonzero()
+                carry.append(dict(pulses=int(pulse.count_nonzero()), different=int(diff.count_nonzero()),
+                                  linear=-step * float((grad.double() * diff).sum()), packed=int(changed),
+                                  residual=float(remainder.abs().max())))
     return channel.pack(offsets) if path is None else path[-1]
 
 
@@ -826,6 +870,7 @@ def factory(parent, name, cap, model=None):
                                balance=balance, centered=centered, minimax=minimax, votes=votes, sources=sources,
                                projection=projection, gate=gate, stats=self.last_stats, match=match, branch=branch,
                                laplacian=laplacian, credit=credit, append_positions=append_positions,
+                               carry=self.last_stats.setdefault("carry", []) if name == "fractional_carry" else None,
                                null_stats=self.last_stats.setdefault("source", {}) if self.null_first else None)
                 if code is None:
                     assert branch is not None and not path
@@ -836,7 +881,7 @@ def factory(parent, name, cap, model=None):
                     self.audit_grids = path[0], path[-1]
                 if name in ("omitted_side", "source_credit"):
                     self.first_grid = path[0]
-                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "intact_boundary", "source_credit", "rank_transfer", "key_envelope", "sparse_fit"):
+                if name in ("aligned_pair", "write_distill", "branch_distill", "omitted_side", "fractional_carry", "intact_boundary", "source_credit", "rank_transfer", "key_envelope", "sparse_fit"):
                     self.last_stats["path_sha256"] = [hashlib.sha256(q.numpy().tobytes()).hexdigest() for q in path]
                 if minimax is not None:
                     self.last_stats["minimax"] = minimax
@@ -854,7 +899,7 @@ def factory(parent, name, cap, model=None):
                 candidate = body, code, torch.zeros(36, dtype=torch.uint8)
             if response._size(candidate) > cap * n:
                 self.last_stats.update(over_budget=True)
-                if name in ("intact_boundary", "sparse_fit"):
+                if name in ("intact_boundary", "fractional_carry", "sparse_fit"):
                     buf = io.BytesIO()
                     torch.save((body, None), buf)
                     self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
@@ -1036,7 +1081,7 @@ def factory(parent, name, cap, model=None):
                                                    readout_queries=queries if name == "centered_readout" else None)
                     first = omitted_side.repair(self.frozen_ops, self.side, kv, current, packet, cap * n,
                                                 self.last_stats, ternary=name == "ternary_side", paired=name == "paired_side")
-                    if name in ("omitted_side", "intact_boundary", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret", "rank_transfer", "key_envelope", "sparse_fit"):
+                    if name in ("omitted_side", "fractional_carry", "intact_boundary", "source_credit", "flank_side", "consensus_fit", "energy_key", "joint_output", "zero_innovation", "greedy_regret", "rank_transfer", "key_envelope", "sparse_fit"):
                         buf = io.BytesIO()
                         torch.save(first, buf)
                         self.last_stats.update(first_wire=buf.tell(), first_sha256=hashlib.sha256(buf.getbuffer()).hexdigest())
