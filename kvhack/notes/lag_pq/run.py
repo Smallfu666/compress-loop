@@ -703,7 +703,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
         if name == "crossfit_values":
             repair = recall.shared_adapter
         if name == "layer_zero_key":
-            repair.protected(before, restored, packet, encoder.last_stats)
+            repair.protected(before, restored, torch.load(out / "wire.pt", weights_only=True), encoder.last_stats)
         repair.verify(kv, before, restored, encoder.last_stats)
         if name == "query_basis":
             record("basis_comparison", **repair.compare(kv, before, queries))
