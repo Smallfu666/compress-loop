@@ -236,7 +236,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     buf = io.BytesIO()
     queries = [harness.ST["queries"][i] for i in range(len(kv))]
     info = {"input_ids": ids[None]}
-    if name in ("paired_secant", "depth_path"):
+    if name in ("causal_query", "paired_secant", "depth_path"):
         info["check_symbols"] = True
     packet = encoder.compress(kv, queries, info)
     if name in ("intact_boundary", "fractional_carry"):
@@ -263,7 +263,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
     if name in response.PROFILES or tail_preserved:
         if name in recall.PROFILES:
             parent = "step_balanced" if name in recall.DISTANT else "band_repack"
-            if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "live_shift", "active_v", "temporal_dct", "key_procrustes", "layer_zero_key", "pair_detail", "cue_contrast", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "lexical_v0", "query_basis", "zero_jacobian", "paired_secant", "depth_path", "joint_selection", "projected_value", "deadzone_v", "suffix_pair", "quartet_match", "copy_gradient", "joint_kl", "mass_k",
+            if name in ("ternary_v", "support_k", "value_key", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "live_shift", "active_v", "temporal_dct", "key_procrustes", "layer_zero_key", "pair_detail", "cue_contrast", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "lexical_v0", "query_basis", "zero_jacobian", "causal_query", "paired_secant", "depth_path", "joint_selection", "projected_value", "deadzone_v", "suffix_pair", "quartet_match", "copy_gradient", "joint_kl", "mass_k",
                         "prefix_split", "span_huber", "round_fit", "angle_pair", "four_detail", "lag_contrast", "root_pair", "cue_fit", "gap_fit", "block_fit", "zero_sum", "write_distill", "branch_distill", "decision_projection", "minimax_fit", "cross_step", "paired_value_gain", "source_null", "gate_contrast", "spatial_gate", "path_filter", "center_v", "nested_key", "conditional_key", "two_symbol", "key_swap",
                         "co_read", "dq_v", "v_pair", "shared_side", "predictor_flip", "joint_mask", "masked_table", "mixed_side", "trellis_side", "v_factor", "novelty_contrast", "gram_gain", "reflect_k", "conditional_grid", "subspace_exchange", "parseval_k", "key_pulses", "walsh_v", "sparse_lift"):
                 parent = "aligned_pair"
@@ -592,12 +592,12 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             if count and name == "paired_side":
                 assert int((packet[2][0] % 2).sum()) == encoder.last_stats["side_paired"]
             assert len(selected) == count
-        elif name in ("suffix_residual", "live_shift", "active_v", "temporal_dct", "key_procrustes", "layer_zero_key", "pair_detail", "cue_contrast", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "lexical_v0", "query_basis", "zero_jacobian", "paired_secant", "depth_path", "joint_selection", "projected_value"):
+        elif name in ("suffix_residual", "live_shift", "active_v", "temporal_dct", "key_procrustes", "layer_zero_key", "pair_detail", "cue_contrast", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "lexical_v0", "query_basis", "zero_jacobian", "causal_query", "paired_secant", "depth_path", "joint_selection", "projected_value"):
             torch.save(packet[:2], base)
             assert base.getvalue() == previous.read_bytes()
-            field = {"live_shift": "active_mask", "active_v": "active_mask", "suffix_residual": "suffix_rows", "temporal_dct": "dct_heads", "key_procrustes": "plane_heads", "layer_zero_key": "projected_heads", "pair_detail": "detail_pairs", "cue_contrast": "cue_pairs", "shared_adapter": "adapter", "crossfit_values": "adapter", "continuation_mass": "shift_heads", "probit_transport": "transport_pairs", "copy_margin": "margin_groups", "lexical_v0": "prototypes", "query_basis": "basis_heads", "zero_jacobian": "jac_heads", "paired_secant": "paired_rows", "depth_path": "joint_rows", "joint_selection": "joint_rows", "projected_value": "projected_rows"}[name]
+            field = {"live_shift": "active_mask", "active_v": "active_mask", "suffix_residual": "suffix_rows", "temporal_dct": "dct_heads", "key_procrustes": "plane_heads", "layer_zero_key": "projected_heads", "pair_detail": "detail_pairs", "cue_contrast": "cue_pairs", "shared_adapter": "adapter", "crossfit_values": "adapter", "continuation_mass": "shift_heads", "probit_transport": "transport_pairs", "copy_margin": "margin_groups", "lexical_v0": "prototypes", "query_basis": "basis_heads", "zero_jacobian": "jac_heads", "causal_query": "joint_rows", "paired_secant": "paired_rows", "depth_path": "joint_rows", "joint_selection": "joint_rows", "projected_value": "projected_rows"}[name]
             assert len(packet) == (3 if encoder.last_stats[field] else 2)
-            if name in ("paired_secant", "depth_path", "joint_selection", "projected_value"):
+            if name in ("causal_query", "paired_secant", "depth_path", "joint_selection", "projected_value"):
                 selected = packet[2][0].sort().values.tolist() if len(packet) == 3 else []
         elif name in ("route_var", "gradient_response"):
             torch.save(packet[:2], base)
@@ -801,12 +801,17 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             before = aligned_decoder.decompress(body)
             recall.paired_secant.verify(before, restored, selected, encoder.last_stats)
             assert hashlib.sha256(buf.getbuffer()).hexdigest() == encoder.last_stats["wire_sha256"]
-        elif name in ("depth_path", "joint_selection", "projected_value"):
+        elif name in ("causal_query", "depth_path", "joint_selection", "projected_value"):
             before = aligned_decoder.decompress(body)
             changed = torch.cat([(v != w)[0, :, 1:-64].any(-1).flatten()
                                  for (_, v), (_, w) in zip(before, restored, strict=True)])
             assert changed.nonzero().flatten().tolist() == selected
-            if name in ("depth_path", "joint_selection"):
+            if name == "causal_query":
+                assert hashlib.sha256(buf.getbuffer()).hexdigest() == encoder.last_stats["wire_sha256"]
+                record("selection_comparison", **recall.causal_query.compare(
+                    model, ids[None], kv, before, restored, queries, encoder.last_stats, selected,
+                    torch.load(out / "wire.pt", weights_only=True)))
+            elif name in ("depth_path", "joint_selection"):
                 record("selection_comparison", **recall.joint_selection.compare(
                     kv, before, restored, queries, model, encoder.last_stats, selected))
         elif name in ("depth_key", "route_var", "gradient_response"):
@@ -822,7 +827,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert any(not torch.equal(a[stream], b[stream]) for a, b in zip(before, restored, strict=True))
         for (k, v), (new_k, new_v) in zip(before, restored, strict=True):
             assert torch.equal(k[:, :, -64:], new_k[:, :, -64:]) and torch.equal(v[:, :, -64:], new_v[:, :, -64:])
-            if name in distill.PROFILES or name in ("exact_v", "copy_v", "ternary_v", "route_var", "gradient_response", "depth_path", "joint_selection", "projected_value"):
+            if name in distill.PROFILES or name in ("exact_v", "copy_v", "ternary_v", "route_var", "gradient_response", "causal_query", "depth_path", "joint_selection", "projected_value"):
                 assert torch.equal(k, new_k)
             elif name in ("exact_k", "copy_k", "value_key", "depth_key"):
                 assert torch.equal(v, new_v)
@@ -837,7 +842,7 @@ def diagnostic(model, ids, encoder, decoder, out, name="pq", *, measure_output=F
             assert x.shape == y.shape and x.dtype == y.dtype and torch.isfinite(y).all()
             assert torch.equal(x[:, :, 0], y[:, :, 0])
     digest = fingerprint(restored)
-    if name in ("depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "live_shift", "active_v", "temporal_dct", "key_procrustes", "layer_zero_key", "pair_detail", "cue_contrast", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "lexical_v0", "query_basis", "zero_jacobian", "paired_secant", "depth_path", "joint_selection", "projected_value"):
+    if name in ("depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "live_shift", "active_v", "temporal_dct", "key_procrustes", "layer_zero_key", "pair_detail", "cue_contrast", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "lexical_v0", "query_basis", "zero_jacobian", "causal_query", "paired_secant", "depth_path", "joint_selection", "projected_value"):
         record("recall", arm=name, identical_inner=not changed_step, **encoder.last_stats)
     if name in ("predictor_flip", "joint_mask", "masked_table", "suffix_pair", "quartet_match", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit",
                 "block_fit", "zero_sum", "write_distill", "branch_distill", "decision_projection", "minimax_fit", "cross_step", "source_null", "nested_key", "conditional_key", "two_symbol", "key_swap", "gram_gain"):
@@ -1015,6 +1020,7 @@ def main():
     variant.add_argument("--key-procrustes", action="store_true")
     variant.add_argument("--joint-selection", action="store_true")
     variant.add_argument("--paired-secant", action="store_true")
+    variant.add_argument("--causal-query", action="store_true")
     variant.add_argument("--depth-path", action="store_true")
     variant.add_argument("--layer-zero-key", action="store_true")
     variant.add_argument("--pair-detail", action="store_true")
@@ -1104,7 +1110,7 @@ def main():
               or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.predictor_flip or args.joint_mask or args.masked_table or args.subspace_exchange or args.parseval_k or args.key_pulses
               or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
               or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.nested_key or args.conditional_key or args.two_symbol or args.key_swap or args.ternary_v
-              or args.co_read or args.dq_v or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.live_shift or args.active_v or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.query_basis or args.lexical_v0 or args.zero_jacobian or args.layer_zero_key or args.pair_detail or args.paired_secant or args.depth_path or args.joint_selection or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.cross_step or args.paired_value_gain or args.source_null or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v)
+              or args.co_read or args.dq_v or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.live_shift or args.active_v or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.query_basis or args.lexical_v0 or args.zero_jacobian or args.layer_zero_key or args.pair_detail or args.causal_query or args.paired_secant or args.depth_path or args.joint_selection or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.cross_step or args.paired_value_gain or args.source_null or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v)
     if stable:
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -1266,6 +1272,8 @@ def main():
         profiles = ("band_repack", "aligned_pair", "pair_detail")
     elif args.paired_secant:
         profiles = ("band_repack", "aligned_pair", "paired_secant")
+    elif args.causal_query:
+        profiles = ("band_repack", "aligned_pair", "causal_query")
     elif args.depth_path:
         profiles = ("band_repack", "aligned_pair", "depth_path")
     elif args.joint_selection:
@@ -1416,7 +1424,7 @@ def main():
             record("replay", arm=name, sha256=actual, match=True)
             if name in ("active_v", "live_shift") and (out / "active").exists():
                 getattr(recall, name).replay(out / "active", decoder, record)
-            sample = {"paired_secant": "secant", "depth_path": "depth", "paired_value_gain": "mixedv", "nested_key": "nested", "layer_zero_key": "layerzero", "pair_detail": "detail", "cross_step": "cross", "sparse_fit": "rescue", "intact_boundary": "boundary", "fractional_carry": "carry"}.get(name)
+            sample = {"causal_query": "causal", "paired_secant": "secant", "depth_path": "depth", "paired_value_gain": "mixedv", "nested_key": "nested", "layer_zero_key": "layerzero", "pair_detail": "detail", "cross_step": "cross", "sparse_fit": "rescue", "intact_boundary": "boundary", "fractional_carry": "carry"}.get(name)
             if sample and (out / sample).exists():
                 wire = out / sample / "wire.pt"
                 digest = fingerprint(decoder.decompress(torch.load(wire, weights_only=True)))
@@ -1484,7 +1492,7 @@ def main():
                 if (args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.predictor_flip or args.joint_mask or args.masked_table or args.subspace_exchange or args.parseval_k or args.key_pulses
                         or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
                         or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.nested_key or args.conditional_key or args.two_symbol or args.key_swap
-                        or args.ternary_v or args.co_read or args.dq_v or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.live_shift or args.active_v or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.query_basis or args.lexical_v0 or args.zero_jacobian or args.layer_zero_key or args.pair_detail or args.paired_secant or args.depth_path or args.joint_selection or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.cross_step or args.paired_value_gain or args.source_null or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v):
+                        or args.ternary_v or args.co_read or args.dq_v or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.live_shift or args.active_v or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.query_basis or args.lexical_v0 or args.zero_jacobian or args.layer_zero_key or args.pair_detail or args.causal_query or args.paired_secant or args.depth_path or args.joint_selection or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.cross_step or args.paired_value_gain or args.source_null or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v):
                     pairing.check_aligned()
                     record("aligned_checks", passed=True)
                 if args.joint_kl:
@@ -1629,6 +1637,9 @@ def main():
                 if args.paired_secant:
                     recall.paired_secant.check()
                     record("paired_secant_checks", passed=True)
+                if args.causal_query:
+                    recall.causal_query.check()
+                    record("causal_query_checks", passed=True)
                 if args.depth_path:
                     recall.depth_path.check()
                     record("depth_path_checks", passed=True)
@@ -1924,7 +1935,7 @@ def main():
                        control_grids=pairs["aligned_pair"][0].audit_grids if name == "source_null" else None,
                        aligned_decoder=pairs["aligned_pair"][1] if name in (
                            "predictor_flip", "joint_mask", "masked_table", "suffix_pair", "quartet_match", "copy_gradient", "prefix_split", "span_huber", "round_fit", "cue_fit", "gap_fit", "block_fit",
-                           "zero_sum", "write_distill", "branch_distill", "decision_projection", "minimax_fit", "cross_step", "paired_value_gain", "source_null", "nested_key", "conditional_key", "two_symbol", "key_swap", "gram_gain", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "live_shift", "active_v", "temporal_dct", "key_procrustes", "layer_zero_key", "pair_detail", "cue_contrast", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "lexical_v0", "query_basis", "zero_jacobian", "paired_secant", "depth_path", "joint_selection", "projected_value") else None)
+                           "zero_sum", "write_distill", "branch_distill", "decision_projection", "minimax_fit", "cross_step", "paired_value_gain", "source_null", "nested_key", "conditional_key", "two_symbol", "key_swap", "gram_gain", "depth_key", "route_var", *omitted_side.PROFILES, "row_kl", "gradient_response", "suffix_residual", "live_shift", "active_v", "temporal_dct", "key_procrustes", "layer_zero_key", "pair_detail", "cue_contrast", "shared_adapter", "crossfit_values", "continuation_mass", "probit_transport", "copy_margin", "lexical_v0", "query_basis", "zero_jacobian", "causal_query", "paired_secant", "depth_path", "joint_selection", "projected_value") else None)
             if name == "source_credit":
                 a = channel.offsets(pairs["omitted_side"][0].first_grid)
                 b = channel.offsets(pair[0].first_grid)
@@ -1942,7 +1953,7 @@ def main():
             or args.aligned_details or args.support_k or args.value_key or args.depth_key or args.route_var or args.deadzone_v or args.suffix_pair or args.quartet_match or args.conditional_grid or args.predictor_flip or args.joint_mask or args.masked_table or args.subspace_exchange or args.parseval_k or args.key_pulses
             or args.copy_gradient or args.joint_kl or args.mass_k or args.prefix_split or args.span_huber
             or args.round_fit or args.angle_pair or args.four_detail or args.lag_contrast or args.root_pair or args.cue_fit or args.gap_fit or args.block_fit or args.nested_key or args.conditional_key or args.two_symbol or args.key_swap or args.ternary_v
-            or args.co_read or args.dq_v or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.live_shift or args.active_v or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.query_basis or args.lexical_v0 or args.zero_jacobian or args.layer_zero_key or args.pair_detail or args.paired_secant or args.depth_path or args.joint_selection or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.cross_step or args.paired_value_gain or args.source_null or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v):
+            or args.co_read or args.dq_v or args.v_pair or args.shared_side or args.trellis_side or args.mixed_side or args.v_factor or args.novelty_contrast or side_profile or args.row_kl or args.suffix_residual or args.live_shift or args.active_v or args.temporal_dct or args.key_procrustes or args.cue_contrast or args.shared_adapter or args.crossfit_values or args.continuation_mass or args.probit_transport or args.copy_margin or args.query_basis or args.lexical_v0 or args.zero_jacobian or args.layer_zero_key or args.pair_detail or args.causal_query or args.paired_secant or args.depth_path or args.joint_selection or args.projected_value or args.gradient_response or args.reflect_k or args.gram_gain or args.walsh_v or args.sparse_lift or args.zero_sum or args.write_distill or args.branch_distill or args.decision_projection or args.minimax_fit or args.cross_step or args.paired_value_gain or args.source_null or args.gate_contrast or args.spatial_gate or args.path_filter or args.center_v):
         del pairs["band_repack"]
         if args.fractional_carry or args.intact_boundary or args.key_envelope or args.rank_transfer or args.source_credit or args.flank_side or args.consensus_fit or args.sparse_fit or args.greedy_regret or args.energy_key or args.joint_output or args.zero_innovation:
             del pairs["aligned_pair"]
@@ -1995,6 +2006,14 @@ def main():
                     recall.paired_secant.verify(parent_cache, capture.restored, capture.packet[2][0].tolist(), stats)
                     capture._write(out, row, "secant", "secant_capture", swaps=stats["swaps"])
                     del parent_cache
+                del capture
+            elif name == "causal_query" and not (out / "causal").exists():
+                from notes.lag_pq.confirm import Capture
+                capture = Capture(pair[1])
+                row = harness.run_item(model, tok, pair[0], capture, item)
+                stats = pair[0].last_stats
+                if stats["joint_rows"]:
+                    capture._write(out, row, "causal", "causal_capture", joint_rows=stats["joint_rows"])
                 del capture
             elif name == "depth_path" and not (out / "depth").exists():
                 from notes.lag_pq.confirm import Capture

@@ -9,8 +9,12 @@ from notes.lag_pq import omitted_side, projected_value, signs
 
 
 def _views(keys, q, positions):
+    return _attention(keys, q.index_select(2, positions), positions)
+
+
+def _attention(keys, q, positions):
     n = keys.size(2)
-    query = q[0].index_select(1, positions).reshape(8, -1, 128).float() * (128 ** -.5)
+    query = q[0].reshape(8, -1, 128).float() * (128 ** -.5)
     logits = (query @ keys[0].float().mT).view(8, 4, len(positions), n)
     t = torch.arange(n, device=q.device)
     full = logits.masked_fill(t > positions[:, None], -torch.inf).softmax(-1)
@@ -63,11 +67,12 @@ def _positions(n, device):
     return torch.cat((fit, torch.arange(n - 32, n, device=device)))
 
 
-def _layer(original, decoded, q, weight, positions, factors=None):
+def _layer(original, decoded, q, weight, positions, factors=None, student=None):
     k, v = original
     key, value = decoded
     weight = weight.float()
-    p, a = (_views(keys, q, positions) for keys in (k, key))
+    p = _views(k, q, positions)
+    a = _views(key, q, positions) if student is None else _attention(key, student, positions)
     teacher = _read(p, v, weight)
     residual = teacher - _read(a, value, weight)
     energy = teacher[0, :64].double().square().sum()
@@ -125,14 +130,17 @@ def _verify(result, metrics, sent):
     return hashlib.sha256(buf.getbuffer()).hexdigest(), buf.tell()
 
 
-def repair(kv, decoded, queries, packet, limit, stats, model, *, exchange=None):
+def repair(kv, decoded, queries, packet, limit, stats, model, *, exchange=None, student=None):
     n = kv[0][0].size(2)
     if any(q.shape != (1, 32, n, 128) for q in queries):
         raise ValueError("expected complete prefix queries")
     positions = _positions(n, queries[0].device)
     weights = [layer.self_attn.o_proj.weight for layer in model.model.layers]
     factors = [] if exchange else None
-    layers = [_layer(*args, positions, factors) for args in zip(kv, decoded, queries, weights, strict=True)]
+    if student is None:
+        student = [None] * len(kv)
+    layers = [_layer(o, d, q, w, positions, factors, probe)
+              for o, d, q, w, probe in zip(kv, decoded, queries, weights, student, strict=True)]
     ids, priority, errors, counts, metrics = zip(*layers, strict=True)
     scores = torch.cat(priority)
     order = scores.argsort(descending=True, stable=True)[:max(0, limit - stats["inner_bytes"]) // 22]
@@ -184,13 +192,15 @@ def apply(cache, patch):
     return signs.apply(cache, patch, require_change=True)
 
 
-def compare(kv, before, after, queries, model, stats, selected):
+def compare(kv, before, after, queries, model, stats, selected, *, student=None):
     """Audit the received rows and compare equal per-layer counts on later WikiText queries."""
     n = kv[0][0].size(2)
     positions = _positions(n, queries[0].device)
     changed, metrics = [], []
-    for original, base, restored, q, block, counts in zip(
-            kv, before, after, queries, model.model.layers, stats["layer_counts"], strict=True):
+    if student is None:
+        student = [None] * len(kv)
+    for original, base, restored, q, block, counts, probe in zip(
+            kv, before, after, queries, model.model.layers, stats["layer_counts"], student, strict=True):
         k, v = original
         key, value = base
         new_key, updated = restored
@@ -199,7 +209,8 @@ def compare(kv, before, after, queries, model, stats, selected):
         mask = (updated != value)[0, :, 1:-64].any(-1).flatten()
         changed.append(mask)
         weight = block.self_attn.o_proj.weight.float()
-        p, a = (_views(keys, q, positions) for keys in (k, key))
+        p = _views(k, q, positions)
+        a = _views(key, q, positions) if probe is None else _attention(key, probe, positions)
         ids, scores, _, delta, _, _ = _shortlist(v, value, a)
         count = counts[-1]
         assert int(mask.sum()) == count and (scores[:count] > 0).all()
