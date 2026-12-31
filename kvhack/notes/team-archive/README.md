@@ -1,5 +1,7 @@
 # Team research archive
 
+The research cycle ended on 31 December 2026. See the [last complete measurement](../../../RESULTS.md#final-confirmation) and the [last evaluated source revision](https://github.com/Smallfu666/compress-loop/tree/c9f3d1e89ac438aeb2e88f07dc6d5d05a3d63232). The branch inventory below is the earlier team snapshot.
+
 [refs.tsv](refs.tsv) records the full Git object IDs of all 156 branches and 3 tags just before the branch cleanup on 19 December 2026. At the time, `main` pointed to [3f39d4c](https://github.com/Smallfu666/compress-loop/commit/3f39d4c0beeeeb2d3f33f803ea28085b23c07923).
 
 The [experiment code](https://github.com/Smallfu666/compress-loop/tree/9f595ae936a1508a9a2bcfca744211c8540783e4) and [matched results](../latent_residual/README.md) from the round completed on 20 December are on `main`. Research continued after that round. The 19 December archive tag still points to the same commit. Reproducing the 20 December results requires fixed P82 files stored outside Git.

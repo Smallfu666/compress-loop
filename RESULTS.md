@@ -24,8 +24,25 @@ We compared each codec against [identity](kvhack/solutions/identity.py) on the s
 |---|---:|---:|---:|---:|---:|---:|
 | [p82tree](https://github.com/Smallfu666/compress-loop/issues/257#issuecomment-7872883435) | 35.8 / 36 | **99.44** | 180,410,372 | 307.31× | 86,716,109 | 207.55× |
 | [aligned_pair](https://github.com/Smallfu666/compress-loop/issues/351#issuecomment-8024632287) | 33.7 / 36 | **93.61** | 83,026,332 | 667.77× | 103,114,362 | 297.85× |
+| [depth_path](https://github.com/Smallfu666/compress-loop/issues/565#issuecomment-8251060232) | 33.8 / 36 | **93.89** | 87,723,890 | 632.01× | 103,114,362 | 290.52× |
 
-Both panels contain 55,442,276,352 bytes of raw BF16 KV. Divide that total by the sum of `torch.save` packet sizes to obtain the packet ratio. The last column charges one copy of the fixed parameters across the whole panel. P is 100 times the sum of candidate scores divided by the sum of full-cache scores. All pairs count, including those where the reference scored zero.
+Each panel contains 55,442,276,352 bytes of raw BF16 KV. Divide that total by the sum of `torch.save` packet sizes to obtain the packet ratio. The last column charges one copy of the fixed parameters across the whole panel. P is 100 times the sum of candidate scores divided by the sum of full-cache scores. All pairs count, including those where the reference scored zero.
+
+### Final confirmation
+
+The [frozen #565 revision](https://github.com/Smallfu666/compress-loop/tree/5d2f508a707660beaa0a107683917b1beaa98e76) passed the separate 13-pair development screen at 604.35× and P100. With 36 reference points in confirmation, P >95 required **more than 34.2 points**. The candidate earned 33.8. No complete run cleared both research thresholds.
+
+| depth_path panel | Pairs | Score / full cache | P | Packet ratio |
+|---|---:|---:|---:|---:|
+| 4K | 13 | 11.9 / 12 | 99.17 | 604.34× |
+| 8K | 13 | 11.0 / 13 | 84.62 | 618.13× |
+| 16K | 13 | 10.9 / 11 | 99.09 | 645.76× |
+| All nominal lengths | 39 | 33.8 / 36 | 93.89 | 632.01× |
+| Actual prefix length 4,096–16,384 (subset) | 24 | 20.9 / 23 | 90.87 | 630.21× |
+
+All five sampled caches matched in an independent decoder process. Across 39 packets, 5,588 exchanges changed 1,430,528 BF16 values. Two diagnostic errors fell on every pair, yet all 39 generation scores and packet sizes tied [#552](https://github.com/Smallfu666/compress-loop/issues/552). The diagnostics did not predict a gain in answer quality.
+
+The final two development runs, [paired K/V exchanges](https://github.com/Smallfu666/compress-loop/issues/568#issuecomment-8252041016) and [causal query replay](https://github.com/Smallfu666/compress-loop/issues/570#issuecomment-8253051985), scored P92.31 at 604.36× and 604.35× respectively. Both stopped after 13 pairs. [#546](https://github.com/Smallfu666/compress-loop/issues/546) covered only 4K and 8K. [#572](https://github.com/Smallfu666/compress-loop/issues/572) stopped before GPU evaluation. None has a 39-pair result.
 
 ### Where the high-ratio codec lost quality
 

@@ -1,5 +1,7 @@
 # KV cache compression hackathon — research log
 
+This is the historical contest log. See [final results](../../RESULTS.md) for the official entry and the post-contest studies through 31 December 2026.
+
 ## Phase 0 — problem
 
 Contest (TA site, 2026-12-11 00:00 to 12-13 23:59): Qwen3-8B, prompts 4k–16k tokens. We submit `compress.py`

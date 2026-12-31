@@ -33,9 +33,13 @@ done
 
 The short run covers 4K and 8K, the long run 16K. For each length, the driver captures the first packet with accepted calibration and the first fallback when available. All five captured packets matched in [the frozen run](https://github.com/Smallfu666/compress-loop/issues/351#issuecomment-8024632287).
 
-### Later experiments
+### Final experiment and stopping point
 
-[#399](https://github.com/Smallfu666/compress-loop/issues/399) used [two earlier value layers](depth_key.py) to predict key residuals. Its 646.96× and P90.38 on 13 pairs stopped it at development. [#401](https://github.com/Smallfu666/compress-loop/issues/401) explores how attention variance affects value corrections. See each issue for its own evaluation status.
+[#399](https://github.com/Smallfu666/compress-loop/issues/399) used [two earlier value layers](depth_key.py) to predict key residuals. Its 646.96× and P90.38 on 13 pairs stopped it at development. Later studies kept the aligned packet and spent extra bytes on selected corrections.
+
+In [#565](https://github.com/Smallfu666/compress-loop/issues/565), the encoder accumulated errors in attention outputs across layers. It held queries fixed and [exchanged value corrections](depth_path.py) to reduce cumulative error for both full and distant attention. A swap replaced an existing correction at the same cost. The decoder reused [the parent format](joint_selection.py). All 39 answer scores tied the parent despite smaller errors.
+
+To replay this comparison, use [revision 5d2f508](https://github.com/Smallfu666/compress-loop/tree/5d2f508a707660beaa0a107683917b1beaa98e76), a fresh output directory and the prerequisites above. Replace both occurrences of `--arm aligned_pair` with `--arm depth_path`. The [final confirmation](../../../RESULTS.md#final-confirmation) reached 632.01× at P93.89. The two subsequent candidates stopped at the development screen. Research closed on 31 December 2026.
 
 ## Original 240-byte pilot · [#262](https://github.com/Smallfu666/compress-loop/issues/262)
 
