@@ -2,7 +2,9 @@
 
 Three members, independent experiments, one shared evidence base. `CLAUDE.md` points here.
 
-## Active contest
+## Archived contest and research
+
+The contest ended on 13 December 2026 and research stopped on 31 December 2026. Start with [the final results](RESULTS.md). Keep experiments, scheduling and submissions stopped unless the owner explicitly opens a new study. The rules below document the workflow used during the project.
 
 Start at [kvhack/README.md](kvhack/README.md) and [research log](kvhack/notes/log.md). The Qwen3-8B contest uses
 `kvhack/harness.py`, not the CPU practice judge. Work on your own branch/worktree and use question-agnostic evaluation.

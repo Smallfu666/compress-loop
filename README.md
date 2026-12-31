@@ -11,8 +11,9 @@ How much of a long context can we compress **before we know the question**? Our 
 | [C7](kvhack/notes/final-method.md) | Official entry #1434 | **120.27×** | **97.52** |
 | [p82tree](kvhack/notes/latent_residual/README.md) | 39 public RULER pairs | **307.31×** | **99.44** |
 | [aligned_pair](kvhack/notes/lag_pq/README.md#aligned-differences-along-repeated-spans) | Same 39 public pairs | **667.77×** | 93.61 |
+| [Cross-layer value corrections](RESULTS.md#final-confirmation) | Same 39 public pairs | **632.01×** | 93.89 |
 
-The contest required P ≥ 95. We tested both research codecs on previously used public examples after the contest. Neither was submitted. **No codec has exceeded both 600× and P95 on all 39 pairs.** At 8K, `aligned_pair` scored 10.9 out of 13 against the full cache, bringing its overall score below the target.
+**Research closed on 31 December 2026.** The contest required P ≥ 95. None of the post-contest runs exceeded both 600× and P95 on all 39 pairs. The last full run lost 2 of its 2.2 points at 8K. These public examples had been used before, and the research codecs were never submitted.
 
 ## How it works
 
@@ -22,6 +23,7 @@ A 16,384-token context occupies **2.25 GiB** of BF16 cache. [C7](kvhack/solution
 
 - **Repeated tokens.** [p82tree](kvhack/notes/latent_residual/conditional.py) groups occurrences by token ID and sorts them by preceding context. Each pair contributes a shared component and a difference. The decoder reverses the transform to restore the original order.
 - **Repeated spans.** [aligned_pair](kvhack/notes/lag_pq/pairing.py) also pairs differences from adjacent positions in matching spans. It predicts values from reconstructed keys so both sides use the same information.
+- **Sparse corrections.** [The last full experiment](kvhack/notes/lag_pq/depth_path.py) exchanged value corrections across layers at a fixed byte budget. It reduced reconstruction errors but tied its parent on every answer score.
 
 The [evaluation harness](kvhack/harness.py) scores each answer against the same example with a full cache. P is the ratio of total scores, multiplied by 100. The packet ratio divides total raw KV bytes by total serialized bytes. The decoder expands the cache back to full length, so the packet ratio alone says little about GPU memory or inference speed.
 
